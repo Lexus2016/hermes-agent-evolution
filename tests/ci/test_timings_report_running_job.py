@@ -128,8 +128,15 @@ def test_ci_yaml_cuts_the_gate_at_a_step_it_runs_before_the_report(monkeypatch, 
     """The cut lapses silently (every finished step counts again) if the flag names no step of the
     gate, or never reaches collect_timings: run main() with the argv ci.yaml uses."""
     ci = YAML(typ="base").load((ROOT / ".github/workflows/ci.yaml").read_text(encoding="utf-8"))
-    steps = ci["jobs"]["all-checks-pass"]["steps"]
-    report = next(i for i, step in enumerate(steps) if "--own-job-last-step" in step.get("run", ""))
+    gate_steps = ci["jobs"]["all-checks-pass"]["steps"]
+    # The fork reports timings from a separate job; the flag still has to name a
+    # step of the gate job that ran before the report.
+    report, steps = next(
+        (index, job["steps"])
+        for job in ci["jobs"].values()
+        for index, step in enumerate(job.get("steps") or [])
+        if "--own-job-last-step" in step.get("run", "")
+    )
     argv = shlex.split(steps[report]["run"].replace("\\\n", " "))
     seen = {}
 
@@ -144,4 +151,4 @@ def test_ci_yaml_cuts_the_gate_at_a_step_it_runs_before_the_report(monkeypatch, 
     monkeypatch.setattr(sys, "argv", argv[1:])
     with pytest.raises(SystemExit):
         timings_report.main()
-    assert seen["last_step"] in [step.get("name") for step in steps[:report]]
+    assert seen["last_step"] in [step.get("name") for step in gate_steps]

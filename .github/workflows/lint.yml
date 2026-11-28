@@ -304,6 +304,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -315,6 +317,10 @@ jobs:
 
       - name: LLM-judge prompt safety scan (#1808)
         run: python scripts/evolution_judge_safety_scan.py || true  # advisory until templates are fixed
+
+      - name: Check the checkout is clean
+        # Last step of every checkout job (tests/ci/test_clean_worktree_check.py).
+        uses: ./.github/actions/check-clean-worktree
 
   skills-spec:
     # Agent Skills spec conformance (#125): every skills/**/SKILL.md must
@@ -329,6 +335,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -346,4 +354,8 @@ jobs:
 
       - name: Run skills spec check
         run: PYTHONPATH=. python scripts/check_skills_spec.py skills
+
+      - name: Check the checkout is clean
+        # Last step of every checkout job (tests/ci/test_clean_worktree_check.py).
+        uses: ./.github/actions/check-clean-worktree
 

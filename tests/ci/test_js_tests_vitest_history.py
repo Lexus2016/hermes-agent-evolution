@@ -35,7 +35,9 @@ def test_restored_trees_lose_their_vitest_history_before_any_check(tmp_path):
     steps = _steps()
     names = [step.get("name") for step in steps]
     drop = names.index("Drop vitest run history from the restored tree")
-    assert names.index("Restore node_modules") < drop < names.index("Run all workspace checks")
+    # The fork shards the workspace checks, so match the step by what it runs.
+    run_at = next(i for i, name in enumerate(names) if name and "workspace checks" in name)
+    assert names.index("Restore node_modules") < drop < run_at
 
     trees = [_concrete(pattern) for pattern in _cached_trees(steps)]
     for tree in trees:

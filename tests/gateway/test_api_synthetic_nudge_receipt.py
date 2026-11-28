@@ -13,6 +13,9 @@ async def test_tool_output_before_synthetic_user_nudge_survives_settlement(api, 
     from gateway.session_api_turn import publish_api_tool_event
     from gateway.session_results import execution_result
     prior = [{'role': 'user', 'content': 'read a'}, {'role': 'assistant', 'content': 'previous answer'}]
+    # /v1/responses stamps caller-supplied rows with their provenance class, so the stored
+    # copy of the input history carries origin="api" (fork provenance, #3581).
+    expected_prior = [{**item, 'origin': 'api'} for item in prior]
     transcript = []
 
     async def handle(event):
@@ -20,7 +23,7 @@ async def test_tool_output_before_synthetic_user_nudge_survives_settlement(api, 
         generation = owner.sessions[sid].event_stream.execution['execution_generation']
         publish_api_tool_event(owner, sid, generation, 'tool.start', 'read-1', 'read_file', {'path': 'a'})
         publish_api_tool_event(owner, sid, generation, 'tool.complete', 'read-1', 'read_file', {'path': 'a'}, 'read')
-        transcript.extend([*prior,
+        transcript.extend([*expected_prior,
             {'role': 'user', 'content': event.text},
             {'role': 'assistant', 'content': '', 'tool_calls': [
                 {'id': 'read-1', 'type': 'function',
