@@ -359,6 +359,7 @@ class CLIChatTurnMixin:
                     conversation_history=self.conversation_history[:-1],
                     stream_callback=None if muted else turn.stream_callback, task_id=self.session_id,
                     persist_user_message=_persist_clean_user_message, moa_config=_moa_cfg,
+                    persist_user_origin="human",
                     **_author_kwargs,
                 )
             if getattr(self, "_pending_moa_disable_after_turn", False):

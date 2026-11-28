@@ -40,6 +40,14 @@ logger = logging.getLogger("gateway.run")
 # ``_resolve_turn_agent_config``'s default tier: the runner's per-turn ``_service_tier``.
 _TIER_FROM_RUNNER = object()
 
+# Channels whose inbound payload is service traffic rather than a person
+# typing: a webhook body, a Graph notification, an API request, a relay frame.
+# They reach the same adapter pipeline as chat platforms, so provenance has to
+# exclude them explicitly.
+_SERVICE_PLATFORMS = frozenset(
+    {"webhook", "msgraph_webhook", "api_server", "relay"}
+)
+
 
 def _resolve_policy_agent_runtime(runner, policy, *, fallback=True) -> tuple[str, dict]:
     """``_resolve_session_agent_runtime`` for a session bound to a launch policy: the route's FROZEN
@@ -737,6 +745,7 @@ class GatewayTurnPrepareMixin:
         persist_user_display_kind: Optional[str]
         persistence_session_id: Optional[str] = None
         persistence_owner: Optional[str] = None
+        persist_user_origin: Optional[str] = None
         title_user_message: Optional[str] = None
 
     async def _hmwa_prepare_turn(self, event, source, session_entry, session_key, _quick_key, run_generation):
@@ -755,6 +764,21 @@ class GatewayTurnPrepareMixin:
         # Self-injected turns (internal=True) persist with a DB-only display_kind: timeline notices, not user bubbles.
         from gateway.response_filters import display_kind_for_event
         persist_user_display_kind = display_kind_for_event(event)
+        _platform_value = getattr(source.platform, "value", str(source.platform))
+        # None rather than "runtime" for the negative case: this parameter
+        # exists to ASSERT trust, and absence is already the untrusted default
+        # that every reader fails closed on. Declaring the negative would also
+        # add a keyword to every gateway turn, which is a lot of noise for a
+        # value that changes nothing.
+        persist_user_origin = (
+            "human"
+            if (
+                not getattr(event, "internal", False)
+                and getattr(event, "raw_message", None) is not None
+                and _platform_value not in _SERVICE_PLATFORMS
+            )
+            else None
+        )
         _redact_pii = False  # privacy.redact_pii, re-read per message
         with suppress(Exception):
             _redact_pii = bool((_load_gateway_config().get("privacy") or {}).get("redact_pii", False))
@@ -845,5 +869,6 @@ class GatewayTurnPrepareMixin:
         return self._PreparedTurn(
             history, context_prompt, message_text, persist_user_message, persist_user_timestamp,
             persist_user_display_kind, session_entry.session_id, owner,
+            persist_user_origin=persist_user_origin,
             title_user_message=title_user_message,
         ), _session_env_tokens

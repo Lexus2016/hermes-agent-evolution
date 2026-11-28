@@ -51,14 +51,6 @@ if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
 
-# Channels whose inbound payload is service traffic rather than a person
-# typing: a webhook body, a Graph notification, an API request, a relay frame.
-# They reach the same adapter pipeline as chat platforms, so provenance has to
-# exclude them explicitly.
-_SERVICE_PLATFORMS = frozenset(
-    {"webhook", "msgraph_webhook", "api_server", "relay"}
-)
-
 _tool_call_logger_lock = threading.Lock()
 
 
@@ -268,6 +260,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 persist_user_message=prepared.persist_user_message,
                 persist_user_timestamp=prepared.persist_user_timestamp,
                 persist_user_display_kind=prepared.persist_user_display_kind,
+                persist_user_origin=prepared.persist_user_origin,
                 reply_expected=event.reply_expected,
                 persist_user_display_metadata={
                     "gateway_input_owner": prepared.persistence_owner, **persisted_user_metadata_for_event(event),

@@ -751,7 +751,11 @@ def _parse_responses_input(raw_input: Any) -> tuple:
                     content = _normalize_multimodal_content(item.get("content", ""))
                 except ValueError as exc:
                     return None, _multimodal_validation_error(exc, param=f"input[{idx}].content")
-                input_messages.append({"role": item.get("role", "user"), "content": content})
+                # The caller chose this role, so it is not provenance:
+                # /v1/responses takes `role` straight from the request.
+                input_messages.append(
+                    {"role": item.get("role", "user"), "content": content, "origin": "api"}
+                )
     else:
         return None, _error_response("'input' must be a string or array", 400)
     return input_messages, None
@@ -773,7 +777,13 @@ def _parse_conversation_history(raw_history: Any) -> tuple:
             entry_content = _normalize_multimodal_content(entry["content"])
         except ValueError as exc:
             return None, _multimodal_validation_error(exc, param=f"conversation_history[{i}].content")
-        conversation_history.append({"role": str(entry["role"]), "content": entry_content})
+        conversation_history.append(
+            {
+                "role": str(entry["role"]),
+                "content": entry_content,
+                "origin": "api",
+            }
+        )
     return conversation_history, None
 
 
