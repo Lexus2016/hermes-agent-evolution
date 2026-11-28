@@ -395,7 +395,8 @@ def verify_tqmemory(tqm_path: Optional[str] = None) -> bool:
     try:
         res = subprocess.run(
             [path, "--help"],
-            capture_output=True, text=True, timeout=_VERIFY_TIMEOUT, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=_VERIFY_TIMEOUT, check=False,
         )
         return res.returncode == 0
     except Exception as exc:
