@@ -379,6 +379,16 @@ def _sanitize_node(node: Any, path: str) -> Any:
             required = out.get("required", [])
             required = required if isinstance(required, list) else []
             out["required"] = required + [key for key in lifted if key not in required]
+    # ``type: [X, "array"]`` became ``anyOf`` of single-type branches; array keywords left at the
+    # top would be siblings of the union (malformed: Gemini 400s with ``anyOf[1].items: missing
+    # field``), so they move into the ``array`` branch. A plain ``type: "array"`` keeps them.
+    if isinstance(node.get("type"), list) and "array" in node["type"] and isinstance(out.get("anyOf"), list):
+        branch = next((item for item in out["anyOf"]
+                       if isinstance(item, dict) and item.get("type") == "array"), None)
+        if branch is not None:
+            for keyword in _ARRAY_KEYWORDS:
+                if keyword in out:
+                    branch[keyword] = out.pop(keyword)
     if out.get("type") == "object":
         if not isinstance(out.get("properties"), dict):
             out["properties"] = {}
