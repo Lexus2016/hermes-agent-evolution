@@ -33,11 +33,14 @@ def test_capture_never_grants_through_a_link_below_the_home(tmp_path, monkeypatc
     source.write_text("native-media sentinel")
     grants = _elevated(monkeypatch, home)
 
-    references = media.capture_native_media([source])
+    # The store is opened with O_NOFOLLOW (media_cache_privacy.secure_media_cache_dir),
+    # so a link planted below the home is refused before anything is captured or
+    # granted; upstream's best-effort cache creation followed the link instead.
+    with pytest.raises(OSError):
+        media.capture_native_media([source])
 
-    assert Path(references[0]["path"]).is_file()  # capture itself still works (the user's link)
     escaped = [g for g in grants if Path(g[0]).is_relative_to(outside)]
-    assert escaped == [], f"an elevated grant followed the link out of the home: {escaped}"
+    assert escaped == [], f"a refused capture still granted through the link: {escaped}"
 
 
 def test_capture_grants_the_real_store_with_a_home_fence(tmp_path, monkeypatch):

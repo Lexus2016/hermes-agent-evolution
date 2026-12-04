@@ -36,7 +36,10 @@ def test_acp_image_mime_never_chooses_the_staged_extension(tmp_path, monkeypatch
     from acp_adapter.gateway_media import stage_user_content
     from gateway.platforms import base
     staging = tmp_path / "home" / "cache" / "images"
-    staging.mkdir(parents=True)
+    # Production reaches this dir through get_image_cache_dir(), which reconciles it to
+    # 0700 (media_cache_privacy); the patched accessor skips that, so the fixture must
+    # start private or the write is refused by design.
+    staging.mkdir(parents=True, mode=0o700)
     monkeypatch.setattr(base, "get_image_cache_dir", lambda: staging)
     block = ImageContentBlock(type="image", data=base64.b64encode(PNG).decode(), mime_type=mime)
     _, (attachment,) = asyncio.run(stage_user_content(_content_blocks_to_openai_user_content([block])))
