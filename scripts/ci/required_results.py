@@ -44,6 +44,7 @@ _UPDATE_CONSUMER_LANES = {
 def evaluate_gate(
     needs: dict[str, dict[str, Any]] | None,
     release: bool = False,
+    allow_skipped: tuple[str, ...] | list[str] | set[str] | frozenset[str] = (),
 ) -> dict[str, Any]:
     """Verdict for a ``needs`` context; see the module docstring.
 
@@ -54,8 +55,9 @@ def evaluate_gate(
     allowed_skips: list[str] = []
     entries = needs or {}
     lanes = (entries.get("detect") or {}).get("outputs") or {}
+    allowed = frozenset(allow_skipped)
     required = {job for job, keys in _UPDATE_CONSUMER_LANES.items()
-                if any(lanes.get(key) in ("true", True) for key in keys)}
+                if any(lanes.get(key) in ("true", True) for key in keys)} - allowed
     if not entries:
         failed.append("<no-needs>")
     failed.extend(required - entries.keys())
@@ -99,10 +101,16 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Strict mode: a skipped excluded job is the only tolerated skip.",
     )
+    parser.add_argument(
+        "--allow-skipped",
+        action="append",
+        default=[],
+        help="Consumer job name tolerated when explicitly gated off on non-release runs.",
+    )
     args = parser.parse_args(argv)
 
     needs = json.load(sys.stdin)
-    verdict = evaluate_gate(needs, release=args.release)
+    verdict = evaluate_gate(needs, release=args.release, allow_skipped=args.allow_skipped)
     compact = compact_results(needs)
 
     output_file = os.environ.get("GITHUB_OUTPUT")

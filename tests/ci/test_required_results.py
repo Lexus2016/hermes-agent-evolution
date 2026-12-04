@@ -97,3 +97,24 @@ def test_cli_stdin_exit_codes_and_output(tmp_path, release, results, code, repor
     assert f"{key}={value}" in child.stdout
     for name, result in results.items():
         assert f"{name}: {result}" in child.stdout
+
+
+def test_allow_skipped_permits_intentionally_gated_consumer_skip_only(tmp_path):
+    """--allow-skipped tolerates skipped for an opted-out job, never failure or other skips."""
+    needs = {
+        "detect": {"result": "success", "outputs": {"python": "true"}},
+        "tests": {"result": "success"},
+        "tests-os": {"result": "skipped"},
+    }
+    output = tmp_path / "github-output.txt"
+    passed = subprocess.run(
+        [sys.executable, str(SCRIPT), "--allow-skipped", "tests-os"],
+        input=json.dumps(needs), capture_output=True, text=True, timeout=30,
+        env={**os.environ, "GITHUB_OUTPUT": str(output)},
+        check=False,
+    )
+    assert passed.returncode == 0, passed.stdout + passed.stderr
+
+    needs_failed = {**needs, "tests-os": {"result": "failure"}}
+    failed = evaluate_gate(needs_failed, allow_skipped=("tests-os",))
+    assert not failed["ok"] and failed["failed"] == ["tests-os"]
