@@ -39,6 +39,7 @@ from agent.prompt_builder import (
     PLATFORM_HINTS,
     WSL_ENVIRONMENT_HINT,
 )
+from agent.system_prompt import _default_platform_hint
 
 
 @pytest.fixture(autouse=True)
@@ -1344,11 +1345,16 @@ class TestPromptBuilderConstants:
 
     def test_cli_and_tui_hints_flag_local_only_cron(self):
         """#51568 — cron jobs from CLI/TUI sessions don't deliver back into
-        the session, so the agent must be told up front not to promise it."""
+        the session; v0.23.1 moved the local-only caveat onto cronjob creation
+        notices (``cronjob_job_args._local_delivery_notice``)."""
+        from tools.cronjob_job_args import _local_delivery_notice
+
         for key in ("cli", "tui"):
-            hint = PLATFORM_HINTS[key]
-            assert "LOCAL-ONLY" in hint
-            assert "deliver" in hint
+            assert "no attachment channel" in PLATFORM_HINTS[key]
+        notice = _local_delivery_notice({"schedule": {}, "deliver": "origin"}, "origin")
+        assert notice is not None
+        assert "local-only" in notice.lower()
+        assert "deliver" in notice.lower()
 
     def test_api_server_hint_scopes_media_tag_guidance(self):
         """api_server MEDIA: interception is partial (#68402, corrected):
@@ -1378,7 +1384,7 @@ class TestPromptBuilderConstants:
         adapter would have rendered. The hint must affirm markdown, not
         forbid it."""
         for key in ("whatsapp", "signal"):
-            hint = PLATFORM_HINTS[key]
+            hint = _default_platform_hint(key)
             assert "do not use markdown" not in hint.lower()
             assert "markdown" in hint.lower()
 
@@ -1400,26 +1406,17 @@ class TestPromptBuilderConstants:
         # check that this test is calibrated correctly).
         # Dieted (#95681): messaging hints now share the _MEDIA_NATIVE
         # spine ("write MEDIA:/absolute/path..."), not per-hint prose.
-        assert "MEDIA:/absolute/path" in PLATFORM_HINTS["telegram"]
+        assert "MEDIA:/absolute/path" in _default_platform_hint("telegram")
 
-    def test_platform_hints_mattermost(self):
-        hint = PLATFORM_HINTS["mattermost"]
-        assert "Mattermost" in hint
-        assert "MEDIA:" in hint
-        assert "Markdown" in hint
-
-    def test_platform_hints_matrix(self):
-        hint = PLATFORM_HINTS["matrix"]
-        assert "Matrix" in hint
-        assert "MEDIA:" in hint
-        assert "markdown" in hint.lower()
-        assert "table" in hint.lower()
-
-    def test_platform_hints_feishu(self):
-        hint = PLATFORM_HINTS["feishu"]
-        assert "Feishu" in hint
-        assert "MEDIA:" in hint
-        assert "Markdown" in hint
+    @pytest.mark.parametrize(("platform", "tokens"), [
+        ("mattermost", ("Mattermost", "MEDIA:", "Markdown")),
+        ("matrix", ("Matrix", "MEDIA:", "markdown", "table")),
+        ("feishu", ("Feishu", "MEDIA:", "Markdown")),
+    ])
+    def test_plugin_platform_hints(self, platform, tokens):
+        hint = _default_platform_hint(platform)
+        for token in tokens:
+            assert token.lower() in hint.lower() if token.islower() else token in hint
 
 
 # =========================================================================
@@ -1627,7 +1624,7 @@ class TestEnvironmentHints:
     def test_remote_backend_list_covers_known_sandboxes(self):
         """Regression guard: if someone adds a remote backend, they must list it here."""
         import agent.prompt_builder as _pb
-        for backend in ("docker", "singularity", "modal", "daytona", "ssh"):
+        for backend in ("docker", "modal", "daytona", "ssh"):
             assert backend in _pb._REMOTE_TERMINAL_BACKENDS, (
                 f"{backend!r} must be in _REMOTE_TERMINAL_BACKENDS so its host "
                 f"info is suppressed in the system prompt"

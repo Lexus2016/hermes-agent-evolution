@@ -7,7 +7,7 @@ exit never authorizes another process to signal a remembered PGID.
 import contextlib
 import math
 import os
-import select
+import selectors
 import signal
 import socket
 import subprocess
@@ -118,6 +118,61 @@ def _close_stdio():
             os.close(null)
 
 
+def _open_control_selector(control):
+    selector = None
+    try:
+        selector = selectors.DefaultSelector()
+        selector.register(control, selectors.EVENT_READ)
+        return selector
+    except OSError:
+        if selector is not None:
+            selector.close()
+        return None
+
+
+def _wait_control_ready(selector) -> bool:
+    if selector is not None:
+        return bool(selector.select(0.02))
+    time.sleep(0.02)
+    return True
+
+
+def _drain_control_commands(
+    control, proc, group, descendants, commands, phase, deadline, grace, release,
+):
+    try:
+        chunk = control.recv(256)
+    except BlockingIOError:
+        chunk = None
+    if chunk == b"":
+        _cleanup(True, descendants)
+        return None
+    if chunk:
+        commands += chunk
+    if len(commands) > 1024:
+        raise RuntimeError("invalid owner control frame")
+    while b"\n" in commands:
+        command, commands = commands.split(b"\n", 1)
+        if command == b"K":
+            _cleanup(True, descendants)
+            return None
+        if command == b"T":
+            descendants.extend(_bounded_snapshot())
+            os.killpg(group, signal.SIGTERM)  # windows-footgun: ok — live POSIX owner
+            phase, deadline = "foreground", time.monotonic() + 0.5
+        elif command.startswith(b"G "):
+            grace = float(command[2:])
+            if not math.isfinite(grace) or grace < 0:
+                raise RuntimeError("invalid owner grace")
+            descendants.extend(_bounded_snapshot())
+            if proc.poll() is None:
+                proc.terminate()
+            phase, deadline = "parent", time.monotonic() + grace
+        elif command == b"R" and phase is None:
+            release = True
+    return commands, phase, deadline, grace, release
+
+
 def main():
     control = socket.socket(fileno=int(sys.argv[1]))
     control.settimeout(5)
@@ -140,76 +195,57 @@ def main():
     commands = b""
     phase, deadline, grace = None, 0.0, 0.0
     descendants, probe = [], None
-    while True:
-        code = proc.poll()  # direct child stays unreused until reaped here
-        if code is not None and not reported:
-            control.sendall(f"EXIT {code}\n".encode())
-            reported = True
-        if release and reported and phase is None:
-            return 0  # intentional background jobs keep their existing lifetime
-        ready, _, _ = select.select([control], [], [], 0.02)
-        if ready:
-            try:
-                chunk = control.recv(256)
-            except BlockingIOError:
-                chunk = None
-            if chunk == b"":
+    selector = _open_control_selector(control)
+    try:
+        while True:
+            code = proc.poll()  # direct child stays unreused until reaped here
+            if code is not None and not reported:
+                control.sendall(f"EXIT {code}\n".encode())
+                reported = True
+            if release and reported and phase is None:
+                return 0  # intentional background jobs keep their existing lifetime
+            if _wait_control_ready(selector):
+                prev_phase = phase
+                drained = _drain_control_commands(
+                    control, proc, group, descendants, commands, phase, deadline, grace, release,
+                )
+                if drained is None:
+                    return 1
+                commands, phase, deadline, grace, release = drained
+                if prev_phase != "parent" and phase == "parent":
+                    probe = None
+            now = time.monotonic()
+            if phase == "foreground" and (proc.poll() is not None or now >= deadline):
                 _cleanup(True, descendants)
                 return 1
-            if chunk:
-                commands += chunk
-            if len(commands) > 1024:
-                raise RuntimeError("invalid owner control frame")
-            while b"\n" in commands:
-                command, commands = commands.split(b"\n", 1)
-                if command == b"K":
+            if phase == "parent" and (proc.poll() is not None or now >= deadline):
+                # Preserve self-managing children throughout the first parent-only
+                # window. Only its survivors receive the second TERM phase.
+                os.killpg(group, signal.SIGTERM)  # windows-footgun: ok — live POSIX owner
+                _bounded_sweep(descendants, group, False)
+                phase, deadline = "descendants", time.monotonic() + grace
+                if grace == 0:
+                    control.sendall(b"INCOMPLETE\n")
+            if phase == "descendants":
+                probe, empty = _poll_empty(probe, group, descendants)
+                if empty:
+                    # The empty probe can observe a new zombie between the loop's
+                    # poll and this point. Reap/report it before ending ownership.
+                    if not reported:
+                        code = proc.poll()
+                        if code is None:
+                            continue
+                        control.sendall(f"EXIT {code}\n".encode())
+                    control.sendall(b"CLEANED\n")
+                    return 0
+                if grace > 0 and time.monotonic() >= deadline:
                     _cleanup(True, descendants)
                     return 1
-                if command == b"T":
-                    descendants.extend(_bounded_snapshot())
-                    os.killpg(group, signal.SIGTERM)  # windows-footgun: ok — live POSIX owner
-                    phase, deadline = "foreground", time.monotonic() + 0.5
-                elif command.startswith(b"G "):
-                    grace = float(command[2:])
-                    if not math.isfinite(grace) or grace < 0:
-                        raise RuntimeError("invalid owner grace")
-                    descendants.extend(_bounded_snapshot())
-                    # Popen never signals a reaped PID: the direct child is the
-                    # logical parent, not this helper or its whole group.
-                    if proc.poll() is None:
-                        proc.terminate()
-                    phase, deadline, probe = "parent", time.monotonic() + grace, None
-                elif command == b"R" and phase is None:
-                    release = True
-        now = time.monotonic()
-        if phase == "foreground" and (proc.poll() is not None or now >= deadline):
-            _cleanup(True, descendants)
-            return 1
-        if phase == "parent" and (proc.poll() is not None or now >= deadline):
-            # Preserve self-managing children throughout the first parent-only
-            # window. Only its survivors receive the second TERM phase.
-            os.killpg(group, signal.SIGTERM)  # windows-footgun: ok — live POSIX owner
-            _bounded_sweep(descendants, group, False)
-            phase, deadline = "descendants", time.monotonic() + grace
-            if grace == 0:
-                control.sendall(b"INCOMPLETE\n")
-        if phase == "descendants":
-            probe, empty = _poll_empty(probe, group, descendants)
-            if empty:
-                # The empty probe can observe a new zombie between the loop's
-                # poll and this point. Reap/report it before ending ownership.
-                if not reported:
-                    code = proc.poll()
-                    if code is None:
-                        continue
-                    control.sendall(f"EXIT {code}\n".encode())
-                control.sendall(b"CLEANED\n")
-                return 0
-            if grace > 0 and time.monotonic() >= deadline:
-                _cleanup(True, descendants)
-                return 1
-            # grace=0 disables escalation. Keep serving force/EOF, a later G,
-            # and empty-group checks; never silently release a surviving tree.
+                # grace=0 disables escalation. Keep serving force/EOF, a later G,
+                # and empty-group checks; never silently release a surviving tree.
+    finally:
+        if selector is not None:
+            selector.close()
 
 
 if __name__ == "__main__":

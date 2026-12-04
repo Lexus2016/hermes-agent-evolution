@@ -64,7 +64,7 @@ def test_real_binaries_execute_leading_dash_program_payload(
     input_file.write_text("needle\n")
     resolved_args = [arg.format(input=str(input_file)) for arg in args]
     input_text = (
-        "\n".join(str(number) for number in range(10_000, 0, -1)) + "\n"
+        "\n".join(str(number) for number in range(250_000, 0, -1)) + "\n"
         if stdin == "{bulk}"
         else stdin
     )

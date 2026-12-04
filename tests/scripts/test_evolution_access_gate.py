@@ -25,12 +25,19 @@ GATE = REPO_ROOT / "scripts" / "evolution_access_gate.sh"
 BASH = shutil.which("bash") or "/bin/bash"
 
 
+def _ensure_bin_bash(bin_dir: Path) -> None:
+    bash_link = bin_dir / "bash"
+    if not bash_link.exists():
+        bash_link.symlink_to(BASH)
+
+
 def _write_fake_gh(bin_dir: Path, *, perms: str | None, authed: bool = True) -> None:
     """Install a fake `gh` that answers `api user` and `api repos/...`.
 
     `gh api repos/<repo> --jq '.permissions // {}'` is emulated by echoing the
     already-jq-extracted permissions object (what real gh would print).
     """
+    _ensure_bin_bash(bin_dir)
     if perms is None:
         perms = "{}"
     user_branch = 'echo "tester"\n  exit 0' if authed else "exit 1"
@@ -130,6 +137,7 @@ def test_curl_fallback_keeps_token_off_argv(tmp_path: Path) -> None:
     """
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()  # no gh → forces the curl fallback
+    _ensure_bin_bash(bin_dir)
     argv_log = tmp_path / "curl_argv.log"
     stdin_log = tmp_path / "curl_stdin.log"
     token = "SENTINEL_secret_pat_zzz"

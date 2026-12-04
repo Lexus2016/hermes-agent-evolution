@@ -1280,9 +1280,21 @@ class LocalEnvironment(BaseEnvironment):
         command returned, what it left running in the background (`server &`) is not ours to kill,
         exactly as on a graceful exit. A command that yielded to background took the group with it
         (``ProcessRegistry.adopt_local`` clears ``_hermes_owned_pgid``)."""
+        transferred = False
+        if isinstance(proc, LocalProcessHandle) and (handler := kwargs.get("yield_handler")) is not None:
+            def handoff(handle, output):
+                nonlocal transferred
+                result = handler(handle, output)
+                transferred = result is not None
+                return result
+            kwargs["yield_handler"] = handoff
         try:
             return super()._wait_for_process(proc, *args, **kwargs)
         finally:
+            if isinstance(proc, LocalProcessHandle) and not transferred:
+                if proc.poll() is None:
+                    proc.terminate_owned(force=True)
+                proc.release()
             if (owned_pgid := getattr(proc, "_hermes_owned_pgid", None)) is not None:
                 proc._hermes_owned_pgid = None
                 release_process_groups([owned_pgid])

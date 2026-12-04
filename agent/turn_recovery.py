@@ -1135,12 +1135,17 @@ def nonretryable_client_error_result(
             _actionable_final += (
                 f"\nDid you mean '{_prefix_suggestion}'? It looks like the vendor prefix is missing."
             )
+        _actionable_final, _keep_partial = _with_delivered_partial(
+            _actionable_final, _nonretryable_summary, delivered,
+        )
         result = _failed_turn_result(_actionable_final, messages, api_call_count, _nonretryable_summary)
         result.update({
             "failure_reason": classified.reason.value,
             "failure_retryable": bool(classified.retryable),
             "user_actionable": True,
         })
+        if _keep_partial:
+            result["partial"] = True
         return result
     if _welcome_hint:
         # A free-tier refusal is fully explained by its own sentence; the raw provider summary
