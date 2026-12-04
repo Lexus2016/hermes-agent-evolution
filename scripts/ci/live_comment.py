@@ -809,7 +809,7 @@ def main() -> int:
     static_statuses: list[dict] = []
     if args.review_statuses_file:
         try:
-            parsed = json.loads(args.review_statuses_file.read_text(encoding="utf-8"))
+            parsed = json.loads(args.review_statuses_file.read_text(encoding="utf-8-sig"))
             if isinstance(parsed, list):
                 static_statuses = [s for s in parsed if isinstance(s, dict)]
             else:

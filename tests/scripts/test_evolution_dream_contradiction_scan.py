@@ -7,6 +7,7 @@ its real ``main()`` against a temp tqmemory layout and a temp report path.
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone, UTC
 import json
 import sys
 from pathlib import Path
@@ -15,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
-import evolution_dream_contradiction_scan as runner  # noqa: E402
+import evolution_dream_contradiction_scan as runner
 
 
 def _write_note(root: Path, note_id: str, title: str, created_at: str) -> None:
@@ -45,8 +46,11 @@ def _argv(tmp_path: Path, report: Path, *extra: str) -> list[str]:
 
 
 def test_main_dry_run_writes_report_no_deprecation(tmp_path: Path) -> None:
-    _write_note(tmp_path, "n1", "Tool X failure", "2026-08-01T00:00:00Z")
-    _write_note(tmp_path, "n2", "Tool X failure", "2026-08-02T00:00:00Z")
+    now = datetime.now(UTC)
+    t_old = (now - timedelta(days=2)).isoformat().replace("+00:00", "Z")
+    t_new = (now - timedelta(days=1)).isoformat().replace("+00:00", "Z")
+    _write_note(tmp_path, "n1", "Tool X failure", t_old)
+    _write_note(tmp_path, "n2", "Tool X failure", t_new)
     report = tmp_path / "out" / "report.json"
     code = runner.main(_argv(tmp_path, report, "--dry-run"))
     assert code == 0
@@ -62,8 +66,11 @@ def test_main_dry_run_writes_report_no_deprecation(tmp_path: Path) -> None:
 
 
 def test_main_applies_deprecations(tmp_path: Path) -> None:
-    _write_note(tmp_path, "n1", "Tool X failure", "2026-08-01T00:00:00Z")
-    _write_note(tmp_path, "n2", "Tool X failure", "2026-08-02T00:00:00Z")
+    now = datetime.now(UTC)
+    t_old = (now - timedelta(days=2)).isoformat().replace("+00:00", "Z")
+    t_new = (now - timedelta(days=1)).isoformat().replace("+00:00", "Z")
+    _write_note(tmp_path, "n1", "Tool X failure", t_old)
+    _write_note(tmp_path, "n2", "Tool X failure", t_new)
     report = tmp_path / "out" / "report.json"
     code = runner.main(_argv(tmp_path, report))
     assert code == 0

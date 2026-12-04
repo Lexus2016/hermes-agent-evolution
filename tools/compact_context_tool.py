@@ -36,7 +36,7 @@ def compact_context_tool(
     *,
     focus_topic: str = "",
     agent=None,
-    messages: list = None,
+    messages: list | None = None,
 ) -> str:
     """Invoke agent-driven context compaction.
 
@@ -148,8 +148,8 @@ def check_compact_context_requirements(agent=None) -> bool:
 COMPACT_CONTEXT_SCHEMA = {
     "name": "compact_context",
     "description": (
-        "Summarise the accumulated conversation and tool history into a concise "
-        "prefix, replacing verbose prior turns. Use this when you notice the "
+        "Summarise conversation history into a concise prefix. "
+        "Use this when you notice the "
         "context has grown large with stale or resolved content and you want to "
         "keep working without losing track of resolved facts.\n\n"
         "FIRE this tool when:\n"
@@ -186,7 +186,7 @@ COMPACT_CONTEXT_SCHEMA = {
 
 
 # --- Registry ---
-from tools.registry import registry  # noqa: E402
+from tools.registry import registry
 
 registry.register(
     name="compact_context",

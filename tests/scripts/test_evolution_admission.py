@@ -3,7 +3,7 @@ import json
 import sqlite3
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timezone, UTC
 from pathlib import Path
 
 import pytest
@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from evolution_admission import CLASS_GATES, VALIDATION_STEPS, record_admission, verify_receipt
 import evolution_merge_gate as gate
 
-NOW = datetime(2026, 10, 15, tzinfo=timezone.utc)
+NOW = datetime(2026, 10, 15, tzinfo=UTC)
 HEAD = "a" * 40
 SLUG = "owner/repo"
 
@@ -100,7 +100,7 @@ def test_cli_blocks_self_graded_only_evolution_change_before_merge(monkeypatch):
 
 def test_cli_verified_receipt_reaches_atomic_merge_and_records_cycle(monkeypatch, tmp_path):
     run, jobs = receipts()
-    run["updated_at"] = datetime.now(timezone.utc).isoformat()
+    run["updated_at"] = datetime.now(UTC).isoformat()
     calls = []
     def runner(cmd):
         calls.append(cmd)

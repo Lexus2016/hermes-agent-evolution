@@ -12,9 +12,9 @@ import textwrap
 
 import pytest
 
-import cron.env_settings as env_settings
-import cron.jobs as jobs
-import cron.scheduler as scheduler
+from cron import env_settings
+from cron import jobs
+from cron import scheduler
 
 
 def _write_config(home, body: str) -> None:

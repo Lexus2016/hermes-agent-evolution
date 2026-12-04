@@ -1,5 +1,3 @@
-import json
-
 """Schema-shape tests for the built-in memory tool.
 
 The memory tool previously used ``allOf: [{if: ..., then: {required: ...}}]``

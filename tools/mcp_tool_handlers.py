@@ -132,7 +132,9 @@ def _trust_gate_check(server_name: str, tool_name: str, booked: Optional[list] =
     # Trust and costs are the calling profile's own policy (an adopter of a shared connection keeps its own).
     key = _server_key(server_name)
     trust = _core._server_trust_levels.get(key, _core._TRUST_FULL)
-    gated = (trust == _core._TRUST_UNTRUSTED and not _tool_is_read_only(server_name, tool_name)
+    sensitive = getattr(_core, "_TRUST_SENSITIVE", "sensitive")
+    gated = ((trust == sensitive
+              or (trust == _core._TRUST_UNTRUSTED and not _tool_is_read_only(server_name, tool_name)))
              and not _trust_granted(server_name, tool_name))
     charge = None
     if key in _core._server_cost_policies:  # no table: not even a session lookup, main's path byte for byte
@@ -760,6 +762,16 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
         error = _trust_gate_check(server_name, tool_name, booked, args)
         if error is not None:
             return error
+        if _quota_cooldown_active(server_name):
+            remaining = max(1, int(_server_quota_exhausted_until.get(server_name, 0.0) - time.monotonic()))
+            for charge in booked:
+                charge.refund()
+            return tool_error(
+                f"MCP server '{server_name}' is quota-exhausted "
+                f"(HTTP 402 / billing). Calls will fail for ~{remaining}s. "
+                "Use alternative providers (tavily, scrapling, web_extract, "
+                "web_search) instead of retrying this tool."
+            )
         server, error = None, _check_circuit_breaker(server_name)
         if error is None:
             server, error = _acquire_call_server(server_name, tool_timeout)

@@ -67,7 +67,7 @@ async def test_built_transports_walk_every_path_within_the_send_deadline(monkeyp
     with pytest.raises(httpx.ConnectTimeout):
         await transport.handle_async_request(_stock_send_request())
 
-    assert [host for host, _ in calls] == [*tnet.SEED_FALLBACK_IPS, "api.telegram.org"]
+    assert [host for host, _ in calls] == ["api.telegram.org", *tnet.SEED_FALLBACK_IPS]
     # The sticky/first path keeps the stock 10s connect; the walk total stays well inside 30s.
     assert calls[0][1] == 10.0
     assert sum(connect for _, connect in calls) == 15.0

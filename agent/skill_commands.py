@@ -15,8 +15,8 @@ from agent.skill_utils import AMBIGUOUS_SKILL_PREFIX
 
 logger = logging.getLogger(__name__)
 
-_skill_commands: Dict[str, Dict[str, Any]] = {}
-_colliding_skills: Dict[str, Dict[str, Any]] = {}
+_skill_commands: dict[str, dict[str, Any]] = {}
+_colliding_skills: dict[str, dict[str, Any]] = {}
 _colliding_skills_by_key: dict[tuple, dict[str, dict[str, Any]]] = {}
 _skill_commands_platform: Optional[str] = None
 _skill_commands_home: Optional[str] = None
@@ -555,7 +555,7 @@ def scan_skill_commands() -> dict[str, dict[str, Any]]:
     signature = _skill_dirs_signature()
     commands: dict[str, dict[str, Any]] = {}
     pending_colliding: list = []
-    colliding: Dict[str, Dict[str, Any]] = {}
+    colliding: dict[str, dict[str, Any]] = {}
     try:
         from tools.skills_tool import _get_disabled_skill_names, _skill_catalog
         from hermes_cli.commands import resolve_command
@@ -894,7 +894,7 @@ def reload_skills() -> dict[str, Any]:
     return result
 
 
-def get_colliding_skills() -> Dict[str, Dict[str, Any]]:
+def get_colliding_skills() -> dict[str, dict[str, Any]]:
     """Return skills whose primary slash commands collided with core commands."""
     get_skill_commands()
     return dict(_colliding_skills)

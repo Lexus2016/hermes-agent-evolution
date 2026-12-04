@@ -9,6 +9,9 @@
     "website/docs/developer-guide/browser-vault-plugin.md agent.browser_page_backend.BrowserPageBackend",
     "website/docs/developer-guide/browser-vault-plugin.md agent.vault_backends.base.LoginBackend",
     "website/docs/developer-guide/browser-vault-plugin.md agent.vault_store.VaultItemMeta",
-    "website/docs/developer-guide/terminal-environment-plugin.md tools.environments.local.LocalEnvironment"
+    "website/docs/developer-guide/terminal-environment-plugin.md tools.environments.local.LocalEnvironment",
+    "website/docs/developer-guide/tool-caching.md tools.tool_cache.ToolCache",
+    "website/docs/developer-guide/tool-caching.md tools.tool_cache.cached_tool_call",
+    "website/docs/developer-guide/tool-caching.md tools.tool_cache.get_cache_report"
   ]
 }

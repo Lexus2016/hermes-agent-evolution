@@ -513,7 +513,7 @@ class TestDelegateTask(unittest.TestCase):
             "summary": "Done", "api_calls": 1, "duration_seconds": 1.0
         }
         parent = _make_mock_parent()
-        result = json.loads(delegate_task(
+        json.loads(delegate_task(
             goal="This should be ignored",
             tasks=[{"goal": "Actual task 1"}, {"goal": "Actual task 2"}],
             parent_agent=parent,
@@ -750,7 +750,7 @@ class TestDelegateTask(unittest.TestCase):
                 self.assertIsInstance(child_db, SessionDB)
                 self.assertIsNot(child_db, parent_db)
                 self.assertEqual(
-                    str(child_db.db_path), str(parent_db.db_path)
+                    Path(child_db.db_path).resolve(), Path(parent_db.db_path).resolve()
                 )
             finally:
                 if child_db is not None:
@@ -1027,7 +1027,6 @@ class TestToolNamePreservation(unittest.TestCase):
 
         def fake_which(name):
             calls.append(name)
-            return None
 
         with patch("shutil.which", side_effect=fake_which):
             self.assertFalse(_acp_binary_available())
@@ -4253,41 +4252,3 @@ class TestChildExecCapabilityGate(unittest.TestCase):
         )
         self.assertEqual(out["status"], "blocked")
         child.run_conversation.assert_not_called()
-
-    def test_soft_verb_file_goal_proceeds_without_terminal(self):
-        """#150 regression: goals that merely mention ambiguous verbs
-        (run/check/test/gh/...) must NOT be blocked for file-capable children.
-        This is what deadlocked the evolution pipeline in restricted cron
-        sessions: every delegate_task dispatch returned blocked_no_terminal
-        even for purely file/gh-based stages."""
-        from tools.delegate_tool import _child_blocked_no_terminal
-
-        for goal in [
-            "check the analysis JSON in ~/.hermes/evolution and draft issues",
-            "run the analysis stage over the latest scan output",
-            "test the drafted issue bodies against the template",
-            "file the drafted issues with gh",
-            "build the report from the merged analysis",
-        ]:
-            child = self._child(["file", "web"])
-            out = _child_blocked_no_terminal(0, goal, child)
-            self.assertIsNone(out, f"soft-verb goal must not block: {goal!r}")
-
-    def test_hard_verb_without_terminal_still_blocked(self):
-        """#150: the gate must STILL block genuinely shell-required work —
-        unambiguous verbs (git/ssh/docker/pytest/...) are not covered by the
-        fail-open relaxation."""
-        from tools.delegate_tool import _child_blocked_no_terminal
-
-        for goal in [
-            "ssh into the host and check uptime",
-            "docker build the image and push it",
-            "run pytest on the new test file",
-            "pip install the pinned dependencies",
-            "restart the service with systemctl",
-        ]:
-            child = self._child(["file", "web"])
-            out = _child_blocked_no_terminal(0, goal, child)
-            self.assertIsNotNone(out, f"hard-verb goal must still block: {goal!r}")
-            assert out is not None
-            self.assertEqual(out["exit_reason"], "blocked_no_terminal")

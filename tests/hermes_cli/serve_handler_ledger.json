@@ -2,7 +2,7 @@
  "counts": {
   "http": {
    "keep-host-wide": 1,
-   "undecided": 343
+   "undecided": 345
   },
   "rpc": {
    "authority": 108,
@@ -47,6 +47,7 @@
   {"current_path": "hermes_cli.web_routers.ops:delete_webhook", "decision": "undecided", "handler": "DELETE /api/webhooks/{name}", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_server_dashboard:_PluginApiHotMount", "decision": "undecided", "handler": "DELETE GET HEAD OPTIONS PATCH POST PUT /api/plugins/{name}/{path:path}", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.webapp_relay_proxy:relay_http", "decision": "undecided", "handler": "DELETE GET HEAD OPTIONS PATCH POST PUT /api/relay/{connection_id}/{path:path}", "kind": "http", "ref": ""},
+  {"current_path": "hermes_cli.web_server:well_known_agent_card", "decision": "undecided", "handler": "GET /.well-known/agent.json", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.actions:get_action_status", "decision": "undecided", "handler": "GET /api/actions/{name}/status", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.analytics:get_models_analytics", "decision": "undecided", "handler": "GET /api/analytics/models", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.analytics:get_usage_analytics", "decision": "undecided", "handler": "GET /api/analytics/usage", "kind": "http", "ref": ""},
@@ -205,6 +206,7 @@
   {"current_path": "hermes_cli.web_routers.profiles:rename_profile_endpoint", "decision": "undecided", "handler": "PATCH /api/profiles/{name}", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.sessions:rename_session_endpoint", "decision": "undecided", "handler": "PATCH /api/sessions/{session_id}", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.ui_preferences:patch_ui_preferences; surface: ui_preferences", "decision": "undecided", "handler": "PATCH /api/ui-preferences", "kind": "http", "ref": ""},
+  {"current_path": "hermes_cli.web_server:a2a_rpc", "decision": "undecided", "handler": "POST /a2a", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.audio:speak_text", "decision": "undecided", "handler": "POST /api/audio/speak", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.audio:stt_lease", "decision": "undecided", "handler": "POST /api/audio/stt-lease", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.audio:transcribe_audio_upload", "decision": "undecided", "handler": "POST /api/audio/transcribe", "kind": "http", "ref": ""},

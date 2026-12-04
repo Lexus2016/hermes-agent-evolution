@@ -1,6 +1,6 @@
 """Regression for #3474: real persisted premises fence deferred side effects."""
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, UTC
 from pathlib import Path
 
 import pytest
@@ -51,7 +51,7 @@ def test_changed_evidence_blocks_scripts_and_stays_reopened_across_profiles(tmp_
         # Recurring jobs count every occurrence (v0.23.1 marks in mark_job_run); the
         # reopen guarantee that matters is the finite one-shot claim below.
         assert stored["decision_ledger"]["state"] == "reopened"
-        assert compute_funnel(a / "evolution", datetime.now(timezone.utc).date().isoformat())["decisions_reopened"] == 1
+        assert compute_funnel(a / "evolution", datetime.now(UTC).date().isoformat())["decisions_reopened"] == 1
         jobs.resume_job(job["id"])
         assert not scheduler.run_job(jobs.get_job(job["id"]))[0]
         assert len(list((a / "evolution" / "decision-reopens").glob("*.json"))) == 1
@@ -62,7 +62,7 @@ def test_changed_evidence_blocks_scripts_and_stays_reopened_across_profiles(tmp_
             jobs.create_job("Act", "every 1h", no_agent=True, script="task.py",
                             decision={"watch_files": [str(evidence)]})
     with profile(a):
-        one = jobs.create_job("Act once", (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+        one = jobs.create_job("Act once", (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
                               script="task.py", no_agent=True,
                               decision={"watch_files": [str(evidence)]})
         assert jobs.claim_dispatch(one["id"])
@@ -98,7 +98,7 @@ def test_unavailable_stale_and_escaping_evidence_fail_closed(tmp_path, monkeypat
         job = jobs.create_job("Act", "every 1h", no_agent=True, script="task.py",
                               decision={"watch_files": [str(evidence)], "max_age_seconds": 60})
         ledger = job["decision_ledger"]
-        old = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        old = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
         assert check({**ledger, "created_at": old}) is not None
         assert check({**ledger, "watch_conditions": [{}]}) is not None
         evidence.unlink()

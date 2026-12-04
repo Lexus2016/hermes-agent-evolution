@@ -73,7 +73,7 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
             )
             logger.warning("Job '%s' failure record saved to cron/failures", job.get("id"))
         except Exception as _fe:
-            logger.error("Could not save cron failure record: %s", _fe)
+            logger.error("Could not save cron failure record: %s", _fe, exc_info=True)
 
     if not d.should_deliver and job.get("last_delivery_queued"):
         from cron.jobs import update_job

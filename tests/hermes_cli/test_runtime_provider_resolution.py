@@ -269,7 +269,7 @@ class TestCustomProviderPoolLoopbackNoKeyExemption:
 def test_qwen_oauth_auto_fallthrough_on_auth_failure(monkeypatch):
     """When requested_provider is 'auto' and Qwen creds fail, fall through."""
     from hermes_cli.auth import AuthError
-    import hermes_cli.auth as auth
+    from hermes_cli import auth
 
     monkeypatch.setattr(rp, "resolve_provider", lambda *a, **k: "qwen-oauth")
     def _fail(**kw):

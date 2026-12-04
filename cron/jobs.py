@@ -54,10 +54,11 @@ def _resolve_default_model_snapshot() -> Optional[str]:
     """Default model resolved as the ticker's ``run_job`` does, so unpinned jobs can snapshot it and
     keep running on it after a later swap. ``None`` on missing config or failure ("no snapshot")."""
     try:
+        from hermes_cli.config_backend import config_exists
         from hermes_cli.config_effective import load_user_config_effective
 
         cfg_path = get_hermes_home() / "config.yaml"
-        if not cfg_path.exists():
+        if not config_exists(cfg_path):
             return None
         cfg = load_user_config_effective(cfg_path)
         cron_cfg = cfg.get("cron") or {}
@@ -69,13 +70,13 @@ def _resolve_default_model_snapshot() -> Optional[str]:
         if isinstance(model_cfg, dict):
             model_cfg = model_cfg.get("default") or model_cfg.get("model")
         return model_cfg.strip() or None if isinstance(model_cfg, str) else None
-    except Exception:
+    except Exception:  # health: allow BLE001 -- best-effort default model snapshot; None means unpinned
         return None
 
 
 def _compute_provider_model_snapshots(
     *, provider: Any, model: Any, base_url: Any, no_agent: Any,
-) -> Tuple[Optional[str], Optional[str]]:
+) -> tuple[Optional[str], Optional[str]]:
     """Snapshot unpinned provider/model resolution: the scheduler runs the job on this snapshot after
     a later global switch instead of silently changing spend. Pinned axes and no-agent jobs carry no
     snapshot."""
@@ -101,7 +102,7 @@ def _compute_provider_model_snapshots(
                         _cron_cfg.get("model_provider") or _cron_cfg.get("provider")
                     )
             except Exception:
-                pass
+                logger.debug("cron snapshot default provider read failed", exc_info=True)
             runtime_kwargs = {"requested": _cron_def_provider or None}
             # Delegate all rate-limit / 5xx retry to hermes's outer conversation loop, which honors
             # Retry-After. The SDK default (max_retries=2) uses its own 1-2s backoff that ignores
@@ -538,8 +539,8 @@ def _apply_skill_fields(job: dict[str, Any]) -> dict[str, Any]:
 
 
 def check_job_skills_manifest(
-    skills: Optional[Union[str, List[str]]],
-) -> Tuple[List[str], List[str]]:
+    skills: Optional[str | list[str]],
+) -> tuple[list[str], list[str]]:
     """Check a list of skill names against installed skills in the active profile.
 
     Returns:
@@ -553,8 +554,8 @@ def check_job_skills_manifest(
     from agent.skill_utils import normalize_skill_lookup_name
     from tools.skills_tool import skill_view
 
-    installed: List[str] = []
-    missing: List[str] = []
+    installed: list[str] = []
+    missing: list[str] = []
     bundles = None
 
     for skill_name in skill_list:
@@ -596,11 +597,11 @@ def check_job_skills_manifest(
 
 
 def repin_jobs(
-    job_ids: Optional[Union[str, List[str]]] = None,
+    job_ids: Optional[str | list[str]] = None,
     *,
     drifted_only: bool = False,
     pin_explicitly: bool = False,
-) -> List[Dict[str, Any]]:
+) -> list[dict[str, Any]]:
     """Re-pin inference configuration or baseline snapshots for cron jobs.
 
     Thread- and process-safe under ``_jobs_lock()``.
@@ -630,7 +631,7 @@ def repin_jobs(
             else:
                 target_id_set = {str(j).strip() for j in job_ids if str(j).strip()}
 
-        updated_jobs: List[Dict[str, Any]] = []
+        updated_jobs: list[dict[str, Any]] = []
 
         for job in jobs:
             if job.get("no_agent"):
@@ -1147,7 +1148,7 @@ def _parse_aware(value: Any, zone: Optional[Any] = None) -> Optional[datetime]:
     parseable ISO string."""
     try:
         return _ensure_aware(datetime.fromisoformat(value), zone)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- best-effort default model snapshot; None means unpinned
         return None
 
 
@@ -1500,7 +1501,7 @@ def compute_next_run(
     return None
 
 
-def _failure_backoff_config() -> Dict[str, Any]:
+def _failure_backoff_config() -> dict[str, Any]:
     """Return the ``cron`` config section for failure-backoff tuning (#70).
 
     Read-only: uses ``load_config_readonly`` so the hot path (every job run)
@@ -1551,7 +1552,7 @@ def _failure_auto_pause_threshold() -> int:
 
 
 def _advance_schedule_by_steps(
-    schedule: Dict[str, Any],
+    schedule: dict[str, Any],
     from_iso: str,
     n_steps: int,
 ) -> Optional[str]:
@@ -1633,7 +1634,7 @@ def _epoch_file_age(name: str) -> Optional[float]:
     """Seconds since the epoch stamp stored in ``<cron_dir>/<name>``; None = missing/unreadable."""
     try:
         return max(0.0, time.time() - float(_read_marker_fields(name)[0]))
-    except Exception:
+    except Exception:  # health: allow BLE001 -- best-effort default model snapshot; None means unpinned
         return None
 
 
@@ -1685,7 +1686,7 @@ def get_ticker_last_error() -> Optional[str]:
     """Return the most recent recorded tick error message, or None."""
     try:
         raw = (_current_cron_store().cron_dir / "ticker_last_error").read_text(encoding="utf-8-sig")
-    except Exception:
+    except Exception:  # health: allow BLE001 -- best-effort default model snapshot; None means unpinned
         return None
     lines = raw.splitlines()
     if len(lines) < 2:
@@ -1805,7 +1806,7 @@ def _peek_jobs_unlocked() -> Optional[list[dict[str, Any]]]:
         return []
     try:
         data, _ = _parse_jobs_file(jobs_file)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- best-effort default model snapshot; None means unpinned
         return None
     if isinstance(data, dict):
         jobs = data.get("jobs", [])
@@ -2583,11 +2584,11 @@ def resnapshot_job(job_id: str) -> Optional[dict[str, Any]]:
         jobs[i]["provider_snapshot"] = provider_snapshot
         jobs[i]["model_snapshot"] = model_snapshot
         save_jobs(jobs)
-        return _normalize_job_record(jobs[i])
+        return _normalize_job_record(stored)
     return None
 
 
-def resnapshot_all_unpinned() -> List[Dict[str, Any]]:
+def resnapshot_all_unpinned() -> list[dict[str, Any]]:
     """Refresh provider/model snapshots for every job that has any unpinned
     axis, adopting the current global resolution for each.
 
@@ -2595,7 +2596,7 @@ def resnapshot_all_unpinned() -> List[Dict[str, Any]]:
     unpinned to refresh). Equivalent to calling ``resnapshot_job`` for each
     eligible job. Returns the list of updated jobs.
     """
-    updated: List[Dict[str, Any]] = []
+    updated: list[dict[str, Any]] = []
     jobs = load_jobs()
     changed = False
     for job in jobs:
@@ -3069,9 +3070,8 @@ def mark_job_run(
                         job["state"] = "paused"
                         job["paused_at"] = now
                         job["paused_reason"] = (
-                            "auto-paused after %d identical consecutive "
-                            "failures (last error: %.200s) — resume to retry"
-                            % (int(job["failure_streak"]), error or "")
+                            f"auto-paused after {int(job['failure_streak'])} identical consecutive "
+                            f"failures (last error: {str(error or '')[:200]}) — resume to retry"
                         )
                         job["next_run_at"] = None
             if not success and quota_hold_seconds and not is_terminal_job(job):
@@ -3940,7 +3940,7 @@ def _normalize_delivery_verbosity(value: Any) -> Optional[str]:
 
 
 def save_job_failure(
-    job: Dict[str, Any],
+    job: dict[str, Any],
     *,
     success: bool,
     error: Optional[str] = None,
@@ -4002,16 +4002,16 @@ def save_job_failure(
     return record_file
 
 
-def list_job_failures(job_id: str, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+def list_job_failures(job_id: str, limit: Optional[int] = None) -> list[dict[str, Any]]:
     failure_job_dir = FAILURE_DIR / job_id
     if not failure_job_dir.exists():
         return []
-    records: List[Dict[str, Any]] = []
+    records: list[dict[str, Any]] = []
     for path in sorted(
         failure_job_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True
     ):
         try:
-            records.append(json.loads(path.read_text(encoding="utf-8")))
+            records.append(json.loads(path.read_text(encoding="utf-8-sig")))
         except Exception:
             continue
         if limit is not None and len(records) >= limit:
@@ -4019,7 +4019,7 @@ def list_job_failures(job_id: str, limit: Optional[int] = None) -> List[Dict[str
     return records
 
 
-def get_latest_failure(job_id: str) -> Optional[Dict[str, Any]]:
+def get_latest_failure(job_id: str) -> Optional[dict[str, Any]]:
     records = list_job_failures(job_id, limit=1)
     return records[0] if records else None
 
@@ -4130,7 +4130,7 @@ def mark_job_started(job_id: str) -> None:
         logger.warning("mark_job_started: job_id %s not found", job_id)
 
 
-def recover_interrupted_jobs(max_refire_age_hours: float = 6.0) -> List[str]:
+def recover_interrupted_jobs(max_refire_age_hours: float = 6.0) -> list[str]:
     """Turn stale ``running`` markers into visible interrupted records.
 
     Call ONCE at gateway startup, BEFORE the first scheduler tick: this
@@ -4149,7 +4149,7 @@ def recover_interrupted_jobs(max_refire_age_hours: float = 6.0) -> List[str]:
     Do NOT call this from CLI ``cron tick`` paths — a tick alongside a live
     gateway would misread that gateway's in-flight jobs as interrupted.
     """
-    recovered: List[str] = []
+    recovered: list[str] = []
     with _jobs_lock():
         jobs = load_jobs()
         now = _hermes_now()

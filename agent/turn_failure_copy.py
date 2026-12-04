@@ -519,6 +519,36 @@ def content_policy_copy(*, label: str, summary: str) -> str:
     )
 
 
+def emit_nonretryable_reason_advice(vlines_fn: Any, agent: Any, reason: Any) -> None:
+    """Emit reason-specific actionable terminal hints for WAF/CDN blocks, content policy, and TLS."""
+    if reason == FailoverReason.upstream_blocked:
+        vlines_fn(
+            agent,
+            "   💡 The endpoint's firewall/CDN blocked the request before it reached the model — your key",
+            "      and model access are probably fine. Relays often reject the SDK's default User-Agent:",
+            "      set `extra_headers: {User-Agent: HermesAgent/1.0}` on the custom_providers entry,",
+            "      or check the proxy/WAF rules and your network.",
+        )
+    elif reason == FailoverReason.content_policy_blocked:
+        vlines_fn(
+            agent,
+            f"   💡 {CONTENT_POLICY_NEXT_STEPS}",
+            "      To route future blocks to another provider automatically: hermes fallback add",
+        )
+    elif reason == FailoverReason.ssl_cert_verification:
+        vlines_fn(
+            agent,
+            "   💡 Hermes couldn't verify the provider's security certificate. This fails the same",
+            "      way on every retry — fix the environment, then try again:",
+            "      • Corporate TLS-inspecting proxy? Ask your administrator to install",
+            "        its root certificate in the operating system trust store.",
+            "      • Missing/stale system CA store? Refresh the OS certificate store.",
+            "        A provider-specific CA can also be configured with ssl_ca_cert.",
+            "      • Self-signed local endpoint (llama.cpp, LM Studio, vLLM)? Use http://",
+            "        for localhost, or add the server's cert to your trust store.",
+        )
+
+
 def short_detail(exc: Any, limit: int = 200) -> str:
     """First line of an exception's text, capped, for a trailing ``Details:`` line."""
     text = (str(exc) or type(exc).__name__).strip().splitlines()

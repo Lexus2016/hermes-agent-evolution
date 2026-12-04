@@ -31,8 +31,8 @@ from agent.message_sanitization import (
 from agent.thinking_timeout_guidance import build_thinking_timeout_guidance, is_thinking_timeout
 from agent.vision_message_prep import _provider_model_key
 from agent.turn_failure_copy import (
-    CONTENT_POLICY_NEXT_STEPS, content_policy_copy, exhausted_copy, limit_reset_copy, nonretryable_copy,
-    provider_label_for, site_copy, stamp_failure,
+    CONTENT_POLICY_NEXT_STEPS, content_policy_copy, emit_nonretryable_reason_advice, exhausted_copy,
+    limit_reset_copy, nonretryable_copy, provider_label_for, site_copy, stamp_failure,
 )
 from agent.route_verdicts import route_visit
 from agent.turn_retry_state import TurnRetryState
@@ -1088,37 +1088,7 @@ def nonretryable_client_error_result(
             _vlines(agent, f"      Did you mean '{_prefix_suggestion}'? It looks like the vendor prefix is missing.")
     elif classified.reason not in _NONRETRYABLE_LABELS:
         _vlines(agent, f"   💡 Fix: pick another model (/model), or check `{display_hermes_home()}/logs/agent.log`.")
-    # A WAF/CDN block (#53099, #70566): the key never reached the provider; the usual cause
-    # is the SDK User-Agent, which the per-provider extra_headers override.
-    if classified.reason == FailoverReason.upstream_blocked:
-        _vlines(
-            agent,
-            "   💡 The endpoint's firewall/CDN blocked the request before it reached the model — your key",
-            "      and model access are probably fine. Relays often reject the SDK's default User-Agent:",
-            "      set `extra_headers: {User-Agent: HermesAgent/1.0}` on the custom_providers entry,",
-            "      or check the proxy/WAF rules and your network.",
-        )
-    # Content-policy blocks: the provider refused this prompt, so recovery is a rephrase
-    # or another model, not key/retry advice.
-    if classified.reason == FailoverReason.content_policy_blocked:
-        _vlines(
-            agent,
-            f"   💡 {CONTENT_POLICY_NEXT_STEPS}",
-            "      To route future blocks to another provider automatically: hermes fallback add",
-        )
-    # TLS certificate failures are environment problems — name the knobs for each cause.
-    if classified.reason == FailoverReason.ssl_cert_verification:
-        _vlines(
-            agent,
-            "   💡 Hermes couldn't verify the provider's security certificate. This fails the same",
-            "      way on every retry — fix the environment, then try again:",
-            "      • Corporate TLS-inspecting proxy? Ask your administrator to install",
-            "        its root certificate in the operating system trust store.",
-            "      • Missing/stale system CA store? Refresh the OS certificate store.",
-            "        A provider-specific CA can also be configured with ssl_ca_cert.",
-            "      • Self-signed local endpoint (llama.cpp, LM Studio, vLLM)? Use http://",
-            "        for localhost, or add the server's cert to your trust store.",
-        )
+    emit_nonretryable_reason_advice(_vlines, agent, classified.reason)
     logger.error("%sNon-retryable client error: %s", agent.log_prefix, api_error)
     if classified.reason == FailoverReason.content_policy_blocked:
         # Safety refusal that arrived as an exception (400 / APIError) rather than an HTTP-200
@@ -1152,6 +1122,26 @@ def nonretryable_client_error_result(
             api_call_count=api_call_count, provider=provider, base_url=base_url, model=model,
             usage_window=_usage_window_refusal(agent, classified, api_messages),
         )
+    if classified.reason in _USER_ACTIONABLE_ABORT_REASONS and not _welcome_hint:
+        _actionable_guidance = _user_actionable_provider_guidance(
+            classified.reason, provider=provider, model=model,
+        )
+        _actionable_final = (
+            f"{_actionable_guidance}\n\nProvider message: {_nonretryable_summary}"
+            if _actionable_guidance
+            else _nonretryable_summary
+        )
+        if classified.reason == FailoverReason.model_not_found and _prefix_suggestion:
+            _actionable_final += (
+                f"\nDid you mean '{_prefix_suggestion}'? It looks like the vendor prefix is missing."
+            )
+        result = _failed_turn_result(_actionable_final, messages, api_call_count, _nonretryable_summary)
+        result.update({
+            "failure_reason": classified.reason.value,
+            "failure_retryable": bool(classified.retryable),
+            "user_actionable": True,
+        })
+        return result
     if _welcome_hint:
         # A free-tier refusal is fully explained by its own sentence; the raw provider summary
         # (status codes, JSON) is for the log, not for a first-time user's chat.
@@ -1960,6 +1950,19 @@ def route_classified_error(
     _should_fallback = (
         (is_rate_limited and _wrapped_output_cap_budget is None)
         or (_is_transport_failure and retry_count >= 2)
+        or (
+            classified.reason == FailoverReason.overloaded
+            and _retry.consecutive_overload_hits >= 2
+        )
+        or (
+            classified.reason == FailoverReason.overloaded
+            and getattr(agent, "_cross_turn_overload_hits", 0) >= 3
+        )
+        # #1142 — Timeout circuit breaker: after 2 consecutive timeouts, fail over immediately.
+        or (
+            classified.reason == FailoverReason.timeout
+            and _retry.consecutive_timeout_hits >= 2
+        )
     ) and not (getattr(classified, "error_context", None) or {}).get("usage_window")  # never switch models on a plan limit
     if _should_fallback and agent._fallback_index < len(agent._fallback_chain):
         # No eager fallback while credential pool rotation may recover. Exception: an
@@ -1974,6 +1977,18 @@ def route_classified_error(
             reset_at = error_context.get("reset_at") if isinstance(error_context, dict) else None
             if agent._try_activate_fallback(reason=classified.reason, reset_at=reset_at):
                 return _fallback_break()
+
+    # #1263 — When the overload breaker trips but no fallback is activated, emit clear status.
+    if classified.reason == FailoverReason.overloaded and (
+        _retry.consecutive_overload_hits >= 2
+        or getattr(agent, "_cross_turn_overload_hits", 0) >= 3
+    ):
+        agent._buffer_status(
+            "⚠️ Provider overloaded (503) — circuit breaker "
+            "tripped, no fallback activated. Backing off with "
+            "extended delay; the provider may recover. "
+            "Configure a fallback provider to auto-recover."
+        )
 
     # A 401/403 surviving credential refresh means a broken credential or endpoint:
     # escalate to the fallback chain once; False -> terminal handling. A verdict that opts out

@@ -37,7 +37,8 @@ from hermes_platform.host import facts
 from tools.path_validation import format_nearby_hint, suggest_nearby_paths
 from agent.redact import _is_secret_file_arg, redact_sensitive_text
 from tools.file_tools_paths import (
-    _expand_tilde, _path_resolution_warning, _resolve_base_dir, _resolve_entry_for_task,
+    _BLOCKED_DEVICE_PATHS, _BLOCKED_PROC_SUFFIXES, _expand_tilde, _is_blocked_device,
+    _is_blocked_device_path, _path_resolution_warning, _resolve_base_dir, _resolve_entry_for_task,
     _resolve_path_for_task, _terminal_env_type_for_task, _uses_container_paths,
     _normalize_without_host_deref, _sentinel_free_abs_cwd, _configured_terminal_cwd,
     _registered_task_cwd_override, _authoritative_workspace_root, _host_text, _anchor)
@@ -68,7 +69,7 @@ _EXPECTED_WRITE_ERRNOS = {errno.EACCES, errno.EPERM, errno.EROFS}
 def _read_file_content(path: str) -> str:
     """Read a file's content for patch auto-suggest. Returns empty on error."""
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
+        with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
             return f.read()
     except Exception:
         return ""
@@ -251,7 +252,7 @@ def _find_auto_repaired_path(
                     (proj_root / ".git").exists()
                     or (proj_root / "pyproject.toml").exists()
                     or (proj_root / "package.json").exists()
-                    or (proj_root / "config.yaml").exists()
+                    or (proj_root / "config.yaml").exists()  # config-reader: ok — target workspace marker, not Hermes config.yaml
                 ):
                     break
                 proj_root = proj_root.parent
@@ -441,20 +442,6 @@ def _apply_char_budget(result_dict: dict, content: str, offset: int, total_lines
 # Above this size, a wide read (limit > 200) gets a hint toward targeted reads.
 _LARGE_FILE_HINT_BYTES = 512_000
 
-# Device/fd paths whose reads hang the process. Checked by path only — no I/O.
-_BLOCKED_DEVICE_PATHS = frozenset({
-    "/dev/zero", "/dev/random", "/dev/urandom", "/dev/full",     # never reach EOF
-    "/dev/stdin", "/dev/tty", "/dev/console",                    # block on input
-    "/dev/stdout", "/dev/stderr",                                # nonsensical to read
-    "/dev/fd/0", "/dev/fd/1", "/dev/fd/2",                       # fd aliases
-})
-# /proc/<pid>/... (and /proc/<pid>/task/<tid>/...) files that leak secrets,
-# argv, memory layout (ASLR oracle: maps family, auxv, pagemap) or raw memory.
-_BLOCKED_PROC_SUFFIXES = (
-    "/fd/0", "/fd/1", "/fd/2",  # stdio aliases
-    "/environ", "/cmdline", "/maps", "/smaps", "/smaps_rollup", "/numa_maps",
-    "/mem", "/auxv", "/pagemap")
-
 
 def _file_ops_uses_host_paths(file_ops) -> bool:
     """True when *file_ops* targets the host filesystem (only then may we stat paths
@@ -494,51 +481,6 @@ def _rewrite_v4a_patch_paths_for_host(patch: str, path_to_resolved: dict, path_t
         lambda m: f"{m.group(1)}{_res(m.group(3), entry=m.group(2) == 'Delete')}", patch)
     return _V4A_MOVE_HEADER_RE.sub(
         lambda m: f"{m.group(1)}{_res(m.group(2), entry=True)} -> {_res(m.group(3), entry=True)}", patch)
-
-
-def _is_blocked_device_path(path: str) -> bool:
-    """Return True for concrete device/fd/proc paths that can hang reads or leak process state."""
-    normalized = os.path.normpath(_expand_tilde(path))
-    if normalized in _BLOCKED_DEVICE_PATHS:
-        return True
-    return normalized.startswith("/proc/") and normalized.endswith(_BLOCKED_PROC_SUFFIXES)
-
-
-def _is_blocked_device(filepath: str, base_dir: str | Path | None = None) -> bool:
-    """True if the path (literal, any symlink hop, or final realpath) is a blocked device.
-
-    Literal first so /dev/stdin is caught before resolving to a terminal path;
-    every symlink hop is checked so an alias cannot bypass the guard.
-    """
-    expanded = _expand_tilde(filepath)
-    if base_dir is not None and not os.path.isabs(expanded):
-        expanded = os.path.join(os.fspath(base_dir), expanded)
-    normalized = os.path.normpath(expanded)
-    if _is_blocked_device_path(normalized):
-        return True
-
-    seen: set[str] = set()
-    current = normalized
-    for _ in range(20):
-        try:
-            target = os.readlink(current)
-        except OSError:
-            break
-        if not os.path.isabs(target):
-            target = os.path.join(os.path.dirname(current), target)
-        target = os.path.normpath(target)
-        if _is_blocked_device_path(target):
-            return True
-        if target in seen:
-            break
-        seen.add(target)
-        current = target
-
-    try:
-        resolved = os.path.normpath(os.path.realpath(normalized))
-    except (OSError, ValueError):
-        return False
-    return _is_blocked_device_path(resolved)
 
 
 def _resolved_match_path(path: str, task_id: str) -> str:
@@ -1667,7 +1609,7 @@ def patch_tool(mode: str = "replace", path: str | None = None, old_string: str |
                     "Stop retrying with variations of the same old_string. "
                     "Either: (1) re-read the file fresh to verify current content, "
                     "(2) use a longer / more unique old_string with surrounding context lines, "
-                    "or (3) use write_file to replace the entire file if the targeted region is hard to anchor."
+                    "or (3) re-read the file in full, then use write_file to replace it."
                 )
             elif (
                 not has_diagnostic
@@ -1817,7 +1759,6 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
         # Structured like ``_warning`` above: text appended after the JSON
         # breaks every json.loads consumer (execute_code RPC, strict tool-message
         # providers) — #90322.
-        result_json = json.dumps(result_dict, ensure_ascii=False)
         if result_dict.get("truncated"):
             result_dict["_hint"] = (
                 f"Results truncated. Use offset={offset + limit} to see more, "

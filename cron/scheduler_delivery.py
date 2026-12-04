@@ -1829,6 +1829,118 @@ def _unresolved_delivery_outcome(job: dict, for_failure: bool) -> Optional[str]:
     return msg
 
 
+def _apply_job_delivery_verbosity(
+    job: dict, targets: list[dict], content: str, *, success: bool,
+) -> tuple[Any, Optional[str], bool]:
+    """Shape *content* per job/target verbosity; returns ``(user_cfg, content, suppressed)``."""
+    user_cfg = None
+    with contextlib.suppress(Exception):
+        user_cfg = _sched.load_config()
+    resolve_fn = getattr(_sched, "_resolve_delivery_verbosity", None)
+    apply_fn = getattr(_sched, "_apply_delivery_verbosity", None)
+    if resolve_fn and apply_fn:
+        verbosity = resolve_fn(job, [t.get("chat_id") for t in targets], user_cfg or {})
+        shaped = apply_fn(verbosity, content, success=success)
+        if shaped is None:
+            logger.info(
+                "Job '%s': delivery suppressed (delivery_verbosity=silent on success)",
+                job.get("name", job.get("id", "?")),
+            )
+            return user_cfg, None, True
+        content = shaped
+    return user_cfg, content, False
+
+
+def _enqueue_external_worker_delivery(
+    external_execution: str, job: dict, content: str, *, for_failure: bool,
+) -> Optional[str]:
+    """Forward an external cron worker's delivery through the durable gateway queue."""
+    from cron.delivery_queue import enqueue_and_wait, get_status
+    from cron.jobs import get_job
+
+    _record_delivery_verification(job, [])
+    error = enqueue_and_wait(external_execution, job, content, for_failure=for_failure)
+    delivery_status = get_status(external_execution)
+    if delivery_status and delivery_status["status"] == "suppressed":
+        job["_notification_all_targets_suppressed"] = True
+    refreshed = get_job(job["id"]) or {}
+    job["last_delivery_queued"] = refreshed.get("last_delivery_queued")
+    return error
+
+
+def _deliver_to_target(
+    job: dict,
+    target: dict,
+    content: str,
+    cleaned_delivery_content: str,
+    media_files: list,
+    *,
+    adapters=None,
+    loop=None,
+    config=None,
+    user_cfg=None,
+    for_failure: bool = False,
+    notify_delivery: bool = False,
+    mirror_enabled: bool = False,
+    mirror_text: str = "",
+    delivery_errors: list,
+    unverified_targets: list,
+) -> int:
+    """Deliver a single cron target, returning 1 if suppressed else 0."""
+    from gateway.warning_notifications import warning_notifications_enabled
+
+    if (
+        for_failure
+        and target["platform"] != BOT_CHAT_PLATFORM
+        and not warning_notifications_enabled(target["platform"], user_cfg)
+    ):
+        return 1
+    # Bot Chat owns admission; never concurrently resume a live owner's transcript.
+    if target["platform"] == BOT_CHAT_PLATFORM:
+        bot_chat_error = _deliver_to_bot_chat(job, content, target["chat_id"], for_failure=for_failure)
+        suppressed_inc = int(bool(job.pop("_notification_all_targets_suppressed", False)))
+        if bot_chat_error:
+            receipt_target = f"bot-chat:{target['chat_id'] or '(own)'}"
+            receipt = job.get("_bot_chat_delivery_receipts", {}).get(receipt_target)
+            if not receipt or receipt["status"] not in ("queued", "claimed"):
+                delivery_errors.append(bot_chat_error)
+            if receipt and receipt["status"] == "ambiguous":
+                unverified_targets.append(bot_chat_error)
+        return suppressed_inc
+    if target["platform"] == ROOM_PLATFORM:
+        room_error = deliver_to_room(job, content, target["chat_id"], for_failure=for_failure)
+        if room_error:
+            delivery_errors.append(room_error)
+        return 0
+    if target["platform"] == "local":
+        from gateway.session_cron import deliver_to_local_chat
+        from hermes_constants import get_hermes_home
+
+        local_error = deliver_to_local_chat(
+            get_hermes_home(), target["chat_id"], cleaned_delivery_content, diagnostic=for_failure,
+        )
+        if local_error:
+            delivery_errors.append(local_error)
+        return 0
+
+    t = _prepare_target_delivery(
+        job, target, adapters=adapters, loop=loop, config=config,
+        notify_delivery=notify_delivery,
+        mirror_enabled=mirror_enabled, mirror_text=mirror_text, delivery_errors=delivery_errors,
+    )
+    if t is None:
+        return 0
+    target_errors: list = []
+    delivered = t.live_adapter_ready and _deliver_via_live_adapter(
+        t, cleaned_delivery_content, media_files,
+        target_errors=target_errors, delivery_errors=delivery_errors,
+        unverified_targets=unverified_targets,
+    )
+    if not delivered:
+        _deliver_standalone(t, cleaned_delivery_content, media_files, target_errors, delivery_errors)
+    return 0
+
+
 def _deliver_result(
     job: dict,
     content: str,
@@ -1854,49 +1966,17 @@ def _deliver_result(
         return _unresolved_delivery_outcome(job, for_failure)
 
     # ── Delivery verbosity (issue #924) ──────────────────────────────────
-    # Resolve per-job → per-chat@target → default 'full', then shape the
-    # content. Error deliveries (success=False / for_failure=True) always pass
-    # through untouched so silent/result_only/summary can never swallow a failure alert.
-    user_cfg = None
-    with contextlib.suppress(Exception):
-        user_cfg = _sched.load_config()
-    verbosity_cfg = user_cfg or {}
-    resolve_fn = getattr(_sched, "_resolve_delivery_verbosity", None)
-    apply_fn = getattr(_sched, "_apply_delivery_verbosity", None)
-    if resolve_fn and apply_fn:
-        _verbosity = resolve_fn(
-            job, [t.get("chat_id") for t in targets], verbosity_cfg
-        )
-        _shaped = apply_fn(_verbosity, content, success=success)
-        if _shaped is None:
-            logger.info(
-                "Job '%s': delivery suppressed (delivery_verbosity=silent on success)",
-                job.get("name", job.get("id", "?")),
-            )
-            return None
-        content = _shaped
+    # Error deliveries always pass untouched so silent/result_only never swallow alerts.
+    user_cfg, content, suppressed = _apply_job_delivery_verbosity(job, targets, content, success=success)
+    if suppressed or content is None:
+        return None
 
-    # Restart-safe workers have no live gateway adapters: hand the send back through a durable
-    # queue so the current or replacement gateway performs it with relay/E2EE parity. The execution
-    # id is the idempotency key (the queue never retries an uncertain claimed send). Match on THIS
-    # job's own attempt: a worker's script may dispatch another job in-process (`hermes cron run`),
-    # and that nested delivery must not be keyed under the outer execution id.
+    # Restart-safe workers have no live gateway adapters: hand the send back via durable queue.
     external_execution = os.environ.get("_HERMES_CRON_EXTERNAL_WORKER", "")
     if (external_execution and adapters is None
             and external_execution == str(job.get("execution_id") or "")
             and any(target["platform"] not in (BOT_CHAT_PLATFORM, ROOM_PLATFORM) for target in targets)):
-        from cron.delivery_queue import enqueue_and_wait
-
-        _record_delivery_verification(job, [])
-        error = enqueue_and_wait(external_execution, job, content, for_failure=for_failure)
-        from cron.delivery_queue import get_status
-        delivery_status = get_status(external_execution)
-        if delivery_status and delivery_status["status"] == "suppressed":
-            job["_notification_all_targets_suppressed"] = True
-        from cron.jobs import get_job
-        refreshed = get_job(job["id"]) or {}
-        job["last_delivery_queued"] = refreshed.get("last_delivery_queued")
-        return error
+        return _enqueue_external_worker_delivery(external_execution, job, content, for_failure=for_failure)
 
     from gateway.config import load_gateway_config
 
@@ -1971,54 +2051,13 @@ def _deliver_result(
     delivery_errors = []
     suppressed_targets = 0  # local: `job` is snapshotted into durable deferred records mid-loop
     for target in targets:
-        # A failure notice for a platform that hides warning notifications is a suppressed
-        # disposition, not a send; requested (non-failure) results are never gated.
-        from gateway.warning_notifications import warning_notifications_enabled
-        if (for_failure and target["platform"] != BOT_CHAT_PLATFORM
-                and not warning_notifications_enabled(target["platform"], user_cfg)):
-            suppressed_targets += 1
-            continue
-        # Bot Chat owns admission; never concurrently resume a live owner's transcript.
-        if target["platform"] == BOT_CHAT_PLATFORM:
-            bot_chat_error = _deliver_to_bot_chat(job, content, target["chat_id"], for_failure=for_failure)
-            suppressed_targets += job.pop("_notification_all_targets_suppressed", False)
-            if bot_chat_error:
-                receipt_target = f"bot-chat:{target['chat_id'] or '(own)'}"
-                receipt = job.get("_bot_chat_delivery_receipts", {}).get(receipt_target)
-                if not receipt or receipt["status"] not in ("queued", "claimed"):
-                    delivery_errors.append(bot_chat_error)
-                if receipt and receipt["status"] == "ambiguous":
-                    unverified_targets.append(bot_chat_error)
-            continue
-        if target["platform"] == ROOM_PLATFORM:
-            room_error = deliver_to_room(job, content, target["chat_id"], for_failure=for_failure)
-            if room_error:
-                delivery_errors.append(room_error)
-            continue
-        if target["platform"] == "local":
-            from gateway.session_cron import deliver_to_local_chat
-            from hermes_constants import get_hermes_home
-            local_error = deliver_to_local_chat(get_hermes_home(), target["chat_id"],
-                                                cleaned_delivery_content, diagnostic=for_failure)
-            if local_error:
-                delivery_errors.append(local_error)
-            continue
-
-        t = _prepare_target_delivery(
-            job, target, adapters=adapters, loop=loop, config=config,
-            notify_delivery=notify_delivery,
-            mirror_enabled=mirror_enabled, mirror_text=mirror_text, delivery_errors=delivery_errors)
-        if t is None:
-            continue
-        target_errors: list = []
-        delivered = t.live_adapter_ready and _deliver_via_live_adapter(
-            t, cleaned_delivery_content, media_files,
-            target_errors=target_errors, delivery_errors=delivery_errors,
-            unverified_targets=unverified_targets,
+        suppressed_targets += _deliver_to_target(
+            job, target, content, cleaned_delivery_content, media_files,
+            adapters=adapters, loop=loop, config=config, user_cfg=user_cfg,
+            for_failure=for_failure, notify_delivery=notify_delivery,
+            mirror_enabled=mirror_enabled, mirror_text=mirror_text,
+            delivery_errors=delivery_errors, unverified_targets=unverified_targets,
         )
-        if not delivered:
-            _deliver_standalone(
-                t, cleaned_delivery_content, media_files, target_errors, delivery_errors)
 
     # Filter-time drops apply to every target; report them once. A run whose every target was
     # suppressed sent nothing, so there is no drop to report.

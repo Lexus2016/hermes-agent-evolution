@@ -114,7 +114,7 @@ class TestAutoAddTerminalLogic:
         from tools.delegate_tool import _expand_parent_toolsets
 
         parent_toolsets = {"file", "web"}
-        child_toolsets = _strip_blocked_tools(["file", "web"])
+        _strip_blocked_tools(["file", "web"])
         assert _goal_needs_terminal("Run git log")
         expanded = _expand_parent_toolsets(parent_toolsets)
         assert "terminal" not in expanded  # guard prevents add
@@ -155,10 +155,38 @@ class TestToolsetAdjustedSignal:
             entry["toolset_adjusted"] = {"added": ["terminal"]}
         assert "toolset_adjusted" not in entry
 
-    def test_signal_absent_on_default_child(self):
-        """A plain child with no _toolset_adjusted attr → no signal."""
-        child = SimpleNamespace(_delegate_role="leaf")
-        entry = {"status": "completed"}
-        if getattr(child, "_toolset_adjusted", False):
-            entry["toolset_adjusted"] = {"added": ["terminal"]}
-        assert "toolset_adjusted" not in entry
+
+class TestSoftVerbTerminalGate:
+    """#150: soft ambiguous verbs do not trigger blocked_no_terminal while hard verbs do."""
+
+    @staticmethod
+    def _child(toolsets):
+        return SimpleNamespace(enabled_toolsets=toolsets)
+
+    def test_soft_verb_file_goal_proceeds_without_terminal(self):
+        from tools.delegate_tool import _child_blocked_no_terminal
+
+        for goal in [
+            "check the analysis JSON in ~/.hermes/evolution and draft issues",
+            "run the analysis stage over the latest scan output",
+            "test the drafted issue bodies against the template",
+            "file the drafted issues with gh",
+            "build the report from the merged analysis",
+        ]:
+            child = self._child(["file", "web"])
+            assert _child_blocked_no_terminal(0, goal, child) is None
+
+    def test_hard_verb_without_terminal_still_blocked(self):
+        from tools.delegate_tool import _child_blocked_no_terminal
+
+        for goal in [
+            "ssh into the host and check uptime",
+            "docker build the image and push it",
+            "run pytest on the new test file",
+            "pip install the pinned dependencies",
+            "restart the service with systemctl",
+        ]:
+            child = self._child(["file", "web"])
+            out = _child_blocked_no_terminal(0, goal, child)
+            assert out is not None
+            assert out["exit_reason"] == "blocked_no_terminal"

@@ -89,7 +89,7 @@ def _dumps(payload: dict[str, Any]) -> str:
 
 _MAX_CONSECUTIVE_CRON_FAILURES = 3
 _CRON_RETRY_WINDOW_SECONDS = 300.0  # failures older than this are forgotten
-_cron_failure_tracker: Dict[str, List[float]] = {}
+_cron_failure_tracker: dict[str, list[float]] = {}
 _cron_failure_tracker_lock = threading.Lock()
 
 
@@ -147,7 +147,7 @@ def _format_cron_error(
     return "\n".join(parts)
 
 
-def _validate_cron_action(action: Optional[str]) -> Tuple[str, Optional[str]]:
+def _validate_cron_action(action: Optional[str]) -> tuple[str, Optional[str]]:
     """Normalize and validate the cron action parameter.
 
     Returns ``(normalized_action, error)``; ``error`` is ``None`` when valid.
@@ -210,6 +210,7 @@ def _cron_preflight_check() -> Optional[str]:
     try:
         result = subprocess.run(
             [crontab, "-l"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=10,

@@ -28,10 +28,12 @@ from agent.file_safety import get_write_denied_error
 from tools.file_operations_common import (
     ExecuteResult, PatchResult, ReadResult, SearchResult, WriteResult,
     _UTF8_BOM, _detect_line_ending, _has_bom, _normalize_line_endings, _strip_bom,
-    _strip_terminal_fence_leaks, normalize_read_pagination, normalize_search_pagination)
+    _strip_terminal_fence_leaks, classify_file_error, normalize_read_pagination,
+    normalize_search_pagination)
 from tools.file_operations_lint import LINTERS_INPROC, LintMixin, _FAIL_CLOSED_INPROC_EXTS
-from tools.file_operations_search import SearchMixin
+from tools.file_operations_search import SearchMixin, _enrich_search_parse_error
 from tools import file_operations_native as _native_io
+from tools.tool_output_limits import DEFAULT_MAX_LINE_LENGTH as MAX_LINE_LENGTH
 
 logger = logging.getLogger(__name__)
 
@@ -1350,7 +1352,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         file_size, status = self._probe_regular_file(path)
         if status == "missing" or status == "unreadable":
             err, sims = self._diagnose_read_failure(path)
-            return ReadResult(error=err, similar_files=sims)
+            return ReadResult(error=err, not_found=(status == "missing"), similar_files=sims)
         if status == "not_regular":
             return self._not_regular_error(path)
         if status not in ("ok", "bad_size"):

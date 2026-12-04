@@ -1304,7 +1304,7 @@ def test_cron_worker_pinned_snapshot_immune_to_conflict_markers_in_live_tree(
 ):
     """#3498: A dirty / mid-merge checkout with conflict markers must not break external cron
     worker dispatch; dispatch must resolve and run from a clean pinned snapshot of HEAD."""
-    import cron.scheduler as scheduler
+    from cron import scheduler
     from cron.scheduler_worker_env import resolve_worker_tree
     from tools.process_registry import GatewayChildDispatch
 

@@ -55,7 +55,7 @@ def cron_seconds_setting(env_name: str, config_key: str, default: float) -> floa
             return default
         cfg = load_user_config_effective(cfg_path)
     except Exception as exc:  # config plane down: a tick must not fail on a tuning read
-        logger.debug("cron.%s: config read failed (%s); using default %ss", config_key, exc, default)
+        logger.debug("cron.%s: config read failed (%s); using default %ss", config_key, exc, default, exc_info=True)
         return default
     cron_cfg = cfg.get("cron") if isinstance(cfg, dict) else None
     raw_cfg = cron_cfg.get(config_key) if isinstance(cron_cfg, dict) else None

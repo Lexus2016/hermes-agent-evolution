@@ -222,6 +222,40 @@ _INDICATOR_ESCAPE_COST = 4
 _SEND_COOLDOWN_CAP_SECONDS = 300.0
 # Idle per-chat send locks are pruned once the map reaches this many entries.
 _CHAT_SEND_LOCK_PRUNE_AT = 512
+
+
+class _ChatSendLockHandle:
+    """Per-chat ``asyncio.Lock`` wrapper that is reentrant within one asyncio task."""
+
+    def __init__(self, lock: asyncio.Lock) -> None:
+        self._lock = lock
+        self._owner: Any = None
+        self._depth = 0
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+    async def __aenter__(self) -> "_ChatSendLockHandle":
+        task = asyncio.current_task()
+        if task is not None and self._owner is task:
+            self._depth += 1
+            return self
+        await self._lock.acquire()
+        self._owner = task
+        self._depth = 1
+        return self
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.release_sync()
+
+    def release_sync(self) -> None:
+        if self._depth > 1:
+            self._depth -= 1
+            return
+        self._depth = 0
+        self._owner = None
+        if self._lock.locked():
+            self._lock.release()
 # Shaved off a recorded cooldown so a caller that DELIBERATELY waited the penalty out
 # (_send_with_retry sleeps retry_after + jitter) is never gated by scheduling jitter on the way
 # back in. Irrelevant to the gate's purpose: the penalties it absorbs are 9-269s.
@@ -582,13 +616,13 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             global_rate=self._coerce_float_extra(
                 "send_global_rate", 25.0, min_value=0.1, max_value=30.0))
         # One in-flight send per chat, so a split message lands contiguously (see _chat_send_lock).
-        self._chat_send_locks: Dict[str, asyncio.Lock] = {}
+        self._chat_send_locks: dict[str, asyncio.Lock] = {}
         # Task holding each chat's gate, so a nested acquire in the same task passes through.
-        self._chat_send_gate_holders: Dict[str, Any] = {}
+        self._chat_send_gate_holders: dict[str, Any] = {}
         # Flood-refused sends: remember the platform's wait per chat so the next send fails closed
         # locally instead of firing another doomed request into an active penalty (see
         # _record_send_cooldown).
-        self._telegram_send_cooldown_until: Dict[str, float] = {}
+        self._telegram_send_cooldown_until: dict[str, float] = {}
         # Transient sendChatAction failures recur on every keep-typing tick; back off per chat.
         self._telegram_typing_cooldown_until: dict[str, float] = {}
         self._telegram_typing_cooldown_seconds: float = self._coerce_float_extra(
@@ -1114,10 +1148,16 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         return any(marker in str(error).lower() for marker in ("message to be replied not found", "reply message not found"))
 
     async def _send_with_dm_topic_reply_anchor_retry(
-        self, send_fn: Any, send_kwargs: dict[str, Any], metadata: Optional[dict[str, Any]], media_label: str, reset_media: Optional[Any] = None) -> Any:
+        self, send_fn: Any, send_kwargs: dict[str, Any], metadata: Optional[dict[str, Any]],
+        media_label: Any, reset_media: Any = None, *extra: Any, chat_id: Any = None) -> Any:
         """Send private-topic media, retrying a deleted anchor or a dead topic one step at a time. Serialized per chat with
         ``send()`` so a file upload cannot land between two chunks of the text it accompanies."""
-        async with self._media_send_slot(send_kwargs.get("chat_id")):
+        if (media_label is None or isinstance(media_label, int)) and isinstance(reset_media, str):
+            # Legacy 6-arg signature: (send_fn, send_kwargs, metadata, reply_to_message_id, media_label, reset_media=None, chat_id=None)
+            media_label = reset_media
+            reset_media = extra[0] if extra else None
+        target_chat = chat_id if chat_id is not None else send_kwargs.get("chat_id")
+        async with self._media_send_slot(target_chat):
             same_thread_retried = False  # a one-off "thread not found" flake retries the same thread first, as send() does
             while True:  # anchor drop / same thread once / chat root, so it ends
                 try:
@@ -3531,7 +3571,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             # partially delivered split reports its undelivered tail. format_message escapes the
             # "(1/2)" indicator along with the chunk body.
             raw_chunks, chunks = self._chunks_for_send(content)
-            message_ids: List[str] = []
+            message_ids: list[str] = []
             thread_id = self._metadata_thread_id(metadata)
             requested_thread_id = self._message_thread_id_for_send(thread_id)
             used_thread_fallback = False
@@ -3600,6 +3640,48 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             success=True, message_id=delivered[0] if delivered else None,
             raw_response={
                 "message_ids": list(delivered), "requested_thread_id": requested_thread_id, "thread_fallback": used_thread_fallback})
+
+    @staticmethod
+    def _split_at_chunk_boundary(
+        content: str, raw_chunks: "list[str]", delivered: int) -> "tuple[str, str]":
+        """``(delivered_prefix, undelivered_tail)`` as exact slices of ``content``."""
+        bodies = [re.sub(r" \(\d+/\d+\)$", "", chunk) for chunk in raw_chunks]
+        offset = 0
+        for body in bodies[:delivered]:
+            found = content.find(body, offset)
+            if found < 0:
+                return "".join(bodies[:delivered]), "".join(bodies[delivered:])
+            offset = found + len(body)
+        return content[:offset], content[offset:]
+
+    def _partial_send_result(
+        self, failure: SendResult, content: str, raw_chunks: "list[str]", delivered_ids: "list[str]") -> SendResult:
+        """Re-stamp a mid-loop chunk failure with what already landed."""
+        if not delivered_ids or not raw_chunks or len(delivered_ids) >= len(raw_chunks):
+            return failure
+        if self._is_timeout_error(str(failure.error or "")):
+            logger.debug("[%s] Split send failed ambiguously (%s); not reporting a resumable tail",
+                         self.name, failure.error)
+            return failure
+        delivered = len(delivered_ids)
+        prefix, tail = self._split_at_chunk_boundary(content, raw_chunks, delivered)
+        raw = dict(failure.raw_response) if isinstance(failure.raw_response, dict) else {}
+        raw.update({
+            "partial_overflow": True, "delivered_chunks": delivered, "total_chunks": len(raw_chunks),
+            "last_message_id": delivered_ids[-1], "delivered_prefix": prefix, "undelivered_tail": tail,
+            "delivered_message_ids": tuple(delivered_ids),
+            "undelivered_chunks": tuple(raw_chunks[delivered:]),
+            "continuation_message_ids": tuple(delivered_ids[1:]),
+        })
+        logger.warning(
+            "[%s] Split send stopped at %d/%d chunks; reporting the undelivered tail so the caller "
+            "resumes instead of re-sending the whole reply: %s",
+            self.name, delivered, len(raw_chunks), failure.error)
+        return SendResult(
+            success=False, message_id=delivered_ids[-1], error=failure.error,
+            retryable=failure.retryable, retry_after=failure.retry_after,
+            error_kind=failure.error_kind, raw_response=raw,
+            continuation_message_ids=tuple(delivered_ids[1:]))
 
     @staticmethod
     def _with_partial_send(
@@ -3846,7 +3928,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 return None
         return None
 
-    def _chunks_for_send(self, content: str) -> "tuple[List[str], List[str]]":
+    def _chunks_for_send(self, content: str) -> "tuple[list[str], list[str]]":
         """``(raw_chunks, wire_chunks)`` for a ``send()`` payload.
 
         Chunking the RAW text (the split ``_edit_overflow_split`` already uses) keeps every chunk
@@ -5291,7 +5373,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         self._chat_send_gate_cms[key] = cm
         return True
 
-    async def _release_chat_send_gate(self, chat_id: Any, acquired: bool) -> None:
+    def _release_chat_send_gate(self, chat_id: Any, acquired: bool) -> None:
         """Release a gate taken by ``_acquire_chat_send_gate``; a no-op for a reentrant pass-through."""
         if not acquired:
             return
@@ -5302,76 +5384,51 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         if hasattr(self, "_chat_send_gate_cms"):
             cm = self._chat_send_gate_cms.pop(key, None)
         if cm is not None:
-            try:
-                await cm.__aexit__(None, None, None)
-            except (RuntimeError, StopAsyncIteration):
-                pass
+            cm.release_sync()
 
-    def _chat_send_lock(self, chat_id: str) -> asyncio.Lock:
-        """The send lock for one chat: one message at a time, so its chunks land contiguously.
-
-        Nothing above the adapter serializes by CHAT — ``gateway/turn_lease.py`` serializes per
-        SESSION — so two sources aimed at the same chat (a cron report and a DM reply, a
-        notification landing mid-turn) interleaved their chunks: two concurrent 3-chunk sends
-        measured as a perfect A-B-A-B-A-B alternation. The reader then sees part 1, an unrelated
-        message, then part 2 — a reply that visibly stops mid-sentence. ``asyncio.Lock`` wakes
-        waiters FIFO, so arrival order survives and no separate queue machinery is needed.
-
-        Held only around the chunk loop: never across ``_wait_for_reconnection``, so a dead
-        transport cannot park every other chat's sends behind it.
-        """
-        if not hasattr(self, "_chat_send_locks"):
-            self._chat_send_locks = {}
+    def _chat_send_lock(self, chat_id: Any) -> _ChatSendLockHandle:
+        """The send lock for one chat: one message at a time, reentrant within one task."""
+        locks = self.__dict__.setdefault("_chat_send_locks", {})
+        handles = self.__dict__.setdefault("_chat_send_lock_handles", {})
         key = self._chat_key(chat_id)
-        lock = self._chat_send_locks.get(key)
-        if lock is None:
-            # Prune idle chats first: one entry per chat ever messaged would otherwise accumulate
-            # for the process's lifetime.
-            if len(self._chat_send_locks) >= _CHAT_SEND_LOCK_PRUNE_AT:
-                for idle in [k for k, v in self._chat_send_locks.items() if not v.locked()]:
-                    del self._chat_send_locks[idle]
-            lock = self._chat_send_locks[key] = asyncio.Lock()
-        return lock
+        handle = handles.get(key)
+        if handle is None:
+            if len(locks) >= _CHAT_SEND_LOCK_PRUNE_AT:
+                for idle in [k for k, v in locks.items() if not v.locked()]:
+                    del locks[idle]
+                    handles.pop(idle, None)
+            lock = locks.setdefault(key, asyncio.Lock())
+            handle = handles[key] = _ChatSendLockHandle(lock)
+        return handle
 
     def _record_send_cooldown(self, chat_id: str, wait: float) -> None:
-        """Remember a flood refusal so the next send to this chat fails closed WITHOUT an API call.
-
-        Telegram lengthens a penalty while a bot keeps hammering it, and production does exactly
-        that: of 1,253 flood refusals over four days, most arrive in bursts of 7-14 per second
-        inside ONE penalty window (every wait 9-269s — never the 1-3s a marginal per-second overrun
-        would give). Each of those is a wasted round-trip that also feeds the ban. Same shape as
-        ``_record_typing_cooldown``; the returned result stays ``_flood_cap_result``, so the
-        delivery ledger still owns redelivery once the wait has passed.
-        """
-        if not hasattr(self, "_telegram_send_cooldown_until"):
-            self._telegram_send_cooldown_until = {}
+        """Remember a flood refusal so the next send to this chat fails closed WITHOUT an API call."""
+        until = self.__dict__.setdefault("_telegram_send_cooldown_until", {})
         try:
             delay = float(wait)
         except (TypeError, ValueError):
             return
-        # Capped like the typing cooldown: a bogus or huge wait must not park a chat for hours —
-        # the ledger row's own deadline, not this gate, decides when redelivery may run.
-        self._telegram_send_cooldown_until[self._chat_key(chat_id)] = time.monotonic() + max(
+        until[self._chat_key(chat_id)] = time.monotonic() + max(
             0.0, min(delay, _SEND_COOLDOWN_CAP_SECONDS) - _SEND_COOLDOWN_SETTLE_SECONDS)
 
     def _send_cooldown_remaining(self, chat_id: str) -> float:
         """Seconds left on this chat's flood cooldown (``0.0`` when clear); expired entries drop."""
-        if not hasattr(self, "_telegram_send_cooldown_until"):
-            self._telegram_send_cooldown_until = {}
-            return 0.0
-        until = self._telegram_send_cooldown_until.get(self._chat_key(chat_id))
+        until_map = self.__dict__.setdefault("_telegram_send_cooldown_until", {})
+        key = self._chat_key(chat_id)
+        until = until_map.get(key)
         if until is None:
             return 0.0
         remaining = until - time.monotonic()
         if remaining <= 0:
-            self._telegram_send_cooldown_until.pop(self._chat_key(chat_id), None)
+            until_map.pop(key, None)
             return 0.0
         return remaining
 
     def _clear_send_cooldown(self, chat_id: str) -> None:
         """Drop this chat's cooldown after a send lands — the penalty is demonstrably over."""
-        if hasattr(self, "_telegram_send_cooldown_until"):
-            self._telegram_send_cooldown_until.pop(self._chat_key(chat_id), None)
+        until_map = self.__dict__.get("_telegram_send_cooldown_until")
+        if isinstance(until_map, dict):
+            until_map.pop(self._chat_key(chat_id), None)
 
     def _record_typing_cooldown(self, chat_id: str, exc: Exception) -> None:
         """Suppress Telegram typing refreshes for this chat after transient failures."""
@@ -5384,49 +5441,21 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             delay = self._telegram_typing_cooldown_seconds
         self._telegram_typing_cooldown_until[str(chat_id)] = asyncio.get_running_loop().time() + max(1.0, min(delay, 300.0))
 
-    # --- per-chat send ordering + flood cooldown (#114396) ---------------------------------------------
-    # Both keyed by the Bot-API-normalized chat id: the text path passes the raw chat_id while the media
-    # funnel's send_kwargs carry the normalized value. ``__dict__.setdefault``: tests build adapters via
-    # ``object.__new__()`` (no __init__).
-
-    @contextlib.asynccontextmanager
-    async def _chat_send_lock(self, chat_id: Any):
-        """FIFO per-chat gate around outgoing API calls, reentrant within one asyncio task (media paths
-        nest: send_voice → send_document, and ``super().send_*`` fallbacks reach ``send()``; a plain
-        ``asyncio.Lock`` re-acquired by its holder would wedge that chat's sends for good)."""
-        key = str(normalize_telegram_chat_id(chat_id))
-        locks: dict[str, asyncio.Lock] = self.__dict__.setdefault("_telegram_chat_send_locks", {})
-        owners: dict[str, asyncio.Task] = self.__dict__.setdefault("_telegram_chat_send_lock_owners", {})
-        task = asyncio.current_task()
-        if owners.get(key) is task:
-            yield
-            return
-        lock = locks.setdefault(key, asyncio.Lock())
-        async with lock:
-            owners[key] = task
-            try:
-                yield
-            finally:
-                owners.pop(key, None)
-                if not getattr(lock, "_waiters", None):  # nobody queued: drop the entry (bounded dict)
-                    locks.pop(key, None)
-
     def _record_send_flood_cooldown(self, chat_id: Any, wait: float) -> SendResult:
         """A send refused with ``retry_after=wait`` arms a per-chat window during which ``send()`` fails
-        closed locally (same ``flood_control:<s>`` result, so ledger recognition and redelivery timing are
-        unchanged) instead of firing more requests into a penalty Telegram lengthens while it is hammered."""
+        closed locally instead of firing more requests into an active flood penalty."""
         until: dict[str, float] = self.__dict__.setdefault("_telegram_send_cooldown_until", {})
-        until[str(normalize_telegram_chat_id(chat_id))] = asyncio.get_running_loop().time() + max(1.0, min(float(wait), 300.0))
+        until[self._chat_key(chat_id)] = time.monotonic() + max(1.0, min(float(wait), _SEND_COOLDOWN_CAP_SECONDS))
         return _flood_cap_result(wait)
 
     def _send_flood_cooldown_remaining(self, chat_id: Any) -> Optional[float]:
         """Seconds left in this chat's flood window, or ``None`` when sends may go out."""
         until: dict[str, float] = self.__dict__.setdefault("_telegram_send_cooldown_until", {})
-        key = str(normalize_telegram_chat_id(chat_id))
+        key = self._chat_key(chat_id)
         deadline = until.get(key)
         if deadline is None:
             return None
-        remaining = deadline - asyncio.get_running_loop().time()
+        remaining = deadline - time.monotonic()
         if remaining > 0:
             return remaining
         until.pop(key, None)

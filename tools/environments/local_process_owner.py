@@ -122,7 +122,7 @@ def main():
     control = socket.socket(fileno=int(sys.argv[1]))
     control.settimeout(5)
     # Darwin gateway spawn shims have historically dropped start_new_session.
-    os.setsid()  # windows-footgun: ok — launched only on POSIX
+    os.setsid()  # windows-footgun: ok — launched only on POSIX; detached-spawn: ok — dedicated owner helper isolates & reaps group
     group = _owned_group()
     if group is None:
         raise RuntimeError("private process group unavailable")

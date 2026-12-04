@@ -1367,7 +1367,7 @@ _PROMPT_NAME_BY_SCOPE = {
 
 
 
-def _format_correction_focus(correction_hint: Dict[str, Any]) -> str:
+def _format_correction_focus(correction_hint: dict[str, Any]) -> str:
     """Build the focused-review preamble for a detected structured correction.
 
     Phase 1 (learn-from-corrections): when the turn was an INTERRUPT / DENY /

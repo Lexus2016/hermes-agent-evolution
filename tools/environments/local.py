@@ -30,7 +30,7 @@ from tools.environments.local_env_policy import (
     strip_profile_gate_env, strip_supervised_process_identity)
 from tools.environments.local_pythonpath import (
     _build_hermes_repo_root_aliases, _strip_hermes_owned_pythonpath_and_runtime_markers)
-from tools.environments.local_process import LocalProcessHandle
+from tools.environments.local_process import LocalProcessHandle, spawn_owned_process
 
 
 _IS_WINDOWS = platform.system() == "Windows"
@@ -1062,12 +1062,16 @@ def _kill_process_group_posix(proc) -> None:
             pass
         _sweep_escaped_descendants(descendants, pgid)
         return
+    has_identity = getattr(proc, "_hermes_process_identity", None) is not None or expected_start is None
+    if has_identity and _owned_process_group(proc) != pgid:
+        _cleanup_incomplete()
+        return
     try:  # psutil children snapshot; empty on any failure (must never break the kill)
         import psutil
         descendants = psutil.Process(proc.pid).children(recursive=True)
     except Exception:
         descendants = []
-    if _owned_process_group(proc) != pgid:
+    if has_identity and _owned_process_group(proc) != pgid:
         # The lookup above may have raced PID recycling. Do not adopt its children.
         _cleanup_incomplete()
         return
@@ -1080,7 +1084,12 @@ def _kill_process_group_posix(proc) -> None:
         try:
             os.killpg(pgid, signal.SIGTERM)  # windows-footgun: ok — POSIX only (see _IS_WINDOWS gate in caller)
             if not _wait_for_group_exit(proc, pgid, 1.0):
-                if not _leader_is_ours(pgid, expected_start):
+                if has_identity:
+                    if _owned_process_group(proc) != pgid:
+                        _cleanup_incomplete()
+                        _sweep_escaped_descendants(descendants, pgid)
+                        return
+                elif not _leader_is_ours(pgid, expected_start):
                     # Leader exited during the grace window; do not escalate to
                     # SIGKILL on a possibly-recycled PGID.
                     return
@@ -1097,6 +1106,9 @@ def _kill_process_group_posix(proc) -> None:
             # must not escape: the caller still owns the output it drained. Signal the known
             # PIDs instead so a live child (a group we may not signal) cannot outlive us.
             _kill_known_pids(proc, descendants)
+            return
+        except OSError:
+            _cleanup_incomplete()
             return
     _sweep_escaped_descendants(descendants, pgid)
 
@@ -1236,20 +1248,21 @@ class LocalEnvironment(BaseEnvironment):
             cmd_string = _prepend_shell_init(cmd_string, _resolve_shell_init_files())
         args = [bash, *(["-l"] if login else []), "-c", cmd_string]
         self._recover_cwd()
-        # Not spawn_owned: an awaited command needs no spawn-ledger entry; own_process_groups below hands
-        # its group to the owner-death supervisor and _wait_for_process releases it.
-        proc = subprocess.Popen(
+        # Windows uses raw Popen; POSIX spawns inside a private lifetime owner
+        # (spawn_owned_process) AND registers the group with own_process_groups below.
+        spawn = subprocess.Popen if _IS_WINDOWS else spawn_owned_process
+        proc = spawn(
             args, text=True, env=run_env, encoding="utf-8", errors="replace",
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
-            # detached-spawn: ok — owned via own_process_groups right below
-            start_new_session=True, cwd=self.cwd,
-            **({"creationflags": windows_hide_flags()} if _IS_WINDOWS else {}))
+            cwd=self.cwd,
+            **({"creationflags": windows_hide_flags(), "start_new_session": True} if _IS_WINDOWS else {}))  # detached-spawn: ok — Windows only (own_process_groups owns it on POSIX)
         if not _IS_WINDOWS:
             # The command dies with this process however it dies: a SIGKILLed / OOM-killed host left a
             # running `npm run dev` or `sleep` on init. Released once the wait returns (see below).
             own_process_groups([proc.pid])
             proc._hermes_owned_pgid = proc.pid
+            _capture_process_identity(proc)
             with contextlib.suppress(ProcessLookupError):
                 proc._hermes_pgid = os.getpgid(proc.pid)
                 # Record the group leader's start-time fingerprint so _kill_process can
@@ -1279,8 +1292,17 @@ class LocalEnvironment(BaseEnvironment):
         try:
             (_kill_process_windows if _IS_WINDOWS else _kill_process_group_posix)(proc)
         except OSError:  # ProcessLookupError / PermissionError included
-            with contextlib.suppress(Exception):
-                proc.kill()
+            if _IS_WINDOWS:
+                with contextlib.suppress(Exception):
+                    proc.kill()
+            else:
+                _cleanup_incomplete()
+
+    def _kill_spawned_tree(self, spawned) -> None:
+        """The local timeout backstop must not retry cleanup using a bare, recycled PID."""
+        if _IS_WINDOWS:
+            return super()._kill_spawned_tree(spawned)
+        self._kill_process(spawned)
 
     def _force_kill_process(self, proc):
         """SIGKILL the whole group with no TERM grace or wait: the caller os._exit()s next."""
@@ -1289,21 +1311,28 @@ class LocalEnvironment(BaseEnvironment):
         if isinstance(proc, LocalProcessHandle):
             proc.terminate_owned(force=True, wait=False)
             return
+        expected_start = getattr(proc, "_hermes_pgid_start", None)
+        if getattr(proc, "_hermes_process_identity", None) is not None or expected_start is None:
+            pgid = _owned_process_group(proc)
+            if pgid is None:
+                _cleanup_incomplete()
+                return
+        else:
+            try:
+                pgid = getattr(proc, "_hermes_pgid", None) or os.getpgid(proc.pid)
+            except OSError:
+                _cleanup_incomplete()
+                return
+            if not _leader_is_ours(pgid, expected_start):
+                return
         try:
-            pgid = getattr(proc, "_hermes_pgid", None) or os.getpgid(proc.pid)
-            # PID-reuse guard (#43044): never signal a group whose leader's start time
-            # no longer matches the spawn-time baseline — the PGID may have been recycled
-            # onto an unrelated process group. Comparison is drift-tolerant (#117505);
-            # without a baseline keep the legacy best-effort behaviour.
-            if pgid != os.getpgrp() and _leader_is_ours(pgid, getattr(proc, "_hermes_pgid_start", None)):
+            if pgid != os.getpgrp():
                 os.killpg(pgid, signal.SIGKILL)  # windows-footgun: ok — POSIX only (_IS_WINDOWS returned above)
             else:
-                # The shared-group path snapshots and signals verified PIDs without a grace wait.
+                # The shared-group path snapshots and kills verified PIDs without a grace wait.
                 _kill_process_group_posix(proc)
         except OSError:
             logger.warning("Local process cleanup incomplete: owned process could not be signalled")
-        with contextlib.suppress(OSError):
-            proc.kill()
 
     def _extract_cwd_from_output(self, result: dict):
         """Base semantics plus: Git Bash ``pwd -P`` emits MSYS form on Windows —

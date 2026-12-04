@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Hybrid workflow optimization recipe: select > generate > edit (#2254).
 
 Implements the hybrid workflow recipe from 'From Static Templates to Dynamic Runtime
@@ -134,11 +133,7 @@ def route_workflow(
         name = getattr(sk, "name", "") or (
             sk.get("name") if isinstance(sk, Mapping) else ""
         )
-        desc = getattr(sk, "description", "") or (
-            sk.get("description") if isinstance(sk, Mapping) else ""
-        )
         name_lower = str(name).lower()
-        desc_lower = str(desc).lower()
 
         # Word token overlap
         words = [

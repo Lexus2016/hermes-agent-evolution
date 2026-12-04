@@ -52,14 +52,17 @@ def _redact_terminal_error_text(value: Any) -> str:
 
 from tools.registry import tool_error
 from tools.terminal_tool_lifecycle import (
-    _check_disk_usage_warning,
     _call_in_flight, _cleanup_inactive_envs, _create_configured_env,
     _evict_environment_for_task, cleanup_all_environments, ensure_task_env,
 )
 from tools.terminal_tool_config import (
-    _is_container_backend, _is_host_cwd, _is_mounted_host_cwd, _is_unusable_container_cwd,
-    _is_windows_drive_path, _parse_env_var, _plugin_env_flag, _quiet, _safe_getcwd, _tenv, _tenv_bool,
-    _in_sandbox_home, coerce_ssh_remote_cwd, home_profile_name, profile_container_key,
+    _SessionScope, _container_profile, _current_session_key, _current_session_profile,
+    _docker_has_host_access, _docker_session_isolation_enabled, _docker_volume_uses_host_path,
+    _has_isolation_overrides, _in_sandbox_home, _is_container_backend, _is_host_cwd,
+    _is_isolation_override_key, _is_mounted_host_cwd, _is_unusable_container_cwd,
+    _is_windows_drive_path, _parse_env_var, _plugin_env_flag, _qualify_task_key, _quiet,
+    _routed_home_task_key, _safe_getcwd, _session_scope, _sessionless_container_key, _tenv,
+    _tenv_bool, coerce_ssh_remote_cwd, home_profile_name, profile_container_key,
     translate_mounted_host_path,
 )
 from tools.terminal_tool_backends import (
@@ -115,63 +118,9 @@ def set_approval_callback(cb):
     _callback_tls.approval = cb
 
 
-def _current_session_key() -> str:
-    """Active gateway/WebUI session key, or "" outside sessions (ContextVar with
-    the ``get_session_env`` os.environ fallback for CLI/cron/tests)."""
-    from gateway.session_context import get_session_env
-
-    return get_session_env("HERMES_SESSION_KEY", "")
-
-
-def _current_session_profile() -> str:
-    """Active session's Hermes profile name, or "" (same lookup discipline as
-    :func:`_current_session_key`)."""
-    from gateway.session_context import get_session_env
-
-    return get_session_env("HERMES_SESSION_PROFILE", "")
-
-
-def _container_profile() -> str:
-    """Profile whose persistent container a session-bound command uses: the bound home's profile when it is not
-    the session's own (a profile-routed subagent runs in its target's home while the session, and the delivery
-    identity HERMES_SESSION_PROFILE carries, stay the parent's; that target may be the launch profile, reached
-    from a routed profile's chat), else the session's. A session with no profile name (a gateway launched as a
-    named profile stamps none on its own chats) is the launch profile's, so it keys that profile by name, like
-    the profile's Desktop sessions and its session-less work (:func:`_sessionless_container_key`)."""
-    from hermes_constants import get_hermes_home_override, profile_name_for_home
-    from tools.environments.local import _is_routed_home
-
-    override = get_hermes_home_override()
-    session = _current_session_profile()
-    bound = profile_name_for_home(override) if override else None
-    if bound and (bound != session if session else _is_routed_home(override)):
-        return bound
-    return session or home_profile_name()
-
-
 from tools.approval import (
     check_all_command_guards as _check_all_guards_impl,
 )
-
-
-def _docker_volume_uses_host_path(volume_spec: str) -> bool:
-    """Return True when a docker volume spec bind-mounts a host path."""
-    if not isinstance(volume_spec, str):
-        return False
-    vol = volume_spec.strip()
-    return bool(vol) and (
-        vol.startswith(("/", "~", "./", "../")) or
-        (len(vol) >= 3 and vol[1] == ":" and vol[2] in ("/", "\\"))
-    )
-
-
-def _docker_has_host_access(config: dict[str, Any]) -> bool:
-    """Return True when a Docker sandbox exposes host paths through bind mounts."""
-    if config.get("env_type") != "docker":
-        return False
-    if config.get("host_cwd") and config.get("docker_mount_cwd_to_workspace"):
-        return True
-    return any(_docker_volume_uses_host_path(vol) for vol in config.get("docker_volumes", []))
 
 
 def _check_all_guards(command: str, env_type: str,
@@ -206,7 +155,7 @@ _cleanup_running = False
 # Per-session streak counters for terminal invocations without observable state
 # change.  Used by the failure classifier to detect retry spirals and force a
 # tool switch or plan-check.  The agent may also read/write this directly.
-_terminal_streak_counts: Dict[str, int] = {}
+_terminal_streak_counts: dict[str, int] = {}
 
 
 def _increment_terminal_streak(task_id: Optional[str]) -> int:
@@ -228,7 +177,7 @@ def get_terminal_streak(task_id: Optional[str] = None) -> int:
 
 
 # Per-session tracker of consecutive IDENTICAL terminal failures (issue #1022).
-_terminal_failure_repeats: Dict[str, Tuple[str, int]] = {}
+_terminal_failure_repeats: dict[str, tuple[str, int]] = {}
 
 _DEFAULT_MAX_COMMAND_REPEATS = 3
 _MAX_COMMAND_REPEATS_CEILING = 20
@@ -496,130 +445,6 @@ def _resolve_container_alias(task_id: str) -> str:
             seen.add(key)
             key = _container_aliases[key]
     return key
-
-
-def _is_isolation_override_key(key: str) -> bool:
-    """An image (``docker_image``, a plugin backend's ``<backend>_image``) or ``env_type`` override."""
-    return key == "env_type" or key.endswith("_image")
-
-
-def _has_isolation_overrides(task_id: Optional[str]) -> bool:
-    """True when *task_id* registered image/env_type overrides — the single
-    "isolated RL/benchmark rollout" predicate shared by key resolution and
-    container creation so the two can't drift."""
-    overrides = _task_env_overrides.get(_qualify_task_key(task_id)) if task_id else None
-    return bool(overrides and any(_is_isolation_override_key(str(key)) for key in overrides))
-
-
-@dataclass(frozen=True)
-class _SessionScope:
-    """Backend identity + scoping predicates for one call, read once.
-
-    ``env_type`` is the scope-aware TERMINAL_ENV; ``persistent`` is
-    ``TERMINAL_CONTAINER_PERSISTENT``. Derived predicates:
-
-    * ``session_isolated`` — non-persistent sandboxes get per-session identities:
-      ``container_persistent: false`` means state must not survive or be shared
-      across sessions, so one shared sandbox contradicts it. Docker, plus plugin
-      backends declaring ``session_isolated_when_nonpersistent`` (sandboxes resumed
-      by name, where a shared deterministic name would let two ephemeral runs
-      attach one VM and delete it under each other).
-    * ``docker_session_isolated`` — docker-only view: the workspace mount and
-      session-scoped teardown paths must not fire for other backends.
-    * ``docker_profile_scoped`` — docker + ``container_persistent: true``: ONE
-      long-lived container per profile shared by every session (CLI, gateway,
-      WebUI). The session-key fallback in :func:`_resolve_container_task_id` stops
-      cross-profile SSH reuse; ungated it fragmented persistent Docker into one
-      container per gateway session, so this restores profile scoping for exactly
-      this backend/mode.
-    """
-    env_type: str
-    persistent: bool
-
-    @property
-    def session_isolated(self) -> bool:
-        if self.env_type != "docker" and not _plugin_env_flag(
-            self.env_type, "session_isolated_when_nonpersistent"
-        ):
-            return False
-        return not self.persistent
-
-    @property
-    def docker_session_isolated(self) -> bool:
-        return self.env_type == "docker" and self.session_isolated
-
-    @property
-    def docker_profile_scoped(self) -> bool:
-        return self.env_type == "docker" and self.persistent
-
-
-def _session_scope() -> _SessionScope:
-    """Bridge config → env once, then snapshot the backend scope for this call."""
-    _ensure_terminal_env_bridged()
-    return _SessionScope(
-        env_type=_tenv("TERMINAL_ENV", "local"),
-        persistent=_tenv_bool("TERMINAL_CONTAINER_PERSISTENT", "true"),
-    )
-
-
-def _docker_session_isolation_enabled() -> bool:
-    """See :attr:`_SessionScope.docker_session_isolated` (used by the docker builder)."""
-    return _session_scope().docker_session_isolated
-
-
-def _routed_home_task_key(profile_scoped: bool) -> Optional[str]:
-    """Key for a session-less task serving a routed (non-launch) profile home, else None.
-
-    A multiplexed host runs every profile's cron jobs without a session key; collapsing them all onto
-    ``"default"`` made profile B's cron tool calls reuse the environment the launch profile's job
-    created (its ``.env`` residue, its bridged ``TERMINAL_*``, its shell), so B ran with A's settings.
-    Persistent Docker keys the profile name exactly like B's session-bound work, so B keeps ONE
-    container instead of a second one per home path.
-    """
-    from hermes_constants import get_hermes_home_override, profile_name_for_home
-    from tools.environments.local import _is_routed_home
-
-    override = get_hermes_home_override()
-    if not override or not _is_routed_home(override):
-        return None
-    profile = profile_name_for_home(override) if profile_scoped else None
-    if profile:
-        return profile_container_key(profile)
-    try:
-        return f"home:{os.path.realpath(override)}"
-    except OSError:
-        return f"home:{override}"
-
-
-def _sessionless_container_key(profile_scoped: bool) -> str:
-    """Container key when no session is bound (CLI, cron, kanban dispatcher workers).
-
-    A routed home override keeps its existing key. Persistent Docker whose
-    process home is a named profile reuses ``profile:<name>`` — the same key
-    session-bound work of that profile uses. Dispatcher workers set
-    ``HERMES_HOME`` and clear session vars, so they are not a routed override;
-    without this they collapsed onto ``default`` and missed the profile sandbox.
-    The default profile, non-persistent backends, and a home outside the Hermes
-    root stay ``default`` (:func:`~tools.terminal_tool_config.home_profile_name` names the profile).
-    """
-    routed = _routed_home_task_key(profile_scoped)
-    if routed:
-        return routed
-    return profile_container_key(home_profile_name()) if profile_scoped else "default"
-
-
-def _qualify_task_key(key: str) -> str:
-    """Prefix a session-derived key with the routed profile/home, or return it unchanged.
-
-    A multiplexed host serves every profile in one process, and session ids are not
-    profile-unique (a header-less API client's ``api-<digest>`` fingerprint, a DM chat id
-    shared by two bots), so raw session keys in ``_active_environments`` / ``_session_cwd``
-    would hand profile B the sandbox and cwd profile A created (#123989). Persistent Docker
-    already keys the profile (branches 3/4); this covers the per-session keys. CLI and
-    single-profile gateways (no routed home) keep the historical raw key.
-    """
-    scope = _routed_home_task_key(profile_scoped=True)
-    return f"{scope}:{key}" if scope else key
 
 
 def _resolve_container_task_id(task_id: Optional[str]) -> str:

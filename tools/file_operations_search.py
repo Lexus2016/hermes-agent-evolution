@@ -692,7 +692,7 @@ class SearchMixin:
                 break
         if proc.poll() is None:
             _kill_process_group_posix(proc)  # native lane is POSIX-only (gate above)
-        proc.wait()
+        proc.wait(timeout=5)
         drainer.join()
         proc.stdout.close()
         stdout = b"".join(lines).decode("utf-8", errors="replace")

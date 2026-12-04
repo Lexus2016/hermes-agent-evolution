@@ -244,6 +244,7 @@ def bedrock_claude_agent(monkeypatch):
     }])
     monkeypatch.setattr("model_tools.check_toolset_requirements", dict)
     monkeypatch.setattr("time.sleep", lambda *_: None)
+    monkeypatch.setattr("agent.title_generator.maybe_auto_title", lambda *a, **kw: None)
     log: list[dict] = []
     converse_models: list[str] = []
     client = SimpleNamespace(messages=_FakeMessages(log), close=lambda: None)

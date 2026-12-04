@@ -1246,14 +1246,14 @@ def _snapshot_db(
 
 def _copy_quick_snapshot_files(
     home: Path, staging_dir: Path, max_file_size: Optional[int]
-) -> tuple[Dict[str, int], list[str], list[str]]:
+) -> tuple[dict[str, int], list[str], list[str]]:
     """Copy every quick-snapshot candidate into *staging_dir*.
 
     Returns ``(manifest {rel: size}, failed_dbs, oversized_skipped)``. The last two are snapshot
     incompleteness (#68805): the caller must suppress pruning so the older snapshot that may hold
     the only recoverable DB survives.
     """
-    manifest: Dict[str, int] = {}
+    manifest: dict[str, int] = {}
     failed_dbs: list[str] = []
     oversized_skipped: list[str] = []
     for src, rel, in_dir in _quick_snapshot_candidates(home):
@@ -1320,7 +1320,7 @@ def _create_quick_snapshot_locked(
     multi-GB ``state.db`` never stalls ``hermes update`` while the small files are always captured.
     """
     root = _quick_snapshot_root(home)
-    ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    ts = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
     base_snap_id = f"{ts}-{label}" if label else ts
     snap_id, suffix = base_snap_id, 2
     while (root / snap_id).exists():

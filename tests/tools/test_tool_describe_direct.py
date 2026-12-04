@@ -170,9 +170,8 @@ class TestDescribeDirectTool:
         """#107 is describe-side only: tool_call must still refuse a
         directly-available core tool — the bridge is not a backdoor into
         the visible toolset."""
-        cfg = ToolSearchConfig.from_raw({"enabled": "on"})
         _name, _args, err = resolve_underlying_call(
-            {"name": "terminal", "arguments": {}}, cfg
+            {"name": "terminal", "arguments": {}}
         )
         assert err is not None
-        assert "not a deferrable" in err
+        assert "not a deferred" in err

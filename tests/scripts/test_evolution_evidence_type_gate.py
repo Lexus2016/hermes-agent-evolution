@@ -8,7 +8,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "scripts"))
 
-from evolution_evidence_type_gate import (  # noqa: E402
+from evolution_evidence_type_gate import (
     audit_destructive_paths,
     detect_evidence_type,
     evaluate_claim,

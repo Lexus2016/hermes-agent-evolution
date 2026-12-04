@@ -332,7 +332,7 @@ class TestParseSkillFile:
     def test_missing_description_returns_empty(self, tmp_path):
         skill_file = tmp_path / "SKILL.md"
         skill_file.write_text("No frontmatter here")
-        is_compat, frontmatter, desc = _parse_skill_file(skill_file)
+        _is_compat, _frontmatter, desc = _parse_skill_file(skill_file)
         assert desc == ""
 
     def test_long_description_truncated(self, tmp_path):
@@ -510,7 +510,7 @@ class TestBuildSkillsSystemPrompt:
         assert "web-search" in result
         assert "imessage" not in result
 
-    @pytest.mark.macos_only
+    @pytest.mark.platforms("macos")
     def test_includes_matching_platform_skills(self, monkeypatch, tmp_path):
         """Skills with platforms: [macos] should appear on macOS."""
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
@@ -1479,7 +1479,7 @@ class TestEnvironmentHints:
         assert "bash" in result
         assert "PowerShell" in result
 
-    @pytest.mark.macos_only
+    @pytest.mark.platforms("macos")
     def test_build_environment_hints_on_macos_local(self, monkeypatch):
         import agent.prompt_builder as _pb
         import sys

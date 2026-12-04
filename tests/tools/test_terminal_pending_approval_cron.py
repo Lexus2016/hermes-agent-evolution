@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 import pytest
 
-import tools.terminal_tool as terminal_tool
+from tools import terminal_tool
 
 
 def _pending_approval_result():
@@ -38,10 +38,6 @@ def _cron_env(monkeypatch):
     monkeypatch.setenv("HERMES_CRON_SESSION", "1")
     monkeypatch.delenv("HERMES_INTERACTIVE", raising=False)
     monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
-    # Suppress disk-usage side effects.
-    monkeypatch.setattr(
-        terminal_tool, "_check_disk_usage_warning", lambda *a, **kw: None
-    )
     yield
 
 
@@ -99,9 +95,6 @@ class TestPendingApprovalCronConversion:
         monkeypatch.delenv("HERMES_CRON_SESSION", raising=False)
         monkeypatch.delenv("HERMES_INTERACTIVE", raising=False)
         monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
-        monkeypatch.setattr(
-            terminal_tool, "_check_disk_usage_warning", lambda *a, **kw: None
-        )
 
         with patch.object(
             terminal_tool, "_check_all_guards", return_value=_pending_approval_result()

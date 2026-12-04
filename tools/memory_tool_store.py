@@ -366,7 +366,7 @@ def _stale_entry_message(entry: str) -> str:
             f"pending record has been preserved.")
 
 
-def _locate_stored(entries: List[str], old_text: str, matched_entry: Optional[str] = None):
+def _locate_stored(entries: list[str], old_text: str, matched_entry: Optional[str] = None):
     """``(index, error_dict)``. Error is set for a stale pin or an ambiguous match.
     Index is None with no error when nothing matched (the caller phrases the miss)."""
     if matched_entry is not None:
@@ -548,10 +548,10 @@ class MemoryStore:
 
     @staticmethod
     def _sanitize_entries_for_snapshot(
-        entries: List[str],
+        entries: list[str],
         filename: str,
         warned: Optional[set] = None,
-    ) -> List[str]:
+    ) -> list[str]:
         """Return ``entries`` with any threat-matching entry replaced by a placeholder.
 
         Each entry is scanned with the shared threat-pattern library at the
@@ -570,7 +570,7 @@ class MemoryStore:
         from tools.threat_patterns import scan_for_threats
 
         warned = warned if warned is not None else set()
-        sanitized: List[str] = []
+        sanitized: list[str] = []
         for entry in entries:
             if not entry or entry.startswith("[BLOCKED:"):
                 sanitized.append(entry)
@@ -617,7 +617,7 @@ class MemoryStore:
         try:
             path = get_memory_dir() / BLOCKED_WARNINGS_FILE
             if path.exists():
-                data = json.loads(path.read_text(encoding="utf-8"))
+                data = json.loads(path.read_text(encoding="utf-8-sig"))
                 if isinstance(data, list):
                     warned = {str(item) for item in data if isinstance(item, str)}
         except (OSError, ValueError):
@@ -717,7 +717,7 @@ class MemoryStore:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 return  # acquired
-            except (OSError, IOError):
+            except OSError:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError(
@@ -1037,7 +1037,7 @@ class MemoryStore:
     def compact(
         self,
         target: str,
-        target_size: int = None,
+        target_size: int | None = None,
         prefer: str = "longest",
     ) -> dict[str, Any]:
         """Shorten entries until the store fits ``target_size`` or no more can be trimmed.
@@ -1284,8 +1284,8 @@ class MemoryStore:
                         "y" if len(evicted) == 1 else "ies",
                     )
                     return surviving, (
-                        "Entry replaced (evicted %d oldest entr%s to make room)."
-                        % (len(evicted), "y" if len(evicted) == 1 else "ies")
+                        f"Entry replaced (evicted {len(evicted)} oldest "
+                        f"entr{'y' if len(evicted) == 1 else 'ies'} to make room)."
                     ), {"replaced_entry": entries[idx]}
                 return self._failure_with_entries(target, (
                     f"Replacement {_over_limit(new_total, limit)}. Shorten the new content, or retry as ONE "
@@ -1534,7 +1534,7 @@ class MemoryStore:
             # save persists over the real bytes — the wipe class documented
             # above. Undecodable bytes must surface as read_ok=False.
             return path.read_text(encoding="utf-8-sig"), True
-        except (OSError, IOError, UnicodeDecodeError):
+        except (OSError, UnicodeDecodeError):
             return "", False
 
     @staticmethod

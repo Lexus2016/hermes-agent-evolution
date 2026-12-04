@@ -359,11 +359,11 @@ def _invalid(message: str) -> tuple[str, str]:
 
 
 def memory_tool(
-    action: str = None,
+    action: str | None = None,
     target: str = "memory",
-    content: str = None,
-    old_text: str = None,
-    new_text: str = None,
+    content: str | None = None,
+    old_text: str | None = None,
+    new_text: str | None = None,
     source_class: str = DEFAULT_SOURCE_CLASS,
     trust_tier: str = DEFAULT_TRUST_TIER,
     source_filter: Optional[object] = None,
@@ -746,8 +746,8 @@ registry.register(
 )
 
 # ---- BEGIN PLUGIN-COMPAT (revert-scheduled; see COMPAT_MANIFEST.md) ----
-from contextlib import contextmanager  # noqa: F401,E402
-import time  # noqa: F401,E402
+from contextlib import contextmanager
+import time
 
 _PLUGIN_COMPAT_LAZY = {
     'atomic_write_text': ('utils', 'atomic_write_text'),

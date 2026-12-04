@@ -433,7 +433,7 @@ class PluginContext(PluginCapabilityCtxMixin):
             from hermes_cli.config import load_config
             with _facade()._plugin_home_scope(self._manager.home_path):
                 cfg = load_config() or {}
-        except Exception:
+        except Exception:  # health: allow BLE001 -- fail closed: unreadable config denies tool override
             return False  # fail closed: better to break the override than silently grant it
         # Pass THIS manager's profile-scoped config so a multi-profile process never consults the
         # active profile's consent state instead.

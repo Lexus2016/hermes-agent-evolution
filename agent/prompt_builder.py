@@ -31,7 +31,7 @@ from agent.skill_utils import (
 )
 from tools.threat_patterns import scan_for_threats as _scan_for_threats
 from utils import atomic_json_write, file_cache_version
-from agent.context_load_instrument import (  # noqa: F401  (re-exported for #2442)
+from agent.context_load_instrument import (
     KIND_AGENTS,
     KIND_CLAUDE,
     KIND_CURSORRULES,
@@ -74,7 +74,7 @@ def _resolve_claude_imports(content: str, base_dir: Path) -> str:
             logger.debug("CLAUDE.md import not found: %s", target)
             return match.group(0)
         try:
-            imported = target.read_text(encoding="utf-8").strip()
+            imported = target.read_text(encoding="utf-8-sig").strip()
         except Exception as e:
             logger.debug("Could not read CLAUDE.md import %s: %s", target, e)
             return match.group(0)
@@ -493,9 +493,7 @@ EXECUTION_GUIDANCE_MODELS = (
 
 # Universal "finish the job" guidance (ALL models): don't stop after a stub, never
 # fabricate output when the real path is blocked. Ships in every cached prompt — keep tight.
-build_nous_subscription_prompt = None
-
-def build_nous_subscription_prompt(loaded_tool_names: Optional[Set[str]] = None, config: Any = None) -> str:
+def build_nous_subscription_prompt(loaded_tool_names: Optional[set[str]] = None, config: Any = None) -> str:
     """Build guidance prompt regarding Nous subscription capabilities (#1647)."""
     import tools.tool_backend_helpers as tbh
     if not tbh.managed_nous_tools_enabled():

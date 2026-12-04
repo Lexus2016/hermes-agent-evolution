@@ -35,7 +35,7 @@ def _write(kind):
     return Path(base.cache_image_from_bytes(b"\x89PNG\r\n\x1a\nprivate image"))
 
 
-@pytest.mark.linux_only
+@pytest.mark.platforms("linux")
 @pytest.mark.parametrize("kind", ["image", "document"])
 def test_private_directory_and_file(cache, kind):
     cache.mkdir(mode=0o755)
@@ -105,14 +105,14 @@ _POLICIES += [f"{signal}_{mode}" for signal in ("container", "skip_chmod", "dete
               for mode in ("preserved", "private", "invalid")]
 
 
-@pytest.mark.linux_only
+@pytest.mark.platforms("linux")
 @pytest.mark.parametrize("kind", ["image", "document"])
 @pytest.mark.parametrize("policy", _POLICIES)
 def test_explicit_policy_preserves_private_payload_contract(cache, monkeypatch, kind, policy):
     _positive_policy(cache, monkeypatch, kind, policy)
 
 
-@pytest.mark.macos_only
+@pytest.mark.platforms("macos")
 @pytest.mark.parametrize("kind", ["image", "document"])
 @pytest.mark.parametrize("policy", _POLICIES)
 def test_explicit_policy_preserves_private_payload_contract_macos(cache, monkeypatch, kind, policy):
@@ -188,21 +188,21 @@ _FAILURES = ["directory_error", "directory_ineffective", "unknown_policy", "unkn
              "file_owner", "file_open", "file_mode", "directory_symlink", "file_collision", "file_symlink"]
 
 
-@pytest.mark.linux_only
+@pytest.mark.platforms("linux")
 @pytest.mark.parametrize("kind", ["image", "document"])
 @pytest.mark.parametrize("failure", _FAILURES)
 def test_privacy_failure_never_writes_payload(cache, monkeypatch, kind, failure):
     _refuse_payload(cache, monkeypatch, kind, failure)
 
 
-@pytest.mark.macos_only
+@pytest.mark.platforms("macos")
 @pytest.mark.parametrize("kind", ["image", "document"])
 @pytest.mark.parametrize("failure", _FAILURES)
 def test_privacy_failure_never_writes_payload_macos(cache, monkeypatch, kind, failure):
     _refuse_payload(cache, monkeypatch, kind, failure)
 
 
-@pytest.mark.windows_only
+@pytest.mark.platforms("windows")
 @pytest.mark.parametrize("kind", ["image", "document"])
 def test_non_posix_exclusive_write_is_supported(cache, monkeypatch, kind):
     from types import SimpleNamespace

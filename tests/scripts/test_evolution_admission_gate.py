@@ -5,12 +5,12 @@ versioned context instead of looking for the bare literal, which no run produces
 
 import json
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timezone, UTC
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 
-import evolution_admission as ea  # noqa: E402
+import evolution_admission as ea
 
 SLUG = "owner/repo"
 HEAD = "a" * 40
@@ -30,7 +30,7 @@ def _job(name, steps=()):
 
 
 def _runner(gate_name, *, slice_job=True):
-    now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     run = {
         "id": RUN_ID,
         "run_attempt": 1,
@@ -74,10 +74,10 @@ def test_versioned_gate_name_satisfies_admission():
 
 
 def test_a_future_version_still_counts():
-    record, errors = ea.verify_receipt([{"path": "docs/notes.md"}], HEAD, SLUG, _runner("All required checks pass (v3)"))
+    _record, errors = ea.verify_receipt([{"path": "docs/notes.md"}], HEAD, SLUG, _runner("All required checks pass (v3)"))
     assert errors == []
 
 
 def test_missing_gate_still_fails_admission():
-    record, errors = ea.verify_receipt([{"path": "docs/notes.md"}], HEAD, SLUG, _runner(None))
+    _record, errors = ea.verify_receipt([{"path": "docs/notes.md"}], HEAD, SLUG, _runner(None))
     assert errors and "All required checks pass" in errors[0]

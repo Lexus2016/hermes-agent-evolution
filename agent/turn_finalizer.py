@@ -15,7 +15,9 @@ from typing import Any, Callable, List, Optional, Tuple
 from agent.codex_responses_adapter import _summarize_user_message_for_log
 from agent.delegation_context import is_dispatcher_owned_worker_context
 from agent.interrupt_control import interrupted_during_api_call_reason
-from agent.turn_failure_copy import exit_reason_failure, stamp_failure
+from agent.turn_failure_copy import (
+    FAILED_TURN_DISPLAY_KIND, OPEN_TURN_TAIL_ROLES, exit_reason_failure, failed_turn_notice, site_copy, stamp_failure,
+)
 from agent.context_compressor import _DB_PERSISTED_MARKER
 from agent.message_content import flatten_message_text
 from agent.message_metadata import append_message, stamp_message_timestamp
@@ -607,6 +609,39 @@ def _mirror_turn_to_memory(
     )
 
 
+def _synthesize_pending_tool_stop_reply(
+    agent, final_response, interrupted, messages, _turn_exit_reason, failed,
+):
+    """Turn-end silent-stop guard: synthesize a user-visible reply after a pending tool row."""
+    if (
+        not final_response
+        and not interrupted
+        and messages
+        and isinstance(messages[-1], dict)
+        and messages[-1].get("role") == "tool"
+        and not (getattr(agent, "_current_streamed_assistant_text", "") or "").strip()
+    ):
+        _turn_exit_reason = "pending_tool_result"
+        failed = True
+        final_response = ""
+        try:
+            if agent._turn_completion_explainer_enabled():
+                final_response = (
+                    agent._format_turn_completion_explanation("pending_tool_result", None) or ""
+                )
+        except Exception:  # health: allow BLE001 -- turn-completion explainer failure falls back to the static pending-tool notice
+            from agent.conversation_loop import logger
+
+            logger.debug("turn completion explanation unavailable", exc_info=True)
+            final_response = ""
+        if not final_response:
+            final_response = (
+                "No reply: the turn stopped while a tool result was still pending. "
+                "Send `continue` to let the model summarize."
+            )
+    return final_response, _turn_exit_reason, failed
+
+
 def finalize_turn(
     agent, *, final_response, api_call_count, interrupted, failed, messages, conversation_history,
     effective_task_id, turn_id, user_message, original_user_message, _should_review_memory,
@@ -637,30 +672,9 @@ def finalize_turn(
     # exit reason, fail the turn, and synthesize the visible close so the tail close in
     # ``_persist_step`` persists an assistant row. A turn that already streamed text is
     # left alone: ``_recover_final_from_stream`` owns that recovery (#95514).
-    if (
-        not final_response
-        and not interrupted
-        and messages
-        and isinstance(messages[-1], dict)
-        and messages[-1].get("role") == "tool"
-        and not (getattr(agent, "_current_streamed_assistant_text", "") or "").strip()
-    ):
-        _turn_exit_reason = "pending_tool_result"
-        failed = True
-        final_response = ""
-        try:
-            if agent._turn_completion_explainer_enabled():
-                final_response = (
-                    agent._format_turn_completion_explanation("pending_tool_result", None) or ""
-                )
-        except Exception:
-            final_response = ""
-        if not final_response:
-            # The turn-completion explainer opt-out must not reintroduce the silent stop.
-            final_response = (
-                "No reply: the turn stopped while a tool result was still pending. "
-                "Send `continue` to let the model summarize."
-            )
+    final_response, _turn_exit_reason, failed = _synthesize_pending_tool_stop_reply(
+        agent, final_response, interrupted, messages, _turn_exit_reason, failed,
+    )
 
     # Loop exits that are failures in their own right (outer-loop error cap, shutdown, context
     # that could not be shrunk) carry the verdict the UI descriptor needs; a bare
@@ -943,3 +957,137 @@ def finalize_turn(
     agent._turn_preflight_display_snapshot = None
     agent._turn_received_provider_response = False
     return result
+
+
+def _partial_turn_result(
+    final_response: str, messages: list[dict], api_call_count: int, **flags: Any
+) -> dict[str, Any]:
+    """Incomplete-turn result whose ``error`` mirrors ``final_response``."""
+    return {
+        "final_response": final_response, "messages": messages, "completed": False,
+        "api_calls": api_call_count, "error": final_response, "partial": True, **flags,
+    }
+
+
+def _compression_deferred_result(agent, messages: list[dict], api_call_count: int, reason: str = "lock") -> dict[str, Any]:
+    """Soft turn result for a transiently-deferred compression."""
+    from agent.conversation_loop import logger
+
+    session = agent.session_id or "none"
+    if reason == "transient_block":
+        block = getattr(agent, "_compression_blocked_transient", None)
+        logger.info(
+            "turn deferred: compression transiently blocked (%s) (session=%s) — not counting as "
+            "compression exhaustion", block if isinstance(block, str) else "unknown guard", session,
+        )
+        _final = (
+            "Context compression is temporarily paused after a recent failed attempt. Please retry "
+            "in a moment — compression will resume automatically (or run /compress to force a retry now)."
+        )
+    else:
+        holder = getattr(agent, "_compression_skipped_due_to_lock", None)
+        logger.info(
+            "turn deferred: compression lock held by another path (session=%s holder=%s) — not "
+            "counting as compression exhaustion", session, holder if isinstance(holder, str) else "unconfirmed",
+        )
+        _final = (
+            "Context compression is already running for this session. Please retry in a moment — "
+            "your next message will be processed once the concurrent compression finishes."
+        )
+    try:
+        agent._flush_status_buffer()
+    except Exception:
+        logger.debug("flush status buffer failed during deferred compression", exc_info=True)
+    return _partial_turn_result(
+        _final, messages, api_call_count,
+        failed=False, compression_deferred=True, session_id=agent.session_id,
+    )
+
+
+def _provider_overflow_exhausted_result(
+    agent, messages: list[dict], conversation_history, api_call_count: int,
+    request_pressure_tokens: int, max_compression_attempts: int,
+) -> dict[str, Any]:
+    """Fail closed when a rebuilt request is still too large after recovery."""
+    from agent.conversation_loop import logger
+
+    agent._flush_status_buffer()
+    logger.error(
+        "%sContext compression failed after %d attempts; rebuilt request "
+        "remains over threshold at ~%s tokens.",
+        agent.log_prefix, max_compression_attempts, f"{request_pressure_tokens:,}",
+    )
+    agent._persist_session(messages, conversation_history)
+    return _partial_turn_result(
+        site_copy("context_overflow", model=agent.model),
+        messages, api_call_count, failed=True, compression_exhausted=True,
+        turn_exit_reason="context_compression_exhausted",
+        failure_reason="context_overflow", failure_retryable=False,
+    )
+
+
+_FAILED_TURN_ERROR_MAX_CHARS = 2000
+
+
+def _failed_turn_display_metadata(agent, result: dict) -> dict:
+    """Redact error metadata persisted alongside a failed-turn boundary."""
+    from agent.conversation_loop import logger
+    from agent.error_surface import build_error_surface_from_result
+
+    try:
+        surface = build_error_surface_from_result(
+            result, provider=agent.provider or "", model=agent.model or ""
+        )
+    except Exception:  # health: allow BLE001 -- moved unchanged from conversation_loop; error_surface decoration falls back cleanly
+        logger.debug("failed-turn error surface unavailable", exc_info=True)
+        surface = None
+    error = str(result.get("error") or "").strip()[:_FAILED_TURN_ERROR_MAX_CHARS]
+    metadata = {k: v for k, v in (("error", error), ("error_surface", surface)) if v}
+    return _redact_display_metadata(metadata)
+
+
+def _redact_display_metadata(metadata: dict) -> dict:
+    """Force-redact every string in a display_metadata payload (dicts and lists included)."""
+    from agent.redact import redact_sensitive_text
+
+    def _redact(value):
+        if isinstance(value, str):
+            return redact_sensitive_text(value, force=True)
+        if isinstance(value, dict):
+            return {k: _redact(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [_redact(v) for v in value]
+        return value
+
+    return {k: _redact(v) for k, v in metadata.items()}
+
+
+def _close_durable_failed_turn(agent, result: Any) -> None:
+    """Append a Hermes-authored assistant boundary when a failed turn left its durable tail open."""
+    from agent.conversation_loop import logger
+
+    try:
+        if not isinstance(result, dict) or result.get("completed") is True:
+            return
+        if (
+            result.get("compression_exhausted") or result.get("compression_deferred")
+            or result.get("failure_reason") in ("context_overflow", "content_policy_blocked")
+        ):
+            return
+        messages = result.get("messages")
+        db, session_id = getattr(agent, "_session_db", None), getattr(agent, "session_id", None)
+        if not isinstance(messages, list) or not messages or db is None or not session_id:
+            return
+        if getattr(agent, "_persist_disabled", False) or db.latest_conversation_role(session_id) not in OPEN_TURN_TAIL_ROLES:
+            return
+        start = result.get("current_turn_user_idx")
+        turn_messages = messages[start:] if isinstance(start, int) and 0 <= start < len(messages) else messages
+        boundary = {
+            "role": "assistant", "content": failed_turn_notice(turn_messages), "display_kind": FAILED_TURN_DISPLAY_KIND,
+        }
+        if failure := _failed_turn_display_metadata(agent, result):
+            boundary["display_metadata"] = failure
+        append_message(messages, boundary)
+        agent._flush_messages_to_session_db(messages)
+    except Exception:  # health: allow BLE001 -- moved unchanged from conversation_loop; failed-turn notice persistence is best-effort cleanup
+        logger.debug("failed-turn boundary not written", exc_info=True)

@@ -125,7 +125,7 @@ def _process_create_time(pid: Optional[int] = None) -> Optional[float]:
         import psutil
 
         return process_birth(psutil.Process(os.getpid() if pid is None else pid))
-    except Exception:
+    except Exception:  # health: allow BLE001 -- best-effort psutil probe: any failure returns None
         return None
 
 
@@ -319,7 +319,7 @@ def _pid_alive_matches(
     """True/False when provable; ``None`` when psutil can't say."""
     try:
         import psutil
-    except Exception:
+    except Exception:  # health: allow BLE001 -- best-effort psutil probe: any failure returns None
         return None
     try:
         proc = psutil.Process(int(pid))
@@ -342,7 +342,7 @@ def _pid_alive_matches(
             os.name == "nt" or proc.status() != getattr(psutil, "STATUS_ZOMBIE", "zombie"))
     except psutil.NoSuchProcess:
         return False
-    except Exception:
+    except Exception:  # health: allow BLE001 -- best-effort psutil probe: any failure returns None
         return None
 
 
@@ -653,7 +653,7 @@ def reap_orphaned_backend_owner(
              and (e.get("create_time") is None or create_time is None
                   or abs(float(e["create_time"]) - float(create_time)) < 2.0)),
             None)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- best-effort psutil probe: any failure returns None
         return None
     if entry is None:
         return None

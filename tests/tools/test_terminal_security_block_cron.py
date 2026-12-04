@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 import pytest
 
-import tools.terminal_tool as terminal_tool
+from tools import terminal_tool
 
 
 def _tirith_block_result():
@@ -42,9 +42,6 @@ def _cron_env(monkeypatch):
     monkeypatch.setenv("HERMES_CRON_SESSION", "1")
     monkeypatch.delenv("HERMES_INTERACTIVE", raising=False)
     monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
-    monkeypatch.setattr(
-        terminal_tool, "_check_disk_usage_warning", lambda *a, **kw: None
-    )
     yield
 
 
@@ -54,9 +51,6 @@ def _subagent_env(monkeypatch):
     monkeypatch.delenv("HERMES_CRON_SESSION", raising=False)
     monkeypatch.delenv("HERMES_INTERACTIVE", raising=False)
     monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
-    monkeypatch.setattr(
-        terminal_tool, "_check_disk_usage_warning", lambda *a, **kw: None
-    )
     yield
 
 
@@ -123,9 +117,6 @@ class TestSecurityScanBlockCronConversion:
         monkeypatch.setenv("HERMES_INTERACTIVE", "1")
         monkeypatch.delenv("HERMES_CRON_SESSION", raising=False)
         monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
-        monkeypatch.setattr(
-            terminal_tool, "_check_disk_usage_warning", lambda *a, **kw: None
-        )
         raw = _tirith_block_result()
         with patch.object(terminal_tool, "_check_all_guards", return_value=raw):
             result = terminal_tool.terminal_tool(

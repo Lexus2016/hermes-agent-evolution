@@ -113,7 +113,7 @@ def validate_skill_content(name: str) -> Optional[str]:
         return f"SKILL.md missing for skill '{name}'."
 
     try:
-        content = skill_md.read_text(encoding="utf-8", errors="replace")
+        content = skill_md.read_text(encoding="utf-8-sig", errors="replace")
     except OSError as e:
         return f"Could not read SKILL.md for skill '{name}': {e}"
 
@@ -700,7 +700,7 @@ def _delete_skill(name: str, absorbed_into: Optional[str] = None) -> dict[str, A
         return guard
     if unsafe := _validate_delete_target(skill_dir):
         return _err(unsafe)
-    frontmatter, _ = _parse_frontmatter((skill_dir / "SKILL.md").read_text(encoding="utf-8"))
+    frontmatter, _ = _parse_frontmatter((skill_dir / "SKILL.md").read_text(encoding="utf-8-sig"))
     if "contract" in frontmatter:
         return _err("Contracted skills cannot be deleted through skill_manage; retire the contract through a reviewed repository change.")
     if pinned_err := _pinned_guard(name):
@@ -782,7 +782,7 @@ def _remove_file(name: str, file_path: str) -> dict[str, Any]:
         return read_guard
     if target.name == "SKILL.md":
         from tools.skill_contracts import check_contract_edit
-        if contract_error := check_contract_edit("", target.read_text(encoding="utf-8")):
+        if contract_error := check_contract_edit("", target.read_text(encoding="utf-8-sig")):
             return _err(contract_error)
     target.unlink()
     _rmdir_if_empty(target.parent, skill_dir)

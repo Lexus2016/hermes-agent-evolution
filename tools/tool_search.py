@@ -40,8 +40,8 @@ _MAX_QUERIES_PER_CALL = 7
 _MAX_DESCRIBE_NAMES_PER_CALL = 10
 
 # ── Consecutive-search streak tracking (#1144 / #1373) ───────────────────
-_SEARCH_STREAK: Dict[str, int] = {}
-_SEARCH_QUERIES: Dict[str, List[str]] = {}
+_SEARCH_STREAK: dict[str, int] = {}
+_SEARCH_QUERIES: dict[str, list[str]] = {}
 
 #: Cap on how many previous queries we surface / retain per session.
 _PREVIOUS_QUERIES_MAX = 8
@@ -87,7 +87,7 @@ def reset_search_streak(session_id: Optional[str]) -> None:
         _SEARCH_QUERIES.pop(key, None)
 
 
-def get_previous_queries(session_id: Optional[str]) -> List[str]:
+def get_previous_queries(session_id: Optional[str]) -> list[str]:
     """Return the rolling recent-query history for ``session_id`` (copy)."""
     key = _streak_key(session_id)
     if key is None:
@@ -788,7 +788,7 @@ def dispatch_tool_search(
     # Gating the summary on ``catalog`` dropped those rows and the empty-match
     # hint never named the server the user had declared.
     available_sources = _available_source_summary(catalog)
-    all_hits: List[CatalogEntry] = []
+    all_hits: list[CatalogEntry] = []
     for position, query in enumerate(queries):
         corpus = catalog + remote_entries[position]
         hits = search_catalog(corpus, query, limit=limit)
@@ -944,7 +944,7 @@ def _dispatch_tool_describe_inner(
     args: dict[str, Any],
     name: str,
     current_tool_defs: list[dict[str, Any]],
-    config: "ToolSearchConfig",
+    config: ToolSearchConfig,
 ) -> str:
     """Inner logic for dispatch_tool_describe, separated for caching."""
     if not is_deferrable_tool_name(name, config=config):

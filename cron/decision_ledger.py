@@ -11,7 +11,7 @@ import math
 import os
 from pathlib import Path
 import stat
-from datetime import datetime, timezone
+from datetime import datetime, timezone, UTC
 import uuid
 
 from utils import atomic_json_write
@@ -21,7 +21,7 @@ MAX_EVIDENCE_BYTES = 1024 * 1024
 
 
 def _now():
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _evidence_path(path: str, workdir=None) -> Path:

@@ -2044,15 +2044,12 @@ _FROZEN_ATTR_SOURCES: dict[str, str] = {
 
 def __getattr__(name):
     """Resolve the frozen updater surface on first read (see _FROZEN_UPDATER_SURFACE)."""
-    if name == "_write_update_incomplete_marker":
-        from hermes_cli._old_updater import stop_for_relaunch as value
-    else:
-        module = _FROZEN_ATTR_SOURCES.get(name)
-        if module is None:
-            raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-        import importlib
+    module = _FROZEN_ATTR_SOURCES.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
 
-        value = getattr(importlib.import_module(module), name)
+    value = getattr(importlib.import_module(module), name)
     globals()[name] = value  # cache: later accesses skip __getattr__
     return value
 
@@ -2300,7 +2297,7 @@ def _reconcile_existing_evolution_cron_jobs() -> list[str]:
     for profile in profiles:
         jobs_path = Path(profile.path) / "cron" / "jobs.json"
         try:
-            payload = json.loads(jobs_path.read_text(encoding="utf-8"))
+            payload = json.loads(jobs_path.read_text(encoding="utf-8-sig"))
             jobs = payload.get("jobs", []) if isinstance(payload, dict) else payload
             if not isinstance(jobs, list):
                 continue
@@ -3361,7 +3358,7 @@ def _build_cli_parser():
 
     _corrections_cli.register_cli(corrections_parser)
 
-    def _dispatch_corrections(args):  # noqa: ANN001
+    def _dispatch_corrections(args):
         if getattr(args, "corrections_command", None):
             return args.func(args)
         corrections_parser.print_help()

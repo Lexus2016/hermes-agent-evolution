@@ -18,7 +18,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 
-from introspection_extract import (  # noqa: E402
+from introspection_extract import (
     _parse_timestamp,
     build_digest,
     scan_session,

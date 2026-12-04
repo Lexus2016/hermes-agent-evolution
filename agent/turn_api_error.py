@@ -290,7 +290,7 @@ def settle_unrecovered_error(
     # Reaching here rate-limited means NOTHING recovered on this
     # pass. One same-provider retry is allowed; the second consecutive
     # 429 ends the turn.
-    if is_rate_limited and _retry.consecutive_rate_limit_hits >= 2:
+    if is_rate_limited and getattr(_retry, "consecutive_rate_limit_hits", 0) >= 2:
         _rl_provider = getattr(agent, "provider", "unknown")
         _rl_model = getattr(agent, "model", "unknown")
         _rl_summary = agent._summarize_api_error(api_error)

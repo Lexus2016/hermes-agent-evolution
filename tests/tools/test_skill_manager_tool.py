@@ -1506,10 +1506,17 @@ class TestLockedGuard:
     def test_create_is_not_gated_and_cannot_shadow_a_locked_name(self, tmp_path, monkeypatch):
         from tools import skill_usage
         skills = self._profile(tmp_path, monkeypatch)
+        substantive_content = (
+            "---\nname: brand-new\n"
+            "description: Use when testing locked skill create behavior.\n---\n\n"
+            "# Brand New\n\n## Steps\n\n"
+            "1. Verify that unlocked new skills pass validation.\n"
+            "2. Confirm locked existing skills cannot be shadowed by creation.\n"
+        )
         with _skill_dir(skills):
             d = self._make(skills, "locked-skill")
             assert skill_usage.set_locked("locked-skill", True)
-            fresh = self._bg(d, action="create", name="brand-new", content=VALID_SKILL_CONTENT)
+            fresh = self._bg(d, action="create", name="brand-new", content=substantive_content)
             shadow = self._bg(d, action="create", name="locked-skill", content=VALID_SKILL_CONTENT_2)
         assert fresh["success"] is True, fresh
         assert shadow["success"] is False and "already exists" in shadow["error"], shadow

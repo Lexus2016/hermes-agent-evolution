@@ -292,6 +292,11 @@ def _terminal_failure(data: dict[str, Any]) -> str | None:
     # 124 is the tool's own foreground-deadline code; it carries partial output and no ``error``.
     if data.get("exit_code") == 124:
         return "timeout"
+    # A non-zero shell exit (e.g. ``exit 3``) may carry a fork failure-classifier hint in
+    # ``error``, while the execution backend itself succeeded.
+    ec = data.get("exit_code")
+    if isinstance(ec, int) and not isinstance(ec, bool) and ec >= 0:
+        return None
     return "tool_error" if data.get("error") else None
 
 

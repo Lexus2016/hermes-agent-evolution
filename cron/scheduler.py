@@ -5,9 +5,7 @@ A file lock (~/.hermes/cron/.tick.lock) keeps overlapping processes to one tick 
 
 import asyncio
 import atexit
-import hermes_telemetry
 import concurrent.futures
-import atexit
 import contextlib
 import contextvars
 import errno
@@ -23,7 +21,7 @@ import traceback
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone, UTC
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional, Union
 
 # Tool-call counts per job id for the CURRENT run, written by _run_job_impl
 # and consumed (popped) by run_one_job's mark_job_run call. Defined EARLY in
@@ -42,7 +40,6 @@ except ImportError:
     except ImportError:
         msvcrt = None
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Union
 
 # Must precede repo-level imports: standalone invocations (e.g. module reload after
 # `hermes update`) otherwise fail with ModuleNotFoundError for hermes_time et al.
@@ -51,6 +48,7 @@ _checkout_root = Path(__file__).resolve().parent.parent
 if str(_checkout_root) not in sys.path:
     sys.path.append(str(_checkout_root))
 
+import hermes_telemetry
 from cron.worker_bootstrap import WORKER_MARKER, finish_worker_boot
 from hermes_constants import get_hermes_home, hermes_home_key
 from hermes_cli.observability.shared_metrics_gateway import note_cron_execution, note_cron_skipped
@@ -122,11 +120,11 @@ def _count_tool_calls(messages) -> int:
 
 
 def _maybe_cron_refusal_recovery(
-    result: Dict[str, Any],
+    result: dict[str, Any],
     agent: Optional[Any],
     job_name: str,
     run_in_context,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Attempt a single refusal-recovery re-run for a cron dispatch result.
 
     Cron dispatch bypasses ``conversation_loop.py``, so refusals in cron
@@ -261,7 +259,7 @@ def build_cron_failure_digest(adapters=None, loop=None) -> Optional[str]:
 
     now = _hermes_now()
     cutoff = now - _dt.timedelta(hours=24)
-    lines: List[str] = []
+    lines: list[str] = []
     jobs = load_jobs()
     for job in jobs:
         if not job.get("enabled", True):
@@ -753,11 +751,6 @@ def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
             f"⚠️ Cron '{job_name}' skipped before inference to prevent "
             f"unintended spend. {remediation}"
         )
-
-    # no_agent jobs never reach a model, so provider errors are structurally impossible for them.
-    # Gate on job MODE before substring matching, or a script's own wording ("timed out", "429")
-    # would blame the wrong subsystem; the generic cleaner below reports what actually happened.
-    provider_reachable = not job.get("no_agent")
 
     # Script runner contract ("Script timed out after {n}s: {path}") — also for agent jobs with a
     # context script. Must precede provider classification so it never claims a model failure.
@@ -3425,6 +3418,48 @@ def run_job(
         return result
 
 
+def _halt_gate_skip_result(job: dict) -> Optional[tuple[bool, str, str, Optional[str]]]:
+    """Return a silent-skip result tuple when the evolution halt-state gate blocks *job*."""
+    from cron import evolution_preflight
+
+    try:
+        halt_stage = evolution_preflight.evolution_job_stage(job)
+        halted = bool(halt_stage) and evolution_preflight.should_skip_for_halt(
+            halt_stage, _get_hermes_home()
+        )
+    except Exception as exc:  # pragma: no cover - defense in depth  # health: allow BLE001 -- moved unchanged from _run_job_impl; halt-gate classification failure falls back cleanly
+        logger.debug(
+            "Job '%s': halt-state gate classification failed, proceeding without it: %s",
+            job.get("id"), exc, exc_info=True,
+        )
+        return None
+    if not halted:
+        return None
+    halt_job_id = job["id"]
+    halt_job_name = str(job.get("name") or job.get("prompt") or halt_job_id or "cron job")
+    logger.info(
+        "Job '%s' (evolution-%s): SKIPPED — evolution pipeline is halted "
+        "(halt-state.txt present). No LLM agent was spawned. The pipeline resumes "
+        "automatically once the funnel job clears the halt (merged/selected recover), "
+        "or the file can be removed manually.",
+        halt_job_id,
+        halt_stage,
+    )
+    halt_doc = (
+        f"# Cron Job: {halt_job_name}\n\n"
+        f"**Job ID:** {halt_job_id}\n"
+        f"**Run Time:** {_hermes_now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+        "**Status:** silent (evolution pipeline halted)\n\n"
+        "The evolution pipeline is halted (zero merged PRs for 5+ "
+        "cycles and zero selections for 3+ cycles — see "
+        "scripts/evolution_funnel.py). This expensive LLM stage was "
+        "skipped to avoid burning tokens on a structurally blocked "
+        "pipeline. `funnel` keeps running and will clear the halt "
+        "automatically once metrics recover.\n"
+    )
+    return True, halt_doc, SILENT_MARKER, None
+
+
 def _run_job_impl(
     job: dict, *, defer_agent_teardown: Optional[list] = None, extra_prompt: Optional[str] = None,
     cancel_event: Optional[_CancelEventLike] = None, execution_id: Optional[str] = None,
@@ -3444,51 +3479,8 @@ def _run_job_impl(
     ``extra_prompt``: optional per-run context from ``cronjob(action='run', prompt=...)`` (#57331). Appended
     to the stored prompt for this fire only — never persisted to the job definition.
     """
-    # Halt-state gate (#913): scripts/evolution_funnel.py writes halt-state.txt once
-    # the pipeline has produced zero merged PRs for 5+ consecutive cycles AND zero
-    # selections for 3+ cycles. A structurally halted pipeline must skip its
-    # expensive stage crons before any transport hop, provider ping or agent build.
-    from cron import evolution_preflight
-
-    _halt_stage: Optional[str] = None
-    _halted_for_gate = False
-    try:
-        _halt_stage = evolution_preflight.evolution_job_stage(job)
-        _halted_for_gate = bool(_halt_stage) and evolution_preflight.should_skip_for_halt(
-            _halt_stage, _get_hermes_home()
-        )
-    except Exception as exc:  # pragma: no cover - defense in depth
-        logger.debug(
-            "Job '%s': halt-state gate classification failed, proceeding without it: %s",
-            job.get("id"), exc,
-        )
-        _halt_stage = None
-        _halted_for_gate = False
-
-    if _halted_for_gate:
-        _halt_job_id = job["id"]
-        _halt_job_name = str(job.get("name") or job.get("prompt") or _halt_job_id or "cron job")
-        logger.info(
-            "Job '%s' (evolution-%s): SKIPPED — evolution pipeline is halted "
-            "(halt-state.txt present). No LLM agent was spawned. The pipeline resumes "
-            "automatically once the funnel job clears the halt (merged/selected recover), "
-            "or the file can be removed manually.",
-            _halt_job_id,
-            _halt_stage,
-        )
-        _halt_doc = (
-            f"# Cron Job: {_halt_job_name}\n\n"
-            f"**Job ID:** {_halt_job_id}\n"
-            f"**Run Time:** {_hermes_now().strftime('%Y-%m-%d %H:%M:%S')}\n"
-            "**Status:** silent (evolution pipeline halted)\n\n"
-            "The evolution pipeline is halted (zero merged PRs for 5+ "
-            "cycles and zero selections for 3+ cycles — see "
-            "scripts/evolution_funnel.py). This expensive LLM stage was "
-            "skipped to avoid burning tokens on a structurally blocked "
-            "pipeline. `funnel` keeps running and will clear the halt "
-            "automatically once metrics recover.\n"
-        )
-        return True, _halt_doc, SILENT_MARKER, None
+    if (halt_early := _halt_gate_skip_result(job)) is not None:
+        return halt_early
 
     from gateway.session_cron import current_execution
     owner_execution = current_execution()

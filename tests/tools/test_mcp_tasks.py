@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Tests for MCP Tasks extension (MCP 2026-07-28 spec, issue #2285)."""
 
 from __future__ import annotations
@@ -144,7 +143,7 @@ def test_poll_task_to_completion() -> None:
 
         session.send_request = AsyncMock(side_effect=mock_send_request)
 
-        progress_updates: List[float] = []
+        progress_updates: list[float] = []
 
         def on_prog(t: MCPTask) -> None:
             if t.progress is not None:
@@ -180,7 +179,7 @@ def test_poll_loop_backs_off_and_gives_up_on_permanent_error(caplog) -> None:
 
         session.send_request = always_fail
 
-        delays: List[float] = []
+        delays: list[float] = []
         real_sleep = asyncio.sleep
 
         async def fake_sleep(delay: float) -> None:

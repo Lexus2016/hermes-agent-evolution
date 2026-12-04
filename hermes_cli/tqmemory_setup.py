@@ -225,17 +225,14 @@ def _register_in_config_file(config_path: Path, tqm_path: str) -> bool:
     Round-trip through ``atomic_config_write`` so comments and ``${ENV}``
     templates survive. Idempotent: skips when an entry already exists.
     """
-    try:
-        import hermes_yaml as yaml
-    except ImportError:
-        import yaml
     from hermes_cli.config import atomic_config_write
+    from hermes_cli.config_backend import config_exists, read_config_doc
 
-    existed = config_path.exists()
+    existed = config_exists(config_path)
     data: dict = {}
     if existed:
         try:
-            loaded = yaml.safe_load(config_path.read_text(encoding="utf-8-sig"))
+            loaded = read_config_doc(config_path)
         except Exception as exc:
             logger.warning("tqmemory: cannot parse %s (%s) — skipping", config_path, exc)
             return False

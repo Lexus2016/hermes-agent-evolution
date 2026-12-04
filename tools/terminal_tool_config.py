@@ -12,7 +12,8 @@ import os
 import posixpath
 import re
 from contextlib import contextmanager
-from typing import Any, overload
+from dataclasses import dataclass
+from typing import Any, Optional, overload
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("tools.terminal_tool")
@@ -280,3 +281,135 @@ def _tenv(name: str, default: str = "") -> str:
 def _tenv_bool(name: str, default: str) -> bool:
     """Scope-aware boolean ``TERMINAL_*`` read: true/1/yes (case-insensitive)."""
     return _tenv(name, default).lower() in {"true", "1", "yes"}
+
+
+def _current_session_key() -> str:
+    """Active gateway/WebUI session key, or "" outside sessions."""
+    from gateway.session_context import get_session_env
+
+    return get_session_env("HERMES_SESSION_KEY", "")
+
+
+def _current_session_profile() -> str:
+    """Active session's Hermes profile name, or ""."""
+    from gateway.session_context import get_session_env
+
+    return get_session_env("HERMES_SESSION_PROFILE", "")
+
+
+def _container_profile() -> str:
+    """Profile whose persistent container a session-bound command uses."""
+    from hermes_constants import get_hermes_home_override, profile_name_for_home
+    from tools.environments.local import _is_routed_home
+
+    override = get_hermes_home_override()
+    session = _current_session_profile()
+    bound = profile_name_for_home(override) if override else None
+    if bound and (bound != session if session else _is_routed_home(override)):
+        return bound
+    return session or home_profile_name()
+
+
+def _docker_volume_uses_host_path(volume_spec: str) -> bool:
+    """Return True when a docker volume spec bind-mounts a host path."""
+    if not isinstance(volume_spec, str):
+        return False
+    vol = volume_spec.strip()
+    return bool(vol) and (
+        vol.startswith(("/", "~", "./", "../")) or
+        (len(vol) >= 3 and vol[1] == ":" and vol[2] in ("/", "\\"))
+    )
+
+
+def _docker_has_host_access(config: dict[str, Any]) -> bool:
+    """Return True when a Docker sandbox exposes host paths through bind mounts."""
+    if config.get("env_type") != "docker":
+        return False
+    if config.get("host_cwd") and config.get("docker_mount_cwd_to_workspace"):
+        return True
+    return any(_docker_volume_uses_host_path(vol) for vol in config.get("docker_volumes", []))
+
+
+def _is_isolation_override_key(key: str) -> bool:
+    """An image (``docker_image``, a plugin backend's ``<backend>_image``) or ``env_type`` override."""
+    return key == "env_type" or key.endswith("_image")
+
+
+def _has_isolation_overrides(task_id: Optional[str]) -> bool:
+    """True when *task_id* registered image/env_type overrides."""
+    from tools.terminal_tool import _qualify_task_key as _qualify, _task_env_overrides
+
+    overrides = _task_env_overrides.get(_qualify(task_id)) if task_id else None
+    return bool(overrides and any(_is_isolation_override_key(str(key)) for key in overrides))
+
+
+@dataclass(frozen=True)
+class _SessionScope:
+    """Backend identity + scoping predicates for one call, read once."""
+    env_type: str
+    persistent: bool
+
+    @property
+    def session_isolated(self) -> bool:
+        from tools.terminal_tool import _plugin_env_flag
+
+        if self.env_type != "docker" and not _plugin_env_flag(
+            self.env_type, "session_isolated_when_nonpersistent"
+        ):
+            return False
+        return not self.persistent
+
+    @property
+    def docker_session_isolated(self) -> bool:
+        return self.env_type == "docker" and self.session_isolated
+
+    @property
+    def docker_profile_scoped(self) -> bool:
+        return self.env_type == "docker" and self.persistent
+
+
+def _session_scope() -> _SessionScope:
+    """Bridge config -> env once, then snapshot the backend scope for this call."""
+    from tools.terminal_tool import _ensure_terminal_env_bridged
+
+    _ensure_terminal_env_bridged()
+    return _SessionScope(
+        env_type=_tenv("TERMINAL_ENV", "local"),
+        persistent=_tenv_bool("TERMINAL_CONTAINER_PERSISTENT", "true"),
+    )
+
+
+def _docker_session_isolation_enabled() -> bool:
+    """See :attr:`_SessionScope.docker_session_isolated`."""
+    return _session_scope().docker_session_isolated
+
+
+def _routed_home_task_key(profile_scoped: bool) -> Optional[str]:
+    """Key for a session-less task serving a routed (non-launch) profile home, else None."""
+    from hermes_constants import get_hermes_home_override, profile_name_for_home
+    from tools.environments.local import _is_routed_home
+
+    override = get_hermes_home_override()
+    if not override or not _is_routed_home(override):
+        return None
+    profile = profile_name_for_home(override) if profile_scoped else None
+    if profile:
+        return profile_container_key(profile)
+    try:
+        return f"home:{os.path.realpath(override)}"
+    except OSError:
+        return f"home:{override}"
+
+
+def _sessionless_container_key(profile_scoped: bool) -> str:
+    """Container key when no session is bound (CLI, cron, kanban dispatcher workers)."""
+    routed = _routed_home_task_key(profile_scoped)
+    if routed:
+        return routed
+    return profile_container_key(home_profile_name()) if profile_scoped else "default"
+
+
+def _qualify_task_key(key: str) -> str:
+    """Prefix a session-derived key with the routed profile/home, or return it unchanged."""
+    scope = _routed_home_task_key(profile_scoped=True)
+    return f"{scope}:{key}" if scope else key

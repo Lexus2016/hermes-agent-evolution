@@ -43,6 +43,7 @@ class LocalProcessHandle:
             self._owner = subprocess.Popen(
                 [sys.executable, "-I", str(Path(__file__).with_name("local_process_owner.py")),
                  str(child.fileno()), *args],
+                stdin=kwargs.pop("stdin", subprocess.DEVNULL),
                 pass_fds=(child.fileno(),), close_fds=True, start_new_session=False, **kwargs)
             child.close()
             self.pid = self._owner.pid

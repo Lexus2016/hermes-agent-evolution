@@ -103,7 +103,7 @@ class TestCronPoolShutdownGuard:
         for p in patches:
             p.start()
         try:
-            success, output, final_response, error = sched.run_job(job)
+            success, _output, _final_response, error = sched.run_job(job)
         finally:
             for p in patches:
                 p.stop()
@@ -135,7 +135,7 @@ class TestCronPoolShutdownGuard:
         for p in patches:
             p.start()
         try:
-            success, output, final_response, error = sched.run_job(job)
+            success, output, _final_response, error = sched.run_job(job)
         finally:
             for p in patches:
                 p.stop()

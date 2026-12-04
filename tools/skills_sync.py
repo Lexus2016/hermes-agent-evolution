@@ -281,8 +281,8 @@ def _drop_remaining_stale_copies(
     skill_name: str,
     origin_hash: str,
     dest: Path,
-    active_index: Optional[Dict[str, List[Path]]],
-    hub_paths: Set[str],
+    active_index: Optional[dict[str, list[Path]]],
+    hub_paths: set[str],
     quiet: bool,
 ) -> None:
     """Delete any further stale copies left by earlier moves of this skill."""
@@ -299,7 +299,7 @@ def _drop_remaining_stale_copies(
             continue
         try:
             _rmtree_writable(candidate)
-        except (OSError, IOError):
+        except OSError:
             logger.warning(
                 "Could not remove stale copy of renamed skill %s", candidate,
                 exc_info=True,
@@ -443,6 +443,57 @@ def _seed_category_descriptions(bundled_dir: Path, only_dirs: Optional[set[Path]
             logger.debug("Could not copy %s: %s", desc_md, e)
 
 
+def _handle_stale_skill_copies(st: _SyncState, skill_name: str, skill_src: Path, dest: Path, bundled_hash: str) -> None:
+    """Handle skills present in the manifest whose destination moved or disappeared."""
+    stale_copies = _find_skill_dirs_by_name(skill_name, exclude=dest)
+    if not stale_copies:
+        st.skipped += 1  # in manifest but not on disk — user deleted it
+        return
+
+    if not st.hub_paths:
+        st.hub_paths = _read_hub_install_paths()
+    origin_hash = st.manifest.get(skill_name, "")
+    kept_modified = []
+    non_hub_copies = []
+    for old_copy in stale_copies:
+        try:
+            rel_copy = _rel_skills_posix(old_copy)
+        except ValueError:
+            rel_copy = None
+        if rel_copy and rel_copy in st.hub_paths:
+            continue
+        non_hub_copies.append(old_copy)
+        if origin_hash and _dir_hash(old_copy) == origin_hash:
+            try:
+                _rmtree_writable(old_copy)
+            except OSError:
+                logger.debug("Could not remove stale copy %s", old_copy, exc_info=True)
+                kept_modified.append(old_copy)
+        else:
+            kept_modified.append(old_copy)
+
+    if not non_hub_copies:
+        st.skipped += 1
+        return
+    if kept_modified:
+        st.user_modified.append(skill_name)
+        st.say(
+            f"  ! {skill_name}: bundled moved to "
+            f"{dest.relative_to(_skills_dir())}, but your modified "
+            f"copy at {', '.join(str(p.relative_to(_skills_dir())) for p in kept_modified)} "
+            "was kept — not relocating"
+        )
+    else:
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(skill_src, dest)
+            st.manifest[skill_name] = bundled_hash
+            st.relocated.append(skill_name)
+            st.say(f"  → {skill_name} (relocated to {dest.relative_to(_skills_dir())})")
+        except OSError as e:
+            st.say(f"  ! Failed to relocate {skill_name}: {e}")
+
+
 def sync_skills(quiet: bool = False) -> dict:
     """Sync bundled skills into ~/.hermes/skills/ using the manifest; returns the per-category
     result dict. Opted-out profiles seed ONLY ESSENTIAL_SKILLS (the system prompt always
@@ -480,41 +531,7 @@ def sync_skills(quiet: bool = False) -> dict:
         elif dest.exists():
             _update_existing_skill(st, skill_name, skill_src, dest, bundled_hash)
         else:
-            # ── In manifest but not at the current dest ──
-            stale_copies = _find_skill_dirs_by_name(skill_name, exclude=dest)
-            if not stale_copies:
-                st.skipped += 1  # in manifest but not on disk — user deleted it
-                continue
-
-            origin_hash = st.manifest.get(skill_name, "")
-            kept_modified = []
-            for old_copy in stale_copies:
-                if origin_hash and _dir_hash(old_copy) == origin_hash:
-                    try:
-                        _rmtree_writable(old_copy)
-                    except (OSError, IOError):
-                        logger.debug("Could not remove stale copy %s", old_copy, exc_info=True)
-                        kept_modified.append(old_copy)
-                else:
-                    kept_modified.append(old_copy)
-
-            if kept_modified:
-                st.user_modified.append(skill_name)
-                st.say(
-                    f"  ! {skill_name}: bundled moved to "
-                    f"{dest.relative_to(_skills_dir())}, but your modified "
-                    f"copy at {', '.join(str(p.relative_to(_skills_dir())) for p in kept_modified)} "
-                    "was kept — not relocating"
-                )
-            else:
-                try:
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copytree(skill_src, dest)
-                    st.manifest[skill_name] = bundled_hash
-                    st.relocated.append(skill_name)
-                    st.say(f"  → {skill_name} (relocated to {dest.relative_to(_skills_dir())})")
-                except (OSError, IOError) as e:
-                    st.say(f"  ! Failed to relocate {skill_name}: {e}")
+            _handle_stale_skill_copies(st, skill_name, skill_src, dest, bundled_hash)
 
     # Clean manifest entries for skills removed upstream once no copy is left. A dropped built-in still
     # on disk (active or archived) keeps its entry: it is the only provenance record, and without it the
@@ -542,7 +559,7 @@ def sync_skills(quiet: bool = False) -> dict:
         "skipped_opt_out": essential_only}  # lets callers report "opted out", not a normal sync
 
 
-def _find_skill_dirs_by_name(skill_name: str, exclude: Path) -> List[Path]:
+def _find_skill_dirs_by_name(skill_name: str, exclude: Path) -> list[Path]:
     """Find every directory in SKILLS_DIR holding a skill with this name.
 
     Used to detect copies stranded at OLD locations after a bundled skill
@@ -550,7 +567,7 @@ def _find_skill_dirs_by_name(skill_name: str, exclude: Path) -> List[Path]:
     ``exclude`` path (the current canonical dest) is skipped, as are
     transient ``.bak`` backups created by the update flow.
     """
-    matches: List[Path] = []
+    matches: list[Path] = []
     try:
         exclude_resolved = exclude.resolve()
     except OSError:
@@ -610,10 +627,10 @@ if __name__ == "__main__":
 # Names external plugins imported from this module before the Sep 2026 decomposition.
 # Internal code MUST NOT use these (scripts/check_compat_pointers.py fails CI if it does).
 # The whole block is removed by reverting the commit that added it.
-from pathlib import PurePosixPath  # noqa: F401,E402
-from datetime import datetime  # noqa: F401,E402
-import json  # noqa: F401,E402
-from datetime import timezone  # noqa: F401,E402
+from pathlib import PurePosixPath
+from datetime import datetime
+import json
+from datetime import timezone
 
 def is_bundled_skills_opt_out() -> bool:
     """Return True if the active profile carries the opt-out marker."""

@@ -527,7 +527,7 @@ def _skill_readiness(frontmatter: dict[str, Any], skill_name: str) -> tuple[dict
 
 
 
-def _normalize_schema_examples(value: Any) -> List[Any]:
+def _normalize_schema_examples(value: Any) -> list[Any]:
     """Coerce a raw frontmatter ``examples`` value into a clean list.
 
     Accepts a single example (str/dict) or a list of them. Blank strings and
@@ -537,7 +537,7 @@ def _normalize_schema_examples(value: Any) -> List[Any]:
     if not value:
         return []
     items = value if isinstance(value, list) else [value]
-    examples: List[Any] = []
+    examples: list[Any] = []
     for item in items:
         if isinstance(item, dict):
             examples.append(item)
@@ -546,7 +546,7 @@ def _normalize_schema_examples(value: Any) -> List[Any]:
     return examples
 
 
-def extract_skill_schema(frontmatter: Dict[str, Any]) -> Dict[str, Any]:
+def extract_skill_schema(frontmatter: dict[str, Any]) -> dict[str, Any]:
     """Extract the structured invocation schema declared in skill frontmatter.
 
     This is the middle progressive-disclosure tier (issue #303, child of #229):
@@ -556,7 +556,7 @@ def extract_skill_schema(frontmatter: Dict[str, Any]) -> Dict[str, Any]:
     it needs (``required_environment_variables``, surfaced here read-only), and a
     few usage ``examples`` — without paying for the whole instruction body.
     """
-    schema: Dict[str, Any] = {}
+    schema: dict[str, Any] = {}
 
     inputs = frontmatter.get("inputs")
     if inputs:
@@ -577,7 +577,7 @@ def extract_skill_schema(frontmatter: Dict[str, Any]) -> Dict[str, Any]:
     return schema
 
 
-def _suggest_skill_names(name: str, all_names: List[str], n: int = 3) -> List[str]:
+def _suggest_skill_names(name: str, all_names: list[str], n: int = 3) -> list[str]:
     """Closest skill-name matches for a missing/renamed skill (#232).
 
     A renamed or mistyped skill's requested name is near its real name, so a
@@ -591,7 +591,7 @@ def _suggest_skill_names(name: str, all_names: List[str], n: int = 3) -> List[st
         return []
     q = name.lower()
     q_leaf = q.rsplit("/", 1)[-1]
-    scored: List[Tuple[float, str]] = []
+    scored: list[tuple[float, str]] = []
     for cand in all_names:
         c = cand.lower()
         c_leaf = c.rsplit("/", 1)[-1]
@@ -690,6 +690,50 @@ def _log_security_warnings(name: str, skill_md: Path, content: str, all_dirs, ac
         logger.warning("Skill security warning for '%s': %s", name, "; ".join(warnings))
 
 
+def _skill_view_schema_only_response(frontmatter: dict, resolved_name: str) -> str:
+    """Return the minimal schema-only payload for ``skill_view(..., schema_only=True)``."""
+    return json.dumps(
+        {
+            "success": True,
+            "name": frontmatter.get("name", resolved_name),
+            "description": frontmatter.get("description", ""),
+            "schema": extract_skill_schema(frontmatter),
+            "schema_only": True,
+            "hint": (
+                "Schema only. Call skill_view(name) without schema_only "
+                "to load the full instructions."
+            ),
+        },
+        ensure_ascii=False,
+    )
+
+
+def _ensure_skill_pm_deps(frontmatter: dict) -> str | None:
+    """Install any declared frontmatter ``deps`` via ``pm.ensure``, returning a note on failure."""
+    declared_deps = frontmatter.get("deps") or []
+    if isinstance(declared_deps, str):
+        declared_deps = [declared_deps]
+    if not (isinstance(declared_deps, list) and declared_deps):
+        return None
+    failed_deps = []
+    for dep in [str(d).strip() for d in declared_deps if str(d).strip()]:
+        try:
+            import pm
+
+            pm.ensure(dep)
+        except Exception as exc:  # health: allow BLE001 -- skill load returns pm install note instead of aborting
+            failed_deps.append(f"{dep}: {exc}")
+    if not failed_deps:
+        return None
+    return (
+        "Tool dependencies could not be installed — "
+        + "; ".join(failed_deps)
+        + ". Run `hermes pm install "
+        + " ".join(str(d) for d in declared_deps)
+        + "` and reload."
+    )
+
+
 def skill_view(
     name: str, file_path: str | None = None, task_id: str | None = None, preprocess: bool = True,
     schema_only: bool = False) -> str:
@@ -732,21 +776,7 @@ def skill_view(
                 e["path"] == skill_md and e["load_name"] == rel for e in _skill_catalog(skip_disabled=True, include_hidden=True))):
             return _fail(f"Skill '{resolved_name}' is disabled. Enable it with `hermes skills` or inspect the files directly on disk.")
         if schema_only and not file_path:
-            schema_name = frontmatter.get("name", resolved_name)
-            return json.dumps(
-                {
-                    "success": True,
-                    "name": schema_name,
-                    "description": frontmatter.get("description", ""),
-                    "schema": extract_skill_schema(frontmatter),
-                    "schema_only": True,
-                    "hint": (
-                        "Schema only. Call skill_view(name) without schema_only "
-                        "to load the full instructions."
-                    ),
-                },
-                ensure_ascii=False,
-            )
+            return _skill_view_schema_only_response(frontmatter, resolved_name)
         if file_path and skill_dir:
             return _serve_skill_file(
                 skill_dir, file_path, name, list_available=True, mark_read=True,
@@ -772,27 +802,7 @@ def skill_view(
         # pm package now so the skill's commands work when the model runs
         # them. Failure never blocks the skill content — the note carries
         # the remedy.
-        deps_note = None
-        declared_deps = frontmatter.get("deps") or []
-        if isinstance(declared_deps, str):
-            declared_deps = [declared_deps]
-        if isinstance(declared_deps, list) and declared_deps:
-            failed_deps = []
-            for dep in [str(d).strip() for d in declared_deps if str(d).strip()]:
-                try:
-                    import pm
-
-                    pm.ensure(dep)
-                except Exception as exc:
-                    failed_deps.append(f"{dep}: {exc}")
-            if failed_deps:
-                deps_note = (
-                    "Tool dependencies could not be installed — "
-                    + "; ".join(failed_deps)
-                    + ". Run `hermes pm install "
-                    + " ".join(str(d) for d in declared_deps)
-                    + "` and reload."
-                )
+        deps_note = _ensure_skill_pm_deps(frontmatter)
         result = {
             "success": True, "name": skill_name, "description": frontmatter.get("description", ""),
             "tags": tags, "related_skills": related_skills, "content": rendered_content,
@@ -801,6 +811,8 @@ def skill_view(
             "usage_hint": "To view linked files, call skill_view(name, file_path) where file_path is e.g. 'references/api.md' or 'assets/config.yaml'" if linked_files else None,
             **readiness,
             **readiness_extras}
+        if skill_schema:
+            result["schema"] = skill_schema
         if deps_note:
             result["deps_note"] = deps_note
         _mark_background_review_read(skill_md)
@@ -868,21 +880,185 @@ def _skill_view_with_bump(args, **kw):
     # possibly-pruned transcript copy (#95976). No dedup in the fork; None also keeps its views
     # out of the parent's bucket.
     dedup_task_id = None if is_background_review() else task_id
-    result = skill_view(name, file_path=args.get("file_path"), task_id=task_id)
+    schema_only = bool(args.get("schema_only"))
+    result = skill_view(name, file_path=args.get("file_path"), task_id=task_id, schema_only=schema_only)
     with suppress(Exception):
         parsed = json.loads(result)
         if isinstance(parsed, dict) and parsed.get("success"):
-            if (stub := dedup_skill_view(dedup_task_id, name, args.get("file_path"), parsed, result)) is not None:
+            if not schema_only and (stub := dedup_skill_view(dedup_task_id, name, args.get("file_path"), parsed, result)) is not None:
                 return stub
             if resolved := parsed.get("name") or name:  # qualified forms return the canonical name
                 from tools.skill_usage import bump_use, bump_view
                 bump_view(str(resolved))
-                # Viewing is actively loading the skill to act on it — that counts as use
-                # (the curator's stale timer keys off last_used_at).
-                bump_use(str(resolved), task_id=kw.get("task_id"), session_id=kw.get("session_id"))
+                if not schema_only:
+                    # Viewing is actively loading the skill to act on it — that counts as use
+                    # (the curator's stale timer keys off last_used_at).
+                    bump_use(str(resolved), task_id=kw.get("task_id"), session_id=kw.get("session_id"))
     return result
 
 
 registry.register(
     name="skill_view", toolset="skills", schema=SKILL_VIEW_SCHEMA, handler=_skill_view_with_bump,
     check_fn=check_skills_requirements, emoji="📚")
+
+
+def skills_search(query: str, limit: int = 5) -> str:
+    """Rank available skills by relevance to a query (task or state)."""
+    try:
+        from tools.skill_retrieval import rank_skills
+
+        if not isinstance(query, str) or not query.strip():
+            return tool_error("query must be a non-empty string", success=False)
+
+        try:
+            limit_int = int(limit)
+        except (TypeError, ValueError):
+            limit_int = 5
+        if limit_int <= 0:
+            limit_int = 5
+
+        ranked = rank_skills(query, limit=limit_int)
+        results = [
+            {
+                "name": r.name,
+                "description": r.description,
+                "category": r.category,
+                "score": r.score,
+                "matched_terms": r.matched_terms,
+            }
+            for r in ranked
+        ]
+        return json.dumps(
+            {
+                "success": True,
+                "query": query,
+                "skills": results,
+                "count": len(results),
+                "hint": "Use skill_view(name) to load full content for a relevant skill",
+            },
+            ensure_ascii=False,
+        )
+    except Exception as e:
+        return tool_error(str(e), success=False)
+
+
+def _build_skill_graph():
+    """Build a :class:`SkillGraph` over every scanned skills directory."""
+    from agent.skill_graph import SkillGraph
+    from agent.skill_utils import get_external_skills_dirs
+
+    dirs = []
+    if _skills_dir().exists():
+        dirs.append(_skills_dir())
+    dirs.extend(get_external_skills_dirs())
+    return SkillGraph.from_skills_dirs(dirs)
+
+
+def skill_relationships(name: str | None = None) -> str:
+    """Report the dependency/composition/governance graph around skill(s)."""
+    try:
+        graph = _build_skill_graph()
+        validation = graph.validate()
+
+        if name:
+            if name not in graph:
+                suggestions = _suggest_skill_names(name, graph.names())
+                return json.dumps(
+                    {
+                        "success": False,
+                        "error": f"Skill '{name}' not found in the skill graph.",
+                        "suggestions": suggestions,
+                    },
+                    ensure_ascii=False,
+                )
+            node = graph.node(name)
+            return json.dumps(
+                {
+                    "success": True,
+                    "skill": name,
+                    "edges": graph.edges_of(name),
+                    "provides": node.provided() if node else [],
+                    "closure": graph.closure(name),
+                    "blast_radius": graph.blast(name),
+                    "graph_ok": validation.ok,
+                },
+                ensure_ascii=False,
+            )
+
+        return json.dumps(
+            {
+                "success": True,
+                "skill_count": len(graph),
+                "validation": validation.as_dict(),
+                "topological_order": graph.topological_order(),
+                "capability_surface": graph.capability_surface(),
+            },
+            ensure_ascii=False,
+        )
+    except Exception as e:
+        return tool_error(str(e), success=False)
+
+
+SKILLS_SEARCH_SCHEMA = {
+    "name": "skills_search",
+    "description": (
+        "Rank available skills by relevance to the current task or state. "
+        "Prefer this over skills_list when you know what you are "
+        "trying to do — pass a short description of the task/state as the query "
+        "and get back only the few most relevant skills (with match terms and a "
+        "relevance score), then skill_view the one you want."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "query": {
+                "type": "string",
+                "description": "Free-form text describing the current task or state to match skills against.",
+            },
+            "limit": {
+                "type": "integer",
+                "description": "Maximum number of ranked skills to return (default 5).",
+            },
+        },
+        "required": ["query"],
+    },
+}
+
+SKILL_RELATIONSHIPS_SCHEMA = {
+    "name": "skill_relationships",
+    "description": (
+        "Inspect the skill dependency and composition graph. "
+        "With a skill name: returns its declared edges (requires / conflicts-with / "
+        "composes-with / deprecates), its transitive 'requires' closure, and its "
+        "blast radius. Without a name: validates the whole graph and returns load order."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "name": {
+                "type": "string",
+                "description": "OPTIONAL: skill name to inspect. Omit to validate and order the whole graph.",
+            }
+        },
+        "required": [],
+    },
+}
+
+registry.register(
+    name="skills_search",
+    toolset="skills",
+    schema=SKILLS_SEARCH_SCHEMA,
+    handler=lambda args, **kw: skills_search(
+        query=args.get("query", ""), limit=args.get("limit", 5)
+    ),
+    check_fn=check_skills_requirements,
+    emoji="🔎",
+)
+registry.register(
+    name="skill_relationships",
+    toolset="skills",
+    schema=SKILL_RELATIONSHIPS_SCHEMA,
+    handler=lambda args, **kw: skill_relationships(name=args.get("name")),
+    check_fn=check_skills_requirements,
+    emoji="🕸️",
+)

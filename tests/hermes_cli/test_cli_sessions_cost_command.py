@@ -44,6 +44,7 @@ def _seed_state_db(home: Path) -> None:
     res = subprocess.run(
         [sys.executable, "-c", seed],
         env=env, capture_output=True, text=True, cwd=str(_WORKTREE), timeout=60,
+        check=False,
     )
     assert res.returncode == 0, res.stderr
 
@@ -55,6 +56,7 @@ def _run_sessions_cost(home: Path, args: list[str]) -> subprocess.CompletedProce
     return subprocess.run(
         [sys.executable, "-m", "hermes_cli.main", "sessions", "cost"] + args,
         env=env, capture_output=True, text=True, cwd=str(_WORKTREE), timeout=60,
+        check=False,
     )
 
 

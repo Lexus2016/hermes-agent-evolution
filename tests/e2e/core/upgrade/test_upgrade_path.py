@@ -411,7 +411,6 @@ def make_leg(root: Path, template_home: Path | None, base: str | None = None) ->
                          "--python", base_python], cwd=str(install),
                         env=uv_env, capture_output=True, text=True, timeout=1800, check=False)
     assert cp.returncode == 0, f"N-1 venv install from its uv.lock failed:\n{cp.stderr[-4000:]}"
-    pythonpath = _n1_pythonpath(root, install, install / "venv")
     env_probe = H.isolated_env(root)
     hermes_home = Path(env_probe["HERMES_HOME"])
     if template_home is not None:

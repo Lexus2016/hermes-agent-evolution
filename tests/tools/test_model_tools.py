@@ -5,8 +5,6 @@ from unittest.mock import ANY, call, patch
 
 import pytest
 
-import pytest
-
 
 from model_tools import (
     handle_function_call,
@@ -109,6 +107,7 @@ class TestHandleFunctionCall:
                 turn_id="",
                 api_request_id="",
                 middleware_trace=[],
+                conversation_id="",
             ),
             call(
                 "post_tool_call",
@@ -125,6 +124,7 @@ class TestHandleFunctionCall:
                 error_type=None,
                 error_message=None,
                 middleware_trace=[],
+                conversation_id="",
             ),
             call(
                 "transform_tool_result",
@@ -140,6 +140,7 @@ class TestHandleFunctionCall:
                 status="ok",
                 error_type=None,
                 error_message=None,
+                conversation_id="",
             ),
         ]
 
@@ -837,9 +838,9 @@ class TestDisabledToolsetsPlatformBundle:
         from the resolved delta but keeps core tools — via bundle_non_core_tools."""
         from toolsets import bundle_non_core_tools, _HERMES_CORE_TOOLS
 
-        delta = bundle_non_core_tools("hermes-yuanbao")
+        delta = bundle_non_core_tools("hermes-discord")
         # The delta is the bundle's platform-specific tools, NOT core.
-        assert "yb_send_dm" in delta
+        assert "discord" in delta
         assert not (delta & set(_HERMES_CORE_TOOLS)), "core tools must not be in the removal delta"
 
     def test_bundle_non_core_tools_unknown_falls_back(self):

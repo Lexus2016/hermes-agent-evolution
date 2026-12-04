@@ -38,6 +38,7 @@ from tools.process_registry_notifications import (
 from tools.process_registry_checkpoint import ProcessCheckpointMixin
 from tools.process_registry_output_log import ProcessOutputLogMixin, open_output_log, record_exit_command, worker_output_log
 from tools.process_registry_ownership import ProcessOwnershipMixin
+from tools.process_registry_results import suggest_process_action as _suggest_process_action
 from tools.process_registry_termination import ProcessTerminationMixin
 from tools.process_registry_results import load_completed_results, save_completed_result
 from tools.process_registry_env_log import log_delta_command
@@ -2752,23 +2753,41 @@ _MAX_HANDOFFS_PER_CHILD = 3
 
 
 def _handle_process(args, **kw):
+    from tools.process_registry_results import missing_session_hint_json, resolve_missing_session_id
     action = args.get("action", "")
     # Coerce to string — some models send session_id as an integer
     session_id = str(args.get("session_id", "")) if args.get("session_id") is not None else ""
+    task_id = kw.get("task_id")
     if action == "list":
-        return json.dumps(_list_processes(kw.get("task_id")), ensure_ascii=False)
+        return json.dumps(_list_processes(task_id), ensure_ascii=False)
     if action == "handoff":
         if not session_id:
             return tool_error("session_id is required for handoff")
-        return json.dumps(_handoff_process(session_id, args, kw.get("task_id")), ensure_ascii=False)
+        return json.dumps(_handoff_process(session_id, args, task_id), ensure_ascii=False)
     if action in _SESSION_ACTIONS:
         if not session_id:
-            return tool_error(f"session_id is required for {action}")
+            session_id, missing_err = resolve_missing_session_id(action, task_id)
+            if missing_err:
+                return tool_error(missing_err)
+        if session_id and (err_json := missing_session_hint_json(session_id, task_id)) is not None:
+            return err_json
         handler, redact = _SESSION_ACTIONS[action]
         from tools.process_registry_wait_policy import apply_wait_poll_policy
         result = apply_wait_poll_policy(action, session_id, handler(session_id, args))
-        return json.dumps(_redact_process_result(result) if redact else result, ensure_ascii=False)
-    return tool_error(f"Unknown process action: {action}. Use: list, poll, log, wait, kill, write, submit, close, handoff")
+        payload = _redact_process_result(result) if redact else result
+        try:
+            return json.dumps(payload, ensure_ascii=False)
+        except TypeError:
+            return tool_error(
+                f"No process with ID '{session_id}'. "
+                "No processes are currently registered. Use action='list' to verify.")
+    valid_actions = {"list", "handoff"} | set(_SESSION_ACTIONS.keys())
+    suggestion = _suggest_process_action(action)
+    valid_list = ", ".join(sorted(valid_actions))
+    if suggestion:
+        return tool_error(
+            f"Unknown process action: {action!r}. Did you mean '{suggestion}'? Valid actions: {valid_list}")
+    return tool_error(f"Unknown process action: {action!r}. Valid actions: {valid_list}")
 
 
 registry.register(

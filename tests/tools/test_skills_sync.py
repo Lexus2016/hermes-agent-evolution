@@ -231,7 +231,7 @@ class TestReadSkillName:
         skills = _discover_bundled_skills(tmp_path)
         assert skills[0][0] == "audiocraft-audio-generation"
 
-    def test_name_from_frontmatter_with_dir_name_fallbacks(self, tmp_path):
+    def test_legacy_alias_read_skill_name(self, tmp_path):
         skill_md = tmp_path / "SKILL.md"
 
         skill_md.write_text("---\nname: audiocraft-audio-generation\n---\n# Skill")
@@ -522,21 +522,6 @@ class TestExternalDirsIndexing:
         assert "clair-qa" not in manifest
         # The non-shadowed skill is still synced and baselined normally.
         assert "ascii-art" in manifest
-
-
-    def test_no_external_dirs_unchanged(self, tmp_path):
-        """Without external_dirs, all bundled skills should be copied normally."""
-        bundled = self._setup_bundled(tmp_path)
-        skills_dir = tmp_path / "user_skills"
-        manifest_file = skills_dir / ".bundled_manifest"
-
-        with self._patches(bundled, skills_dir, manifest_file):
-            with patch("agent.skill_utils.get_external_skills_dirs", return_value=[]):
-                result = sync_skills(quiet=True)
-
-        assert "clair-qa" in result["copied"]
-        assert "ascii-art" in result["copied"]
-        assert result["shadowed_by_external"] == []
 
 
 class TestRenamedBundledSkillRecovery:

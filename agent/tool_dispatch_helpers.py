@@ -628,6 +628,27 @@ def _maybe_wrap_untrusted(name: str, content: Any) -> Any:
     return content
 
 
+def _record_tool_circuit_breaker(agent, tool_name: str, result: Any, is_error: bool, effective_task_id: str) -> Any:
+    """Record tool outcome in the retry-spiral circuit breaker and annotate if tripped."""
+    try:
+        from tools.tool_circuit_breaker import TOOL_CIRCUIT_BREAKER, append_diagnostic
+
+        _eff_sid = getattr(agent, "session_id", None) or effective_task_id or "default"
+        _st = "error" if is_error else "success"
+        _err_msg = _multimodal_text_summary(result) if is_error else None
+        _breaker_event = TOOL_CIRCUIT_BREAKER.record_result(
+            session_id=_eff_sid,
+            tool_name=tool_name,
+            status=_st,
+            error_message=_err_msg,
+        )
+        if _breaker_event and _breaker_event.get("circuit_breaker_tripped"):
+            return append_diagnostic(result, _breaker_event, label="Suggested action")
+    except Exception as _cb_err:
+        logger.debug("Circuit breaker record_result failed: %s", _cb_err, exc_info=True)
+    return result
+
+
 __all__ = [
     "_DESTRUCTIVE_PATTERNS",
     "_NEVER_PARALLEL_TOOLS",
@@ -651,6 +672,7 @@ __all__ = [
     "_multimodal_text_summary",
     "_paths_overlap",
     "_plan_tool_batch_segments",
+    "_record_tool_circuit_breaker",
     "_should_parallelize_tool_batch",
     "_trajectory_normalize_msg",
     "make_tool_result_message",

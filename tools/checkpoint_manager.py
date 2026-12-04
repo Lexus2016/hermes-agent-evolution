@@ -919,6 +919,32 @@ def _dir_size_bytes(path: Path) -> int:
 # CheckpointManager
 # ---------------------------------------------------------------------------
 
+def _prepare_project_index(
+    store: Path, working_dir: str, index_file: Path, ref: str,
+) -> None:
+    """Seed or reset the per-project checkpoint index from *ref* before staging."""
+    if not index_file.exists():
+        index_file.parent.mkdir(parents=True, exist_ok=True)
+        return
+    ok_ref, ref_commit, _ = _run_git(
+        ["rev-parse", "--verify", ref + "^{commit}"],
+        store, working_dir,
+        allowed_returncodes={128},
+    )
+    if ok_ref and ref_commit:
+        _run_git(
+            ["read-tree", ref_commit],
+            store, working_dir,
+            index_file=index_file,
+            allowed_returncodes={128},
+        )
+    else:
+        try:
+            index_file.unlink()
+        except OSError:
+            pass
+
+
 class CheckpointManager:
     """Manages automatic filesystem checkpoints.
 
@@ -1602,28 +1628,7 @@ class CheckpointManager:
         # Seed the per-project index from the last checkpoint, if any, so the
         # diff/commit machinery sees only changes since then.  On first call,
         # clear the index so ``git add -A`` produces a clean tree.
-        if index_file.exists():
-            # Reset index to current ref tip to avoid accumulating stale paths.
-            ok_ref, ref_commit, _ = _run_git(
-                ["rev-parse", "--verify", ref + "^{commit}"],
-                store, working_dir,
-                allowed_returncodes={128},
-            )
-            if ok_ref and ref_commit:
-                _run_git(
-                    ["read-tree", ref_commit],
-                    store, working_dir,
-                    index_file=index_file,
-                    allowed_returncodes={128},
-                )
-            else:
-                try:
-                    index_file.unlink()
-                except OSError:
-                    pass
-        else:
-            # First snapshot for this project.
-            index_file.parent.mkdir(parents=True, exist_ok=True)
+        _prepare_project_index(store, working_dir, index_file, ref)
 
         # Drop entries the old tree carries but this build excludes BEFORE staging: ``add -A``
         # re-reads every tracked path, and a locked browser-profile file would fail it each time.

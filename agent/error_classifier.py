@@ -556,7 +556,7 @@ def model_id_suffix_variants(model: str) -> list[str]:
 
 
 def next_untried_model_variant(
-    base_model: str, tried: "set[str] | frozenset[str]"
+    base_model: str, tried: set[str] | frozenset[str]
 ) -> str | None:
     """Next ``model:suffix`` variant of ``base_model`` not present in ``tried``.
 
@@ -1045,7 +1045,7 @@ def _provider_special_cases(c: _Ctx) -> Optional[Verdict]:
         return _V_AUTH_ROTATE
     # Status-agnostic: the stream-relayed ban has no status, and a 403 variant is not a bad key.
     if any(p in msg for p in _ACCOUNT_POLICY_BLOCK_PATTERNS):
-        return _V_POLICY_BLOCKED
+        return _V_ACCOUNT_BAN
     # ChatGPT Codex masks a rejected encrypted-reasoning replay behind the same bare
     # ``invalid_prompt: Request blocked.`` it uses for real blocks (#92353). Exact envelope
     # + provider only. The verdict keeps format_error's abort-and-fallback hints; the one

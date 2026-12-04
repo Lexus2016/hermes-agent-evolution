@@ -97,7 +97,7 @@ def evaluate_claim(
     statement: str = "",
     closure_reason: Optional[str] = None,
     repo_root: Optional[Path] = None,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Evaluate a single claim against evidence requirements.
 
     Returns a dict with 'valid': bool, 'error': str | None, and diagnostic fields.
@@ -145,7 +145,7 @@ def evaluate_claim(
     }
 
 
-def audit_destructive_paths(repo_root: Path) -> Dict[str, Any]:
+def audit_destructive_paths(repo_root: Path) -> dict[str, Any]:
     """Audit safety gates for multi-path destructive file operations (#3507).
 
     DefuzeX documents a critical defect class where one path (e.g. terminal rm)
@@ -164,7 +164,7 @@ def audit_destructive_paths(repo_root: Path) -> Dict[str, Any]:
         ("move_file", "get_write_denied_error"),
     ]
 
-    missing: List[str] = []
+    missing: list[str] = []
     for method, guard in required_checks:
         pattern = rf"def {method}\s*\([^)]*\)\s*(?:->[^:]+)?:[\s\S]*?{guard}"
         if not re.search(pattern, content):

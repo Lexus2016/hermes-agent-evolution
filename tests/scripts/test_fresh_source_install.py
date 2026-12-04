@@ -71,6 +71,16 @@ def test_current_installer_publishes_real_dependencies_and_warm_path(tmp_path, s
     for name in ("utils.py", "hermes_constants.py", "hermes_dir_acl.py", "hermes_yaml.py", "hermes_bootstrap.py",
                  "setup-hermes.sh"):
         shutil.copy2(ROOT / name, source / name)
+    # The deploy-time seed step runs the in-tree filter; a pm install ships
+    # scripts/ with the rest of the checkout, so the fixture must too.
+    (source / "scripts").mkdir()
+    for name in (
+        "evolution_invariant_filter.py", "evolution_invariant_rules.json",
+        "evolution_evidence_gate_rules.py", "evolution_evidence_gate_rules.json",
+        "evolution_security_policy.py", "evolution_security_policy.json",
+        "evolution_stage_contracts.py", "evolution_stage_contracts.json",
+    ):
+        shutil.copy2(ROOT / "scripts" / name, source / "scripts" / name)
     # The CLI's user-facing text resolves through the i18n kernel (agent.i18n + the English catalog),
     # its config/env layer consults the stdlib-only safe-worker policy, and the update path's wait
     # loops use the stdlib-only agent.deadline; the rest of agent/ stays out so the tail cannot grow

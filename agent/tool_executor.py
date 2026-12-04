@@ -54,6 +54,7 @@ from agent.tool_dispatch_helpers import (
     _append_subdir_hint_to_multimodal,
     _context_pruned_argument_paths,
     _plan_tool_batch_segments,
+    _record_tool_circuit_breaker,
     make_tool_result_message,
 )
 from tools.terminal_tool_lifecycle import get_active_env
@@ -520,29 +521,8 @@ def _harm_gated_invoke(agent, ref, next_args, messages):
     )
 
 
-def _record_tool_circuit_breaker(agent, tool_name: str, result: Any, is_error: bool, effective_task_id: str) -> Any:
-    # Retry-spiral circuit breaker check (#3391)
-    try:
-        from tools.tool_circuit_breaker import TOOL_CIRCUIT_BREAKER, append_diagnostic
-        _eff_sid = getattr(agent, "session_id", None) or effective_task_id or "default"
-        _st = "error" if is_error else "success"
-        _err_msg = _multimodal_text_summary(result) if is_error else None
-        _breaker_event = TOOL_CIRCUIT_BREAKER.record_result(
-            session_id=_eff_sid,
-            tool_name=tool_name,
-            status=_st,
-            error_message=_err_msg,
-        )
-        if _breaker_event and _breaker_event.get("circuit_breaker_tripped"):
-            return append_diagnostic(result, _breaker_event, label="Suggested action")
-    except Exception as _cb_err:
-        logger.debug("Circuit breaker record_result failed: %s", _cb_err)
-    return result
-
-
 def _run_tool(*args, **kwargs):
     """Compatibility alias for tool runner."""
-    pass
 
 def _append_skipped_tool_results(
     agent,

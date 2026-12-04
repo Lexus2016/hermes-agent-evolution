@@ -18,17 +18,17 @@ import re
 import shutil
 import time
 import weakref
-from datetime import datetime, timezone
+from datetime import datetime, timezone, UTC
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from tools.terminal_tool import set_approval_callback as _set_subagent_approval_cb
 from utils import is_truthy_value
-from tools.approval import set_hermes_subagent_context, _is_subagent_context  # noqa: F401
+from tools.approval import set_hermes_subagent_context, _is_subagent_context
 
 logger = logging.getLogger(__name__)
 
-_SUBAGENT_HARNESSES: Dict[str, Any] = {}
+_SUBAGENT_HARNESSES: dict[str, Any] = {}
 
 # The delegate_tool_* siblings hold the pieces split out of this module; every name callers or patching tests reach as
 # ``tools.delegate_tool.<name>`` is re-imported here. Mutable flag globals live only in their owning module.
@@ -63,7 +63,8 @@ from tools.delegate_tool_tasks import (
 )
 from tools.delegate_tool_tuning import pin_child_service_tier
 from tools.delegate_tool_toolsets import (
-    DELEGATE_BLOCKED_TOOLS, _expand_parent_toolsets, _resolve_child_toolsets, _strip_blocked_tools,
+    DEFAULT_TOOLSETS, DELEGATE_BLOCKED_TOOLS, _expand_parent_toolsets, _resolve_child_toolsets,
+    _strip_blocked_tools,
 )
 from tools.delegate_tool_results import (
     _apply_summary_budget, _build_child_preserving_parent_tools, _extract_output_tail, _run_child_lifecycle,
@@ -311,6 +312,17 @@ def _build_child_agent(
     # as auxiliary.review.
     delegation_cfg = _load_config()
     child_toolsets, child_disabled_toolsets = _resolve_child_toolsets(parent_agent, toolsets, effective_role)
+
+    # Capability auto-addition (#1369, #126, #3093)
+    if child_toolsets is not None:
+        parent_enabled = set(getattr(parent_agent, "enabled_toolsets", None) or DEFAULT_TOOLSETS)
+        if _goal_needs_terminal(goal, context) and "terminal" not in child_toolsets and "terminal" in parent_enabled:
+            child_toolsets.append("terminal")
+        if _goal_needs_web(goal, context) and "web" not in child_toolsets and "web" in parent_enabled:
+            child_toolsets.append("web")
+        if _goal_needs_filesystem(goal, context) and "file" not in child_toolsets and "file" in parent_enabled:
+            child_toolsets.append("file")
+
     # Granted after the parent intersection: the parent usually does not hold agent_team itself,
     # so resolving it as a requested toolset would drop it.
     if team:
@@ -1494,7 +1506,7 @@ _SESSION_MARKER_KEYS = frozenset({"session-id"})
 
 
 def _now_iso_utc() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _marker_token(marker: str) -> str:
@@ -1512,15 +1524,15 @@ def expand_template_markers(
     *,
     now_iso: Optional[str] = None,
     session_id: Optional[str] = None,
-) -> Tuple[str, List[str], List[str]]:
+) -> tuple[str, list[str], list[str]]:
     now_iso = now_iso if now_iso is not None else _now_iso_utc()
     today = now_iso[:10]
-    values: Dict[str, str] = {key: now_iso for key in _TIMESTAMP_MARKER_KEYS}
+    values: dict[str, str] = {key: now_iso for key in _TIMESTAMP_MARKER_KEYS}
     values.update({key: today for key in _DATE_MARKER_KEYS})
     if session_id:
         values.update({key: session_id for key in _SESSION_MARKER_KEYS})
-    substituted: List[str] = []
-    residual: List[str] = []
+    substituted: list[str] = []
+    residual: list[str] = []
 
     def _repl(match: re.Match[str]) -> str:
         raw = match.group(0)
@@ -1558,7 +1570,7 @@ def _escalate_shallow_goal(goal: str, retry_number: int) -> str:
     )
 
 
-def _derive_child_outcome(result: Dict[str, Any]) -> Dict[str, Any]:
+def _derive_child_outcome(result: dict[str, Any]) -> dict[str, Any]:
     summary = result.get("final_response") or ""
     completed = bool(result.get("completed", False))
     interrupted = bool(result.get("interrupted", False))
@@ -1660,7 +1672,7 @@ def _goal_needs_web(goal: str, context: Optional[str] = None) -> bool:
     )
     return bool(pattern.search(text))
 
-def _child_blocked_no_terminal(task_index: int, goal: str, child) -> Optional[Dict[str, Any]]:
+def _child_blocked_no_terminal(task_index: int, goal: str, child) -> Optional[dict[str, Any]]:
     if child is None:
         return None
     child_toolsets = getattr(child, "enabled_toolsets", None)
@@ -1687,7 +1699,7 @@ def _child_blocked_no_terminal(task_index: int, goal: str, child) -> Optional[Di
         "_child_role": getattr(child, "_delegate_role", None),
     }
 
-def _collapsible_parent_turns(parent_agent) -> List[Dict[str, Any]]:
+def _collapsible_parent_turns(parent_agent) -> list[dict[str, Any]]:
     snapshot = getattr(parent_agent, "_delegate_handoff_messages", None)
     if not isinstance(snapshot, list) or not snapshot:
         return []
@@ -1735,7 +1747,7 @@ def _build_collapsed_handoff_context(parent_agent, existing_context: Optional[st
         return f"{collapsed}\n\n{str(existing_context).strip()}"
     return collapsed
 
-def _apply_handoff_collapse(task_list: List[Dict[str, Any]], handoff_mode: Optional[str], parent_agent) -> None:
+def _apply_handoff_collapse(task_list: list[dict[str, Any]], handoff_mode: Optional[str], parent_agent) -> None:
     if not handoff_mode:
         return
     mode_norm = str(handoff_mode).strip().lower()
@@ -1752,6 +1764,7 @@ def _apply_handoff_collapse(task_list: List[Dict[str, Any]], handoff_mode: Optio
             first_goal = task_list[0].get("goal", "") if task_list else ""
             effective_mode = select_handoff_format(turns, goal=first_goal, requested_mode="auto")
         except Exception:
+            logger.debug("select_handoff_format failed; falling back to collapsed summary", exc_info=True)
             effective_mode = HANDOFF_MODE_COLLAPSED_SUMMARY
     if effective_mode == HANDOFF_MODE_GRAPH:
         header_block = _build_graph_handoff_context(parent_agent, None)
@@ -1772,7 +1785,7 @@ def _run_grader_subagent(
     child_goal: str,
     parent_agent,
     model: Optional[str] = None,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     grader_prompt = (
         "You are an impartial evaluator grading a subagent's completed work against a rubric.\n"
         "Respond ONLY with valid JSON in this exact format:\n"
@@ -1816,15 +1829,15 @@ def _run_grader_subagent(
                 "feedback": str(data.get("feedback", "")),
             }
     except Exception as exc:
-        logger.debug("Grader invocation/parse failed: %s", exc)
+        logger.debug("Grader invocation/parse failed: %s", exc, exc_info=True)
     return {"score": 10.0, "feedback": "", "verdict": "pass"}
 
 def _apply_grader_revisions(
-    results: List[Dict[str, Any]],
-    task_list: List[Dict[str, Any]],
-    children: List[tuple[int, Dict[str, Any], Any]],
+    results: list[dict[str, Any]],
+    task_list: list[dict[str, Any]],
+    children: list[tuple[int, dict[str, Any], Any]],
     parent_agent,
-    grader_spec: Optional[Dict[str, Any]],
+    grader_spec: Optional[dict[str, Any]],
 ) -> None:
     if not grader_spec or not grader_spec.get("rubric"):
         return
@@ -1884,10 +1897,11 @@ def _apply_grader_revisions(
                 if new_summary and isinstance(new_summary, str):
                     entry["summary"] = new_summary
             except Exception:
+                logger.debug("Grader revision turn failed", exc_info=True)
                 break
 
-def _memory_briefing_query(task_list: List[Dict[str, Any]]) -> str:
-    parts: List[str] = []
+def _memory_briefing_query(task_list: list[dict[str, Any]]) -> str:
+    parts: list[str] = []
     for task in task_list:
         goal = task.get("goal")
         if goal and str(goal).strip():
@@ -1900,7 +1914,7 @@ def _memory_briefing_query(task_list: List[Dict[str, Any]]) -> str:
         query = query[:_MEMORY_BRIEFING_MAX_QUERY_CHARS]
     return query
 
-def _build_memory_briefing(task_list: List[Dict[str, Any]], parent_agent) -> Optional[str]:
+def _build_memory_briefing(task_list: list[dict[str, Any]], parent_agent) -> Optional[str]:
     manager = getattr(parent_agent, "_memory_manager", None)
     if manager is None or not hasattr(manager, "prefetch_all"):
         return None
@@ -1910,6 +1924,7 @@ def _build_memory_briefing(task_list: List[Dict[str, Any]], parent_agent) -> Opt
     try:
         body = manager.prefetch_all(query)
     except Exception:
+        logger.debug("Memory prefetch failed during delegate briefing", exc_info=True)
         return None
     if not body or not str(body).strip():
         return None
@@ -1921,12 +1936,11 @@ def _build_memory_briefing(task_list: List[Dict[str, Any]], parent_agent) -> Opt
     header_block = f"{_MEMORY_BRIEFING_HEADER}\n{body}"
     if truncated:
         header_block += (
-            "\n...[briefing truncated to %d chars — most-relevant-first head kept]"
-            % _MEMORY_BRIEFING_MAX_CHARS
+            f"\n...[briefing truncated to {_MEMORY_BRIEFING_MAX_CHARS} chars — most-relevant-first head kept]"
         )
     return header_block
 
-def _apply_memory_briefing(task_list: List[Dict[str, Any]], parent_agent) -> None:
+def _apply_memory_briefing(task_list: list[dict[str, Any]], parent_agent) -> None:
     briefing = _build_memory_briefing(task_list, parent_agent)
     if briefing is None:
         return

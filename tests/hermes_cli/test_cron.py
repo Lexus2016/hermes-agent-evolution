@@ -357,7 +357,7 @@ class TestGatewayNotRunningWarning:
     """
 
     def test_create_warns_when_gateway_absent(self, tmp_cron_dir, capsys, monkeypatch):
-        monkeypatch.setattr("hermes_cli.gateway.find_gateway_pids", lambda: [])
+        monkeypatch.setattr("hermes_cli.gateway.find_gateway_pids", list)
         cron_command(
             Namespace(
                 cron_command="create",
@@ -499,7 +499,7 @@ def test_cron_list_warns_when_gateway_not_running(monkeypatch, capsys):
             }
         ],
     )
-    monkeypatch.setattr("hermes_cli.gateway.find_gateway_pids", lambda: [])
+    monkeypatch.setattr("hermes_cli.gateway.find_gateway_pids", list)
     monkeypatch.setattr(cron_cli, "_active_cron_provider_name", lambda: "builtin")
 
     cron_cli.cron_list()
@@ -511,11 +511,11 @@ def test_cron_list_warns_when_gateway_not_running(monkeypatch, capsys):
 
 def test_cron_tick_invokes_scheduler_tick_with_verbose(monkeypatch):
     calls = []
-    monkeypatch.setattr("cron.scheduler.tick", lambda verbose=False: calls.append(verbose))
+    monkeypatch.setattr("cron.scheduler.tick", lambda verbose=False, headless=False: calls.append((verbose, headless)))
 
     cron_cli.cron_tick()
 
-    assert calls == [True]
+    assert calls == [(True, True)]
 
 
 def test_cron_create_failure_returns_nonzero(monkeypatch, capsys):

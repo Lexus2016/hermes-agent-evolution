@@ -832,6 +832,239 @@ function GroupExecutionGate(props: GroupChatWorkspaceProps) {
   </div>
 }
 
+function usePreviewAnnotateHandoff({
+  composerKey,
+  composerKeyRef,
+  group,
+  setComposerDraft,
+  updateComposerDraft
+}: {
+  composerKey: string
+  composerKeyRef: React.MutableRefObject<string>
+  group: string
+  setComposerDraft: React.Dispatch<React.SetStateAction<GroupComposerDraft>>
+  updateComposerDraft: (mutate: (draft: GroupComposerDraft) => GroupComposerDraft) => GroupComposerDraft
+}) {
+  const handlersRef = useRef({ composerKeyRef, setComposerDraft, updateComposerDraft })
+  handlersRef.current = { composerKeyRef, setComposerDraft, updateComposerDraft }
+
+  useEffect(() => {
+    void composerKey
+
+    if (typeof window === 'undefined') {
+      return
+    }
+
+    const desktopBridge = window.hermesDesktop?.windowRelay
+
+    const channel =
+      !desktopBridge && typeof BroadcastChannel !== 'undefined'
+        ? new BroadcastChannel('hermes.desktop.preview-annotate-handoff.v1')
+        : null
+
+    if (!desktopBridge && !channel) {
+      return
+    }
+
+    const send = (payload: unknown) => {
+      if (desktopBridge) {
+        desktopBridge.send(payload)
+      } else {
+        channel?.postMessage(payload)
+      }
+    }
+
+    const onMessage = (data: unknown) => {
+      if (!data || typeof data !== 'object') {
+        return
+      }
+
+      const request = data as {
+        count?: unknown
+        destination?: { composerKey?: unknown; group?: unknown; kind?: unknown; windowId?: unknown }
+        images?: unknown
+        prompt?: unknown
+        requestId?: unknown
+        type?: unknown
+      }
+
+      const destination = request.destination
+      const sourceWindowId = window.sessionStorage.getItem('hermes.desktop.previewAnnotate.windowId')?.trim()
+
+      if (
+        !sourceWindowId ||
+        request.type !== 'preview-annotate-handoff' ||
+        typeof request.requestId !== 'string' ||
+        typeof request.prompt !== 'string' ||
+        !Array.isArray(request.images) ||
+        destination?.kind !== 'group' ||
+        destination.windowId !== sourceWindowId ||
+        destination.group !== group ||
+        destination.composerKey !== handlersRef.current.composerKeyRef.current
+      ) {
+        return
+      }
+
+      try {
+        const prompt = request.prompt
+
+        const attachments: Attachment[] = request.images
+          .filter((image): image is { dataUrl: string; name: string; number?: number } =>
+            Boolean(
+              image &&
+              typeof image === 'object' &&
+              typeof (image as { dataUrl?: unknown }).dataUrl === 'string' &&
+              typeof (image as { name?: unknown }).name === 'string'
+            )
+          )
+          .map(image => ({ data: image.dataUrl, kind: 'image' as const, name: image.name }))
+
+        const next = handlersRef.current.updateComposerDraft(current => ({
+          ...current,
+          activeReplyThread: null,
+          main: current.main.trim() ? `${current.main.trimEnd()}\n\n${prompt}` : prompt,
+          pendingAttachments: {
+            ...(current.pendingAttachments || {}),
+            main: [...(current.pendingAttachments?.main || []), ...attachments]
+          }
+        }))
+
+        handlersRef.current.setComposerDraft(next)
+        host.notify({
+          kind: 'success',
+          message: botsText().group.browserCommentsAdded(Number(request.count) || attachments.length, group)
+        })
+        send({
+          ok: true,
+          requestId: request.requestId,
+          type: 'preview-annotate-handoff-ack'
+        })
+      } catch (error) {
+        send({
+          error: error instanceof Error ? error.message : String(error),
+          ok: false,
+          requestId: request.requestId,
+          type: 'preview-annotate-handoff-ack'
+        })
+      }
+    }
+
+    const stopDesktop = desktopBridge?.onMessage(onMessage)
+    const onBroadcast = (event: MessageEvent<unknown>) => onMessage(event.data)
+    channel?.addEventListener('message', onBroadcast)
+
+    return () => {
+      stopDesktop?.()
+      channel?.removeEventListener('message', onBroadcast)
+      channel?.close()
+    }
+  }, [composerKey, group])
+}
+
+interface LegacyGroupActivityPanelProps {
+  activityEvents: GroupActivityEntry[]
+  group: string
+  onStop: () => void
+  running: boolean
+}
+
+function LegacyGroupActivityPanel({ activityEvents, group, onStop, running }: LegacyGroupActivityPanelProps) {
+  const { locale } = useI18n()
+  const b = useBots()
+  // Collapsible Activity view: collapsed by default — opening it is always an
+  // explicit user action, it never steals focus, and it never auto-scrolls.
+  const [activityOpen, setActivityOpen] = useState(false)
+
+  // Activity disclosure: quiet, collapsed by default. The collapsed row shows
+  // the latest event; expanding lists the current run's events newest-first.
+  // Events are epoch-tagged, so a superseded run's history drops out of view.
+  const latestActivity = activityEvents.length ? activityEvents[activityEvents.length - 1] : null
+  // A later "settled" event must not hide a member that failed to answer.
+  // Successful completion for that member clears its unresolved warning.
+  const unresolvedFailures = new Map<string, GroupActivityEntry>()
+
+  for (const event of activityEvents) {
+    const key = event.member || ''
+
+    if (event.kind === 'failed' || event.kind === 'timed-out') {
+      unresolvedFailures.delete(key)
+      unresolvedFailures.set(key, event)
+    } else if (event.kind === 'replied' || event.kind === 'passed' || event.kind === 'delivered') {
+      unresolvedFailures.delete(key)
+    }
+  }
+
+  const summaryActivity =
+    !running && unresolvedFailures.size ? [...unresolvedFailures.values()].at(-1)! : latestActivity
+
+  return (
+    <div className="border-b border-(--ui-stroke-tertiary) px-4">
+      <div className="mx-auto flex w-full max-w-3xl items-center gap-1">
+        <RowButton
+          aria-controls={`group-activity:${group}`}
+          aria-expanded={activityOpen}
+          className="flex min-w-0 flex-1 items-center gap-1.5 px-1 py-1.5 text-left text-xs text-(--ui-text-tertiary) transition-colors hover:text-foreground"
+          onClick={() => setActivityOpen(prev => !prev)}
+        >
+          <Codicon className="shrink-0 text-[0.65rem]" name={activityOpen ? 'chevron-down' : 'chevron-right'} />
+          <span className="shrink-0 font-medium">{b.group.activity}</span>
+          {summaryActivity ? (
+            <span
+              className={cn('min-w-0 flex-1 truncate', groupActivityTone(summaryActivity.kind))}
+            >{`${groupActivityLabel(summaryActivity, group)} · ${relativeTime(summaryActivity.at, undefined, locale)}`}</span>
+          ) : null}
+        </RowButton>
+        {running ? (
+          <Tip label={b.group.stopHint}>
+            <Button
+              className="shrink-0 text-(--ui-accent)"
+              onClick={onStop}
+              size="xs"
+              variant="ghost"
+            >
+              <Codicon name="debug-stop" />
+              {b.group.stop}
+            </Button>
+          </Tip>
+        ) : null}
+      </div>
+      {activityOpen ? (
+        <div className="mx-auto grid w-full max-w-3xl gap-0.5 px-2.5 pb-1.5" id={`group-activity:${group}`}>
+          {activityEvents.length ? (
+            [...activityEvents].reverse().map((event, i) => (
+              <div className="flex items-center gap-1.5 text-[0.7rem]" key={`${event.at}:${i}`}>
+                <Codicon
+                  className={cn('shrink-0 text-[0.65rem]', groupActivityTone(event.kind))}
+                  name={GROUP_ACTIVITY_GLYPHS[event.kind] || 'circle-outline'}
+                />
+                <span className={cn('min-w-0 flex-1 truncate', groupActivityTone(event.kind))}>
+                  {groupActivityLabel(event, group)}
+                </span>
+                <span className="shrink-0 text-[0.625rem] text-(--ui-text-quaternary)">{relativeTime(event.at, undefined, locale)}</span>
+                {running && event.kind === 'working' ? (
+                  <Tip label={b.group.stopHint}>
+                    <Button
+                      className="shrink-0 text-(--ui-accent)"
+                      onClick={onStop}
+                      size="micro"
+                      variant="ghost"
+                    >
+                      <Codicon name="debug-stop" />
+                      {b.group.stop}
+                    </Button>
+                  </Tip>
+                ) : null}
+              </div>
+            ))
+          ) : (
+            <div className="px-0.5 pb-0.5 text-[0.625rem] text-(--ui-text-quaternary)">{b.group.noActivityYet}</div>
+          )}
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
 function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: GroupChatWorkspaceProps) {
   const { locale } = useI18n()
   const b = useBots()
@@ -886,123 +1119,14 @@ function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: Gr
       pendingAttachments: typeof value === 'function' ? value(current.pendingAttachments || {}) : value
     }))
 
-  // Browser Comment Mode can live in its own Electron pop-out on another
-  // monitor. The ordinary composer bus is window-local and this room uses its
-  // own New Thread composer anyway, so accept only batches explicitly pinned to
-  // THIS room + THIS renderer. Packaged Electron windows use the preload IPC
-  // relay; BroadcastChannel stays only as a browser/dev fallback. The protocol
-  // strings remain literal here to preserve the plugin fence (Bot Mode imports
-  // only the SDK + its own files). A stale route gets no ACK, leaving the
-  // annotations intact.
-  useEffect(() => {
-    if (typeof window === 'undefined') {
-      return
-    }
-
-    const desktopBridge = window.hermesDesktop?.windowRelay
-
-    const channel =
-      !desktopBridge && typeof BroadcastChannel !== 'undefined'
-        ? new BroadcastChannel('hermes.desktop.preview-annotate-handoff.v1')
-        : null
-
-    if (!desktopBridge && !channel) {
-      return
-    }
-
-    const send = (payload: unknown) => {
-      if (desktopBridge) {
-        desktopBridge.send(payload)
-      } else {
-        channel?.postMessage(payload)
-      }
-    }
-
-    const onMessage = (data: unknown) => {
-      if (!data || typeof data !== 'object') {
-        return
-      }
-
-      const request = data as {
-        count?: unknown
-        destination?: { composerKey?: unknown; group?: unknown; kind?: unknown; windowId?: unknown }
-        images?: unknown
-        prompt?: unknown
-        requestId?: unknown
-        type?: unknown
-      }
-
-      const destination = request.destination
-      const sourceWindowId = window.sessionStorage.getItem('hermes.desktop.previewAnnotate.windowId')?.trim()
-
-      if (
-        !sourceWindowId ||
-        request.type !== 'preview-annotate-handoff' ||
-        typeof request.requestId !== 'string' ||
-        typeof request.prompt !== 'string' ||
-        !Array.isArray(request.images) ||
-        destination?.kind !== 'group' ||
-        destination.windowId !== sourceWindowId ||
-        destination.group !== group ||
-        destination.composerKey !== composerKeyRef.current
-      ) {
-        return
-      }
-
-      try {
-        const prompt = request.prompt
-
-        const attachments: Attachment[] = request.images
-          .filter((image): image is { dataUrl: string; name: string; number?: number } =>
-            Boolean(
-              image &&
-              typeof image === 'object' &&
-              typeof (image as { dataUrl?: unknown }).dataUrl === 'string' &&
-              typeof (image as { name?: unknown }).name === 'string'
-            )
-          )
-          .map(image => ({ data: image.dataUrl, kind: 'image' as const, name: image.name }))
-
-        const next = updateGroupComposerDraft(composerKeyRef.current, current => ({
-          ...current,
-          activeReplyThread: null,
-          main: current.main.trim() ? `${current.main.trimEnd()}\n\n${prompt}` : prompt,
-          pendingAttachments: {
-            ...(current.pendingAttachments || {}),
-            main: [...(current.pendingAttachments?.main || []), ...attachments]
-          }
-        }))
-
-        setComposerDraft(next)
-        host.notify({
-          kind: 'success',
-          message: botsText().group.browserCommentsAdded(Number(request.count) || attachments.length, group)
-        })
-        send({
-          ok: true,
-          requestId: request.requestId,
-          type: 'preview-annotate-handoff-ack'
-        })
-      } catch (error) {
-        send({
-          error: error instanceof Error ? error.message : String(error),
-          ok: false,
-          requestId: request.requestId,
-          type: 'preview-annotate-handoff-ack'
-        })
-      }
-    }
-
-    const stopDesktop = desktopBridge?.onMessage(onMessage)
-    const onBroadcast = (event: MessageEvent<unknown>) => onMessage(event.data)
-    channel?.addEventListener('message', onBroadcast)
-
-    return () => {
-      stopDesktop?.()
-      channel?.removeEventListener('message', onBroadcast)
-      channel?.close()
-    }
-  }, [composerKey, group])
+  // Keep the browser-annotate handoff wired without inflating LegacyGroupChatWorkspace.
+  usePreviewAnnotateHandoff({
+    composerKey,
+    composerKeyRef,
+    group,
+    setComposerDraft,
+    updateComposerDraft
+  })
 
   const [confirmDisband, setConfirmDisband] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
@@ -1121,11 +1245,9 @@ function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: Gr
     void filesToGroupAttachments(files).then(picked => addImages(replyThread, picked))
   }
 
-  // Collapsible Activity view: collapsed by default — opening it is always an
-  // explicit user action, it never steals focus, and it never auto-scrolls.
-  const [activityOpen, setActivityOpen] = useState(false)
   // Subscribe: activity rows re-render as turn events land.
   useValue($groupActivity)
+  const activityEvents: GroupActivityEntry[] = currentGroupActivity(group)
   // Pending member questions for THIS room (#90694), oldest first.
   const clarifyAll: Record<string, GroupRoomPrompt> = useValue($groupClarify)
 
@@ -1191,107 +1313,18 @@ function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: Gr
     }))
   }
 
-  // Activity disclosure: quiet, collapsed by default. The collapsed row shows
-  // the latest event; expanding lists the current run's events newest-first.
-  // Events are epoch-tagged, so a superseded run's history drops out of view.
-  const activityEvents: GroupActivityEntry[] = currentGroupActivity(group)
-  const latestActivity = activityEvents.length ? activityEvents[activityEvents.length - 1] : null
-  // A later "settled" event must not hide a member that failed to answer.
-  // Successful completion for that member clears its unresolved warning.
-  const unresolvedFailures = new Map<string, GroupActivityEntry>()
-
-  for (const event of activityEvents) {
-    const key = event.member || ''
-
-    if (event.kind === 'failed' || event.kind === 'timed-out') {
-      unresolvedFailures.delete(key)
-      unresolvedFailures.set(key, event)
-    } else if (event.kind === 'replied' || event.kind === 'passed' || event.kind === 'delivered') {
-      unresolvedFailures.delete(key)
-    }
-  }
-
-  const summaryActivity =
-    !room.running && unresolvedFailures.size ? [...unresolvedFailures.values()].at(-1)! : latestActivity
-
   // #94570 shell rewired onto the real primitive (#91868/#94569): the button
   // must stop the ROUND, not just spray per-member interrupts — without the
   // epoch bump + holds the loop marched on to the next member. Thread scope:
   // the run being stopped is the one the latest activity belongs to.
   const stopRoomRun = async () => {
+    const latestActivity = currentGroupActivity(group).at(-1)
     await stopGroupThread(group, latestActivity?.thread || null, memberDescriptors())
     host.notify({
       kind: 'success',
       message: b.group.stopped(group)
     })
   }
-
-  const activityPanel = (
-    <div className="border-b border-(--ui-stroke-tertiary) px-4">
-      <div className="mx-auto flex w-full max-w-3xl items-center gap-1">
-        <RowButton
-          aria-controls={`group-activity:${group}`}
-          aria-expanded={activityOpen}
-          className="flex min-w-0 flex-1 items-center gap-1.5 px-1 py-1.5 text-left text-xs text-(--ui-text-tertiary) transition-colors hover:text-foreground"
-          onClick={() => setActivityOpen(prev => !prev)}
-        >
-          <Codicon className="shrink-0 text-[0.65rem]" name={activityOpen ? 'chevron-down' : 'chevron-right'} />
-          <span className="shrink-0 font-medium">{b.group.activity}</span>
-          {summaryActivity ? (
-            <span
-              className={cn('min-w-0 flex-1 truncate', groupActivityTone(summaryActivity.kind))}
-            >{`${groupActivityLabel(summaryActivity, group)} · ${relativeTime(summaryActivity.at, undefined, locale)}`}</span>
-          ) : null}
-        </RowButton>
-        {room.running ? (
-          <Tip label={b.group.stopHint}>
-            <Button
-              className="shrink-0 text-(--ui-accent)"
-              onClick={() => void stopRoomRun()}
-              size="xs"
-              variant="ghost"
-            >
-              <Codicon name="debug-stop" />
-              {b.group.stop}
-            </Button>
-          </Tip>
-        ) : null}
-      </div>
-      {activityOpen ? (
-        <div className="mx-auto grid w-full max-w-3xl gap-0.5 px-2.5 pb-1.5" id={`group-activity:${group}`}>
-          {activityEvents.length ? (
-            [...activityEvents].reverse().map((event, i) => (
-              <div className="flex items-center gap-1.5 text-[0.7rem]" key={`${event.at}:${i}`}>
-                <Codicon
-                  className={cn('shrink-0 text-[0.65rem]', groupActivityTone(event.kind))}
-                  name={GROUP_ACTIVITY_GLYPHS[event.kind] || 'circle-outline'}
-                />
-                <span className={cn('min-w-0 flex-1 truncate', groupActivityTone(event.kind))}>
-                  {groupActivityLabel(event, group)}
-                </span>
-                <span className="shrink-0 text-[0.625rem] text-(--ui-text-quaternary)">{relativeTime(event.at, undefined, locale)}</span>
-                {room.running && event.kind === 'working' ? (
-                  <Tip label={b.group.stopHint}>
-                    <Button
-                      className="shrink-0 text-(--ui-accent)"
-                      onClick={() => void stopRoomRun()}
-                      size="micro"
-                      variant="ghost"
-                    >
-                      <Codicon name="debug-stop" />
-                      {b.group.stop}
-                    </Button>
-                  </Tip>
-                ) : null}
-              </div>
-            ))
-          ) : (
-            <div className="px-0.5 pb-0.5 text-[0.625rem] text-(--ui-text-quaternary)">{b.group.noActivityYet}</div>
-          )}
-        </div>
-      ) : null}
-    </div>
-  )
 
   const submit = () => {
     const text = draft.trim()
@@ -1678,7 +1711,7 @@ function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: Gr
         memberLabel={member => displayName(member, botRosterMeta(member, allMeta))}
         members={members}
       />
-      {activityPanel}
+      <LegacyGroupActivityPanel activityEvents={activityEvents} group={group} onStop={() => void stopRoomRun()} running={Boolean(room.running)} />
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain px-4">
         {/* minmax(0,1fr): an implicit grid track is min-content sized, so one */}
         {/* unbreakable code line widened every entry to its own width and the */}

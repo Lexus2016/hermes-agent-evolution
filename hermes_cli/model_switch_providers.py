@@ -65,7 +65,7 @@ def _save_discovered_models_to_config(
             cfg["custom_providers"] = providers
             save_config(cfg)
     except Exception:
-        pass
+        logger.debug("Nous picker usage sort failed", exc_info=True)
 
 
 def _discovered_catalog_stale(entry: dict, model_ids: list[str]) -> bool:
@@ -179,7 +179,7 @@ def _credential_pool_is_usable(provider: str, *, raw_pool_present: bool = False,
         if pool.has_credentials():
             return for_picker or pool.has_available()
     except Exception:
-        pass
+        logger.debug("Nous picker usage sort failed", exc_info=True)
     return raw_pool_present
 
 
@@ -322,7 +322,7 @@ def _raw_pool_usable(hermes_id: str, *, for_picker: bool = False) -> bool:
         if store and store.get("credential_pool", {}).get(hermes_id):
             return _credential_pool_is_usable(hermes_id, raw_pool_present=True, for_picker=for_picker)
     except Exception:
-        pass
+        logger.debug("Nous picker usage sort failed", exc_info=True)
     return False
 
 
@@ -471,7 +471,7 @@ def _nous_picker_model_ids(curated: dict, force_fresh_nous_tier: bool) -> list:
             model_ids, _ = union_with_portal_paid_recommendations(model_ids, pricing, portal)
             model_ids = union_with_nous_on_sale_models(model_ids, pricing)
     except Exception:
-        pass
+        logger.debug("Nous picker usage sort failed", exc_info=True)
     try:
         from hermes_cli.models_pricing import nous_policy_allowed_ids, restrict_to_nous_policy
         model_ids = restrict_to_nous_policy(model_ids, nous_policy_allowed_ids(), rescue_empty=True)
@@ -486,7 +486,7 @@ def _nous_picker_model_ids(curated: dict, force_fresh_nous_tier: bool) -> list:
         if usage is not None:
             model_ids = featured_first(model_ids, usage.featured_model_ids)
     except Exception:
-        pass
+        logger.debug("Nous picker usage sort failed", exc_info=True)
     return model_ids
 
 
@@ -1096,7 +1096,7 @@ def _lap_bare_custom_row(b: _PickerBuild, custom_providers: list | None) -> None
         if discovered is not None:
             models = discovered
     except Exception:
-        pass
+        logger.debug("Nous picker usage sort failed", exc_info=True)
     b.add_endpoint_row(
         "custom", "Custom endpoint", api_url, models, is_current, native_catalog_empty,
         source="model-config", shown=_cap_models(models, b.max_models))
@@ -1326,7 +1326,7 @@ def _finalize_picker_rows(results: list, user_providers, current_model: str) -> 
                     if str(r.get("provider_id", "")).strip().lower() not in disabled
                     and str(r.get("slug", "")).strip().lower() not in disabled]
     except Exception:
-        pass
+        logger.debug("Nous picker usage sort failed", exc_info=True)
 
     # A custom/uncurated model set via `/model <provider>/<name>` would be invisible in every
     # picker (main and MoA slot pickers read these rows); inject it at the front of the current

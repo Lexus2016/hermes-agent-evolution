@@ -29,6 +29,62 @@ _SSH_HOME_RETRY_AFTER = 30.0
 _ssh_home_failed_at: dict[str, float] = {}
 
 
+# Container-path fallback names live above; host device guards follow.
+# Device/fd paths whose reads hang the process. Checked by path only — no I/O.
+_BLOCKED_DEVICE_PATHS = frozenset({
+    "/dev/zero", "/dev/random", "/dev/urandom", "/dev/full",     # never reach EOF
+    "/dev/stdin", "/dev/tty", "/dev/console",                    # block on input
+    "/dev/stdout", "/dev/stderr",                                # nonsensical to read
+    "/dev/fd/0", "/dev/fd/1", "/dev/fd/2",                       # fd aliases
+})
+_BLOCKED_PROC_SUFFIXES = (
+    "/fd/0", "/fd/1", "/fd/2",
+    "/environ", "/cmdline", "/maps", "/smaps", "/smaps_rollup", "/numa_maps",
+    "/mem", "/auxv", "/pagemap",
+)
+
+
+def _is_blocked_device_path(path: str) -> bool:
+    """Return True for concrete device/fd/proc paths that can hang reads or leak process state."""
+    normalized = os.path.normpath(_expand_tilde(path))
+    if normalized in _BLOCKED_DEVICE_PATHS:
+        return True
+    return normalized.startswith("/proc/") and normalized.endswith(_BLOCKED_PROC_SUFFIXES)
+
+
+def _is_blocked_device(filepath: str, base_dir: str | Path | None = None) -> bool:
+    """True if the path (literal, any symlink hop, or final realpath) is a blocked device."""
+    expanded = _expand_tilde(filepath)
+    if base_dir is not None and not os.path.isabs(expanded):
+        expanded = os.path.join(os.fspath(base_dir), expanded)
+    normalized = os.path.normpath(expanded)
+    if _is_blocked_device_path(normalized):
+        return True
+
+    seen: set[str] = set()
+    current = normalized
+    for _ in range(20):
+        try:
+            target = os.readlink(current)
+        except OSError:
+            break
+        if not os.path.isabs(target):
+            target = os.path.join(os.path.dirname(current), target)
+        target = os.path.normpath(target)
+        if _is_blocked_device_path(target):
+            return True
+        if target in seen:
+            break
+        seen.add(target)
+        current = target
+
+    try:
+        resolved = os.path.normpath(os.path.realpath(normalized))
+    except (OSError, ValueError):
+        return False
+    return _is_blocked_device_path(resolved)
+
+
 def _expand_tilde(path: str) -> str:
     """Expand ``~`` using the effective profile home (``get_subprocess_home``) so
     gateway/cron runs, whose process HOME may differ, agree with interactive CLI sessions.
