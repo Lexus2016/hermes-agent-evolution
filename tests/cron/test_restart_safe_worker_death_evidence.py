@@ -23,6 +23,9 @@ def test_adopted_worker_failure_is_visible(tmp_path, monkeypatch, manual, death)
     home = tmp_path / "profile"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
+    # Avoid extracting a full git-archive snapshot into tmp_path on every case; snapshot
+    # resolution is tested in test_restart_safe_worker.py, not here.
+    monkeypatch.setattr("cron.scheduler_worker_env.resolve_worker_tree", lambda repo_root: repo_root)
     monkeypatch.setattr(executions, "EXECUTIONS_FILE", home / "cron" / "executions.db")
     monkeypatch.setattr(scheduler, "load_config_readonly", dict)
     if death == "concurrent_recovery":
