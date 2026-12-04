@@ -67,7 +67,7 @@ def main(argv: list[str]) -> int:
 
     report = Path(args.report).expanduser()
     try:
-        text = report.read_text(encoding="utf-8")
+        text = report.read_text(encoding="utf-8-sig")
     except OSError as exc:
         print(f"error: cannot read report {report}: {exc}", file=sys.stderr)
         return EXIT_BAD_INPUT

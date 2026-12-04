@@ -9,7 +9,7 @@ both through the production code into ``tests/fixtures/prompt_surface/``, which 
 
 * ``tests/ci/test_prompt_surface.py`` fails when the committed render is stale, so every change
   to the surface lands as a reviewable diff of real prompt text and tool schemas;
-* ``.github/workflows/prompt-surface-diff.yml`` posts the per-surface summary on the PR;
+* ``.github/workflows/repo-guards.yml`` posts the per-surface summary on the PR;
 * a repository ruleset requires a hermes-agent-core approval for that directory.
 
     python scripts/ci/prompt_surface.py render            # regenerate the committed snapshot
@@ -79,6 +79,12 @@ def _pin_environment() -> None:
     socket.socket.connect = refuse  # type: ignore[method-assign]
     socket.create_connection = refuse  # type: ignore[assignment]
     socket.getaddrinfo = refuse  # type: ignore[assignment]
+    # Preload host-OS extension modules before altering sys.platform so macOS loads
+    # its darwin modules instead of failing on _psutil_linux / _sysconfigdata__linux_darwin.
+    import importlib
+
+    importlib.import_module("psutil")
+    importlib.import_module("zoneinfo")
     sys.platform = "linux"  # skills index ``platforms:`` gate
 
     import hermes_time
@@ -92,6 +98,13 @@ def _pin_environment() -> None:
     # The toolchain probe line reports the host's python/node/pip; it is environment, not code.
     from tools import env_probe
     env_probe.get_environment_probe_line = lambda **_k: ""  # type: ignore[assignment]
+    # The PEP 668 install hint embeds ``sys.executable`` (and the uv ``--python=`` flag), a machine
+    # path: it appears only where the base interpreter is externally managed, so it moved bytes.
+    from tools import python_install
+    python_install.get_install_hint = lambda: ""  # type: ignore[assignment]
+    # Stock-install prompt surface must not shift when a developer laptop has ACP binaries on PATH.
+    from tools import delegate_tool
+    delegate_tool._acp_binary_available = lambda: False  # type: ignore[assignment]
 
 
 class _ImportFailures(logging.Handler):
@@ -198,13 +211,14 @@ def render(out: Path) -> int:
     """Render into *out* from a fresh child process and home, so nothing from the caller's
     environment, config or imported modules reaches the bytes."""
     with tempfile.TemporaryDirectory(prefix="prompt-surface-") as tmp:
-        home = Path(tmp) / "home"
+        resolved_tmp = str(Path(tmp).resolve())
+        home = Path(resolved_tmp) / "home"
         home.mkdir()
-        staging = Path(tmp) / "out"
+        staging = Path(resolved_tmp) / "out"
         env = {
             "PATH": os.environ.get("PATH", ""), "HOME": str(home), "HERMES_HOME": str(home / ".hermes"),
             "TZ": "UTC", "LANG": "C.UTF-8", "PYTHONHASHSEED": "0", "PYTHONPATH": str(ROOT),
-            "TMPDIR": tmp, "PYTHONDONTWRITEBYTECODE": "1",
+            "TMPDIR": resolved_tmp, "PYTHONDONTWRITEBYTECODE": "1",
         }
         for key in ("HERMES_RUNTIME_DIR", "SYSTEMROOT"):
             if os.environ.get(key):

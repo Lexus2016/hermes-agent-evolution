@@ -33,10 +33,12 @@ from tools.file_operations import (
     ShellFileOperations, normalize_read_pagination, normalize_search_pagination)
 from tools.file_operations_common import DEFAULT_READ_LIMIT, count_conflict_blocks
 from tools import file_state
+from hermes_platform.host import facts
 from tools.path_validation import format_nearby_hint, suggest_nearby_paths
 from agent.redact import _is_secret_file_arg, redact_sensitive_text
 from tools.file_tools_paths import (
-    _expand_tilde, _path_resolution_warning, _resolve_base_dir, _resolve_entry_for_task,
+    _BLOCKED_DEVICE_PATHS, _BLOCKED_PROC_SUFFIXES, _expand_tilde, _is_blocked_device,
+    _is_blocked_device_path, _path_resolution_warning, _resolve_base_dir, _resolve_entry_for_task,
     _resolve_path_for_task, _terminal_env_type_for_task, _uses_container_paths,
     _normalize_without_host_deref, _sentinel_free_abs_cwd, _configured_terminal_cwd,
     _registered_task_cwd_override, _authoritative_workspace_root, _host_text, _anchor)
@@ -67,7 +69,7 @@ _EXPECTED_WRITE_ERRNOS = {errno.EACCES, errno.EPERM, errno.EROFS}
 def _read_file_content(path: str) -> str:
     """Read a file's content for patch auto-suggest. Returns empty on error."""
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
+        with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
             return f.read()
     except Exception:
         return ""
@@ -250,7 +252,7 @@ def _find_auto_repaired_path(
                     (proj_root / ".git").exists()
                     or (proj_root / "pyproject.toml").exists()
                     or (proj_root / "package.json").exists()
-                    or (proj_root / "config.yaml").exists()
+                    or (proj_root / "config.yaml").exists()  # config-reader: ok — target workspace marker, not Hermes config.yaml
                 ):
                     break
                 proj_root = proj_root.parent
@@ -440,20 +442,6 @@ def _apply_char_budget(result_dict: dict, content: str, offset: int, total_lines
 # Above this size, a wide read (limit > 200) gets a hint toward targeted reads.
 _LARGE_FILE_HINT_BYTES = 512_000
 
-# Device/fd paths whose reads hang the process. Checked by path only — no I/O.
-_BLOCKED_DEVICE_PATHS = frozenset({
-    "/dev/zero", "/dev/random", "/dev/urandom", "/dev/full",     # never reach EOF
-    "/dev/stdin", "/dev/tty", "/dev/console",                    # block on input
-    "/dev/stdout", "/dev/stderr",                                # nonsensical to read
-    "/dev/fd/0", "/dev/fd/1", "/dev/fd/2",                       # fd aliases
-})
-# /proc/<pid>/... (and /proc/<pid>/task/<tid>/...) files that leak secrets,
-# argv, memory layout (ASLR oracle: maps family, auxv, pagemap) or raw memory.
-_BLOCKED_PROC_SUFFIXES = (
-    "/fd/0", "/fd/1", "/fd/2",  # stdio aliases
-    "/environ", "/cmdline", "/maps", "/smaps", "/smaps_rollup", "/numa_maps",
-    "/mem", "/auxv", "/pagemap")
-
 
 def _file_ops_uses_host_paths(file_ops) -> bool:
     """True when *file_ops* targets the host filesystem (only then may we stat paths
@@ -461,11 +449,9 @@ def _file_ops_uses_host_paths(file_ops) -> bool:
     env = getattr(file_ops, "env", None)
     if env is None:
         return True
-    try:
-        from tools.environments.local import LocalEnvironment
-    except ImportError:
-        return True
-    return isinstance(env, LocalEnvironment)
+    from tools.environments.base import env_uses_host_filesystem
+
+    return env_uses_host_filesystem(env)
 
 
 # V4A file headers: group 1 = header prefix, 2 = op, 3 = path. ``\s*`` after
@@ -495,51 +481,6 @@ def _rewrite_v4a_patch_paths_for_host(patch: str, path_to_resolved: dict, path_t
         lambda m: f"{m.group(1)}{_res(m.group(3), entry=m.group(2) == 'Delete')}", patch)
     return _V4A_MOVE_HEADER_RE.sub(
         lambda m: f"{m.group(1)}{_res(m.group(2), entry=True)} -> {_res(m.group(3), entry=True)}", patch)
-
-
-def _is_blocked_device_path(path: str) -> bool:
-    """Return True for concrete device/fd/proc paths that can hang reads or leak process state."""
-    normalized = os.path.normpath(_expand_tilde(path))
-    if normalized in _BLOCKED_DEVICE_PATHS:
-        return True
-    return normalized.startswith("/proc/") and normalized.endswith(_BLOCKED_PROC_SUFFIXES)
-
-
-def _is_blocked_device(filepath: str, base_dir: str | Path | None = None) -> bool:
-    """True if the path (literal, any symlink hop, or final realpath) is a blocked device.
-
-    Literal first so /dev/stdin is caught before resolving to a terminal path;
-    every symlink hop is checked so an alias cannot bypass the guard.
-    """
-    expanded = _expand_tilde(filepath)
-    if base_dir is not None and not os.path.isabs(expanded):
-        expanded = os.path.join(os.fspath(base_dir), expanded)
-    normalized = os.path.normpath(expanded)
-    if _is_blocked_device_path(normalized):
-        return True
-
-    seen: set[str] = set()
-    current = normalized
-    for _ in range(20):
-        try:
-            target = os.readlink(current)
-        except OSError:
-            break
-        if not os.path.isabs(target):
-            target = os.path.join(os.path.dirname(current), target)
-        target = os.path.normpath(target)
-        if _is_blocked_device_path(target):
-            return True
-        if target in seen:
-            break
-        seen.add(target)
-        current = target
-
-    try:
-        resolved = os.path.normpath(os.path.realpath(normalized))
-    except (OSError, ValueError):
-        return False
-    return _is_blocked_device_path(resolved)
 
 
 def _resolved_match_path(path: str, task_id: str) -> str:
@@ -1044,6 +985,8 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
                     _hint = format_nearby_hint(str(_resolved), _nearby)
                     if _hint:
                         result_dict["error"] = _err + "\n\n" + _hint
+                from tools.tool_result_storage import expired_archive_fields
+                result_dict.update(expired_archive_fields(path))
                 _not_found_json = json.dumps(result_dict, ensure_ascii=False)
                 _record_not_found("read", resolved_str, task_id, _not_found_json)
 
@@ -1666,7 +1609,7 @@ def patch_tool(mode: str = "replace", path: str | None = None, old_string: str |
                     "Stop retrying with variations of the same old_string. "
                     "Either: (1) re-read the file fresh to verify current content, "
                     "(2) use a longer / more unique old_string with surrounding context lines, "
-                    "or (3) use write_file to replace the entire file if the targeted region is hard to anchor."
+                    "or (3) re-read the file in full, then use write_file to replace it."
                 )
             elif (
                 not has_diagnostic
@@ -1816,7 +1759,6 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
         # Structured like ``_warning`` above: text appended after the JSON
         # breaks every json.loads consumer (execute_code RPC, strict tool-message
         # providers) — #90322.
-        result_json = json.dumps(result_dict, ensure_ascii=False)
         if result_dict.get("truncated"):
             result_dict["_hint"] = (
                 f"Results truncated. Use offset={offset + limit} to see more, "
@@ -1979,9 +1921,15 @@ def _is_openai_family_main() -> bool:
     return "openai/" in model
 
 
+# Pruning happens only on a macOS host (``_macos_protected_search_exclusions``), so only that
+# host's schema mentions it; other hosts would pay for a sentence about an OS they are not on.
+_MACOS_SEARCH_NOTE = (" On macOS, broad searches above the user home automatically skip TCC-protected folders (Desktop, "
+                      "Documents, Downloads, Library, Movies, Music, Pictures); target one directly when access is intentional."
+                      if facts.os_family() == "darwin" else "")
+
 SEARCH_FILES_SCHEMA = {
     "name": "search_files",
-    "description": "Search file contents or find files by name. Use this instead of grep/rg/find/ls in terminal. Ripgrep-backed, faster than shell equivalents. On macOS, broad searches above the user home automatically skip TCC-protected folders (Desktop, Documents, Downloads, Library, Movies, Music, Pictures); target one directly when access is intentional.\n\nContent search (target='content'): Regex search inside files. Output modes: full matches with line numbers, file paths only, or match counts.\n\nFile search (target='files'): Find files by glob pattern (e.g., '*.py', '*config*'). Also use this instead of ls. Discovery order is the fast bounded default; exact global newest-first order is an explicit opt-in and may scan the full tree.",
+    "description": "Search file contents or find files by name. Use this instead of grep/rg/find/ls in terminal. Ripgrep-backed, faster than shell equivalents." + _MACOS_SEARCH_NOTE + "\n\nContent search (target='content'): Regex search inside files. Output modes: full matches with line numbers, file paths only, or match counts.\n\nFile search (target='files'): Find files by glob pattern (e.g., '*.py', '*config*'). Also use this instead of ls. Discovery order is the fast bounded default; exact global newest-first order is an explicit opt-in and may scan the full tree.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -2064,11 +2012,19 @@ def _handle_write_file(args, **kw):
         )
     from hermes_cli.observability.shared_metrics_harness import record_file_edit
 
-    return record_file_edit("write_file", "whole_file", lambda: write_file_tool(
+    return record_file_edit("write_file", "whole_file", lambda: _owned(kw.get("session_id") or tid, write_file_tool,
         path=args["path"], content=args["content"], task_id=tid,
         cross_profile=bool(args.get("cross_profile", False)),
         session_id=kw.get("session_id"),
     ))
+
+
+def _owned(owner: str, fn, **call_kwargs):
+    """Run an edit tool with its late LSP verdicts attributed to ``owner``, the calling session
+    (``agent.lsp.deferred``): they ride that session's next tool result."""
+    from agent.lsp.deferred import bind_owner
+    with bind_owner(owner):
+        return fn(**call_kwargs)
 
 
 def _handle_patch(args, **kw):
@@ -2076,7 +2032,7 @@ def _handle_patch(args, **kw):
 
     tid = kw.get("task_id") or "default"
     mode = args.get("mode", "replace")
-    return record_file_edit("patch", mode, lambda: patch_tool(
+    return record_file_edit("patch", mode, lambda: _owned(kw.get("session_id") or tid, patch_tool,
         mode=mode, path=args.get("path"),
         old_string=args.get("old_string"), new_string=args.get("new_string"),
         replace_all=args.get("replace_all", False), patch=args.get("patch"), task_id=tid,

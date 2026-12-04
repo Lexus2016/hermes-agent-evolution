@@ -218,7 +218,7 @@ def _contract(tmp_path, monkeypatch, caplog, case):
                     "pathlib.Path(sys.argv[1]).write_text(str(p.pid)); "
                     + sabotage + "owner._cleanup(True)")
             result = subprocess.run([sys.executable, "-c", code, str(file)],
-                                    env={**os.environ, "PYTHONPATH": str(repo)}, capture_output=True, timeout=5)
+                                    env={**os.environ, "PYTHONPATH": str(repo)}, capture_output=True, timeout=5, check=False)
             assert result.returncode == -signal.SIGKILL
             try:
                 child = psutil.Process(int(file.read_text()))
@@ -306,7 +306,7 @@ def _contract(tmp_path, monkeypatch, caplog, case):
                         "print('ready',flush=True); time.sleep(30)")
             cmd = "exec " + " ".join(map(shlex.quote, [sys.executable, "-c", workload, str(file)]))
             result = subprocess.run([sys.executable, "-c", code, str(tmp_path), cmd],
-                                    env={**os.environ, "PYTHONPATH": str(repo)}, capture_output=True, timeout=15)
+                                    env={**os.environ, "PYTHONPATH": str(repo)}, capture_output=True, timeout=15, check=False)
             assert result.returncode == 0, result.stderr
             try:
                 child = psutil.Process(int(file.read_text()))
@@ -328,21 +328,21 @@ _CASES = ["io_status", "negative_signal", "early_stdin_close", "early_stdout_clo
           "grace_parent_force", "grace_parent_eof", "grace_descendants_force", "grace_descendants_eof"]
 
 
-@pytest.mark.linux_only
+@pytest.mark.platforms("linux")
 @pytest.mark.live_system_guard_bypass
 @pytest.mark.parametrize("case", _CASES)
 def test_owned_lifetime_contract_linux(tmp_path, monkeypatch, caplog, case):
     _contract(tmp_path, monkeypatch, caplog, case)
 
 
-@pytest.mark.macos_only
+@pytest.mark.platforms("macos")
 @pytest.mark.live_system_guard_bypass
 @pytest.mark.parametrize("case", _CASES)
 def test_owned_lifetime_contract_macos(tmp_path, monkeypatch, caplog, case):
     _contract(tmp_path, monkeypatch, caplog, case)
 
 
-@pytest.mark.windows_only
+@pytest.mark.platforms("windows")
 @pytest.mark.live_system_guard_bypass
 def test_windows_retains_native_popen_stdio_and_status(tmp_path):
     env = object.__new__(local.LocalEnvironment)

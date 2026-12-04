@@ -43,7 +43,7 @@ _SECRET_KEY_PATTERN = re.compile(
 )
 
 # Well-known secret value shapes (matched anywhere in a value string).
-_SECRET_VALUE_PATTERNS: tuple[tuple[str, "re.Pattern[str]"], ...] = (
+_SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("openrouter key", re.compile(r"\bsk-or-[A-Za-z0-9_\-]{16,}\b")),
     ("openai-style key", re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}\b")),
     ("aws access key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
@@ -178,7 +178,7 @@ def _read_yaml(path: Path) -> Any:
     if not path.exists():
         return {}
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        data = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
     except Exception:
         return {}
     return data if isinstance(data, dict) else {}
@@ -203,7 +203,7 @@ def _load_mcp_servers(config_path: str | None) -> tuple[dict[str, Any], str]:
         return _extract_servers(_read_yaml(path)), str(path)
 
     try:
-        from hermes_cli.config import load_config  # noqa: PLC0415
+        from hermes_cli.config import load_config
 
         data = load_config()
     except Exception:

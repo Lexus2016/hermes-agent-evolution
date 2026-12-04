@@ -12,7 +12,7 @@ from tests.conformance.persistence._harness import wait_for
 from tests.e2e.core.sqlite._helpers import Chamber
 
 
-@pytest.mark.linux_only
+@pytest.mark.platforms("linux")
 @pytest.mark.parametrize("operation", ["kill9", "sigterm"])
 def test_monitor_cannot_reap_during_signal_dispatch(tmp_path, monkeypatch, operation):
     chamber = Chamber(tmp_path)

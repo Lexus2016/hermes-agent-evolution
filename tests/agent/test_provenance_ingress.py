@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Provenance is classified at ingress and stamped in exactly one place.
 
 The role label is not a trust boundary: the runtime writes ``role="user"`` rows
@@ -118,7 +117,9 @@ class TestGatewayClassification:
         assert self._classify(platform=platform) == "human"
 
     def test_the_gateway_implements_all_three_conditions(self):
-        source = (REPO / "gateway" / "run_turn.py").read_text(encoding="utf-8")
+        # The v0.23.1 split moved ``_hmwa_prepare_turn`` into its own module;
+        # the classification has to travel with the turn preparation.
+        source = (REPO / "gateway" / "run_turn_prepare.py").read_text(encoding="utf-8")
         assert 'not getattr(event, "internal", False)' in source
         assert 'getattr(event, "raw_message", None) is not None' in source
         assert "_platform_value not in _SERVICE_PLATFORMS" in source
@@ -127,7 +128,7 @@ class TestGatewayClassification:
         """The parameter exists to ASSERT trust; absence is already the
         untrusted default every reader fails closed on, and declaring the
         negative would add a keyword to every gateway turn for no effect."""
-        source = (REPO / "gateway" / "run_turn.py").read_text(encoding="utf-8")
+        source = (REPO / "gateway" / "run_turn_prepare.py").read_text(encoding="utf-8")
         marker = source.index("persist_user_origin = (")
         block = source[marker : marker + 400]
         assert "else None" in block
@@ -159,7 +160,7 @@ class TestHumanAllowlist:
     ALLOWED = {
         # Real inbound platform messages (Telegram, Discord, Slack, WhatsApp,
         # Signal, …) — every adapter funnels through this one classification.
-        "gateway/run_turn.py",
+        "gateway/run_turn_prepare.py",
         # A person typing at the interactive CLI prompt.
         "hermes_cli/cli_chat_turn_mixin.py",
         # A person typing in the desktop client.

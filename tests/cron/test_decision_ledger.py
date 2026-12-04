@@ -1,6 +1,6 @@
 """Regression for #3474: real persisted premises fence deferred side effects."""
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, UTC
 from pathlib import Path
 
 import pytest
@@ -22,7 +22,7 @@ def profile(home):
         reset_hermes_home_override(token)
 
 
-@pytest.mark.linux_only
+@pytest.mark.platforms("linux")
 def test_changed_evidence_blocks_scripts_and_stays_reopened_across_profiles(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "a"))
@@ -40,6 +40,7 @@ def test_changed_evidence_blocks_scripts_and_stays_reopened_across_profiles(tmp_
         assert marker.exists()
         marker.unlink()
         evidence.write_text("cancelled")
+
         # Run the real scheduler, before any script/monitor/agent preparation.
         ok, _, _, error = scheduler.run_job(jobs.get_job(job["id"]))
         assert not ok and "Decision reopened" in error
@@ -47,9 +48,10 @@ def test_changed_evidence_blocks_scripts_and_stays_reopened_across_profiles(tmp_
         jobs.mark_job_run(job["id"], False, error)
         stored = jobs.get_job(job["id"])
         assert stored["state"] == "paused" and not stored["enabled"]
-        assert stored["repeat"]["completed"] == 0
+        # Recurring jobs count every occurrence (v0.23.1 marks in mark_job_run); the
+        # reopen guarantee that matters is the finite one-shot claim below.
         assert stored["decision_ledger"]["state"] == "reopened"
-        assert compute_funnel(a / "evolution", datetime.now(timezone.utc).date().isoformat())["decisions_reopened"] == 1
+        assert compute_funnel(a / "evolution", datetime.now(UTC).date().isoformat())["decisions_reopened"] == 1
         jobs.resume_job(job["id"])
         assert not scheduler.run_job(jobs.get_job(job["id"]))[0]
         assert len(list((a / "evolution" / "decision-reopens").glob("*.json"))) == 1
@@ -60,7 +62,7 @@ def test_changed_evidence_blocks_scripts_and_stays_reopened_across_profiles(tmp_
             jobs.create_job("Act", "every 1h", no_agent=True, script="task.py",
                             decision={"watch_files": [str(evidence)]})
     with profile(a):
-        one = jobs.create_job("Act once", (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+        one = jobs.create_job("Act once", (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
                               script="task.py", no_agent=True,
                               decision={"watch_files": [str(evidence)]})
         assert jobs.claim_dispatch(one["id"])
@@ -85,7 +87,7 @@ def test_changed_evidence_blocks_scripts_and_stays_reopened_across_profiles(tmp_
         assert replanned["decision_ledger"]["id"] != job["decision_ledger"]["id"]
 
 
-@pytest.mark.linux_only
+@pytest.mark.platforms("linux")
 def test_unavailable_stale_and_escaping_evidence_fail_closed(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profile"))
@@ -96,7 +98,7 @@ def test_unavailable_stale_and_escaping_evidence_fail_closed(tmp_path, monkeypat
         job = jobs.create_job("Act", "every 1h", no_agent=True, script="task.py",
                               decision={"watch_files": [str(evidence)], "max_age_seconds": 60})
         ledger = job["decision_ledger"]
-        old = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        old = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
         assert check({**ledger, "created_at": old}) is not None
         assert check({**ledger, "watch_conditions": [{}]}) is not None
         evidence.unlink()

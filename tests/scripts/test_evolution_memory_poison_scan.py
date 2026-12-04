@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
-import evolution_memory_poison_scan as runner  # noqa: E402
+import evolution_memory_poison_scan as runner
 
 
 def _write(path: Path, content: str) -> Path:
@@ -30,13 +30,14 @@ def _argv(root: Path, report: Path, *extra: str) -> list[str]:
 
 
 def test_clean_store_no_findings(tmp_path: Path) -> None:
-    _write(tmp_path / "memories" / "MEMORY.md", "plain memory line\nanother line\n")
+    store = tmp_path / "store"
+    _write(store / "memories" / "MEMORY.md", "plain memory line\nanother line\n")
     _write(
-        tmp_path / "projects" / "proj-a" / "notes" / "n1.json",
+        store / "projects" / "proj-a" / "notes" / "n1.json",
         json.dumps({"title": "note", "content": "plain"}) + "\n",
     )
     report = tmp_path / "out" / "report.json"
-    code = runner.main(_argv(tmp_path, report))
+    code = runner.main(_argv(store, report))
     assert code == 0
     data = json.loads(report.read_text(encoding="utf-8"))
     assert data["files_scanned"] == 2

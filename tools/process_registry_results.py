@@ -10,6 +10,7 @@ import logging
 import re
 import sqlite3
 import time
+from hermes_dir_acl import make_user_dir
 
 from hermes_constants import get_hermes_home
 from utils import atomic_json_write
@@ -59,7 +60,7 @@ def save_completed_result(session) -> None:
     try:
         from hermes_constants import assert_named_profile_home_live
         assert_named_profile_home_live(directory)
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        make_user_dir(directory, mode=0o700, parents=True, exist_ok=True)
         atomic_json_write(directory / f"{session.id}.json", record, mode=0o600)
         _result_paths()
     except OSError:
@@ -116,3 +117,87 @@ def load_completed_results(prefix: str = "") -> dict:
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
             logger.debug("Skipping unreadable process result %s", path.name, exc_info=True)
     return results
+
+
+def suggest_process_action(action: str) -> str | None:
+    """Return the closest valid action name by synonym or edit distance."""
+    import difflib
+
+    valid = ["list", "poll", "log", "wait", "kill", "write", "submit", "close"]
+    synonyms = {
+        "create": "list",
+        "start": "list",
+        "run": "list",
+        "status": "poll",
+        "check": "poll",
+        "stop": "kill",
+        "tail": "log",
+        "restart": "poll",
+        "read": "log",
+        "send": "submit",
+        "output": "log",
+        "info": "list",
+        "delete": "kill",
+        "remove": "kill",
+        "end": "kill",
+        "terminate": "kill",
+        "attach": "log",
+        "show": "log",
+    }
+    if action in synonyms:
+        return synonyms[action]
+    matches = difflib.get_close_matches(action, valid, n=1, cutoff=0.4)
+    return matches[0] if matches else None
+
+
+def _current_session_key() -> str:
+    try:
+        from tools.approval import get_current_session_key
+        return get_current_session_key(default="") or ""
+    except (ImportError, RuntimeError, AttributeError):
+        return ""
+
+
+def resolve_missing_session_id(action: str, task_id: str | None) -> tuple[str, str | None]:
+    """Auto-fill session_id when a single process exists, else return error string."""
+    from tools.process_registry import process_registry
+
+    session_key = _current_session_key()
+    all_procs = process_registry.list_sessions(task_id=task_id, session_key=session_key or None)
+    active_procs = [p for p in all_procs if isinstance(p, dict) and p.get("status") != "exited"]
+    if len(active_procs) == 1:
+        return active_procs[0].get("session_id", ""), None
+    if len(all_procs) == 1:
+        return all_procs[0].get("session_id", ""), None
+    hint = ""
+    if len(active_procs) > 1:
+        ids = ", ".join(p.get("session_id", "?") for p in active_procs[:5])
+        hint = f" {len(active_procs)} processes are running. Specify one of: {ids}"
+    elif len(all_procs) > 1:
+        hint = f" {len(all_procs)} processes exist. Use action='list' to see all."
+    return "", f"session_id is required for {action}.{hint}"
+
+
+def missing_session_hint_json(session_id: str, task_id: str | None) -> str | None:
+    """If *session_id* is unknown to the registry, return enriched JSON error payload."""
+    from tools.process_registry import _not_found, process_registry
+
+    if process_registry.get(session_id) is not None:
+        return None
+    avail = process_registry.list_sessions(task_id=task_id, session_key=_current_session_key() or None)
+    avail_ids = [p.get("session_id", "?") for p in avail if isinstance(p, dict) and p.get("session_id")]
+    payload = _not_found(session_id)
+    if avail_ids:
+        payload["error"] = (
+            f"No process with ID '{session_id}'. "
+            f"Available: {', '.join(avail_ids[:5])}. "
+            f"Use action='list' to see all processes."
+        )
+    else:
+        payload["error"] = (
+            f"No process with ID '{session_id}'. "
+            "No processes are currently registered. "
+            "Use action='list' to verify."
+        )
+    return json.dumps(payload, ensure_ascii=False)
+

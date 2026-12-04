@@ -24,6 +24,9 @@ outputs:
   docker_meta:
     description: Docker setup and meta files have changed.
     value: ${{ steps.classify.outputs.docker_meta }}
+  catalog:
+    description: Run the catalog tests (plugin-catalog entry data and contributor email maps only).
+    value: ${{ steps.classify.outputs.catalog }}
   docker:
     description: Build and test the Docker image (docker meta, dependency manifests, PM, tests/docker).
     value: ${{ steps.classify.outputs.docker }}

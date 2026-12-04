@@ -39,6 +39,7 @@ from agent.prompt_builder import (
     PLATFORM_HINTS,
     WSL_ENVIRONMENT_HINT,
 )
+from agent.system_prompt import _default_platform_hint
 
 
 @pytest.fixture(autouse=True)
@@ -332,7 +333,7 @@ class TestParseSkillFile:
     def test_missing_description_returns_empty(self, tmp_path):
         skill_file = tmp_path / "SKILL.md"
         skill_file.write_text("No frontmatter here")
-        is_compat, frontmatter, desc = _parse_skill_file(skill_file)
+        _is_compat, _frontmatter, desc = _parse_skill_file(skill_file)
         assert desc == ""
 
     def test_long_description_truncated(self, tmp_path):
@@ -510,7 +511,7 @@ class TestBuildSkillsSystemPrompt:
         assert "web-search" in result
         assert "imessage" not in result
 
-    @pytest.mark.macos_only
+    @pytest.mark.platforms("macos")
     def test_includes_matching_platform_skills(self, monkeypatch, tmp_path):
         """Skills with platforms: [macos] should appear on macOS."""
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
@@ -1344,11 +1345,16 @@ class TestPromptBuilderConstants:
 
     def test_cli_and_tui_hints_flag_local_only_cron(self):
         """#51568 — cron jobs from CLI/TUI sessions don't deliver back into
-        the session, so the agent must be told up front not to promise it."""
+        the session; v0.23.1 moved the local-only caveat onto cronjob creation
+        notices (``cronjob_job_args._local_delivery_notice``)."""
+        from tools.cronjob_job_args import _local_delivery_notice
+
         for key in ("cli", "tui"):
-            hint = PLATFORM_HINTS[key]
-            assert "LOCAL-ONLY" in hint
-            assert "deliver" in hint
+            assert "no attachment channel" in PLATFORM_HINTS[key]
+        notice = _local_delivery_notice({"schedule": {}, "deliver": "origin"}, "origin")
+        assert notice is not None
+        assert "local-only" in notice.lower()
+        assert "deliver" in notice.lower()
 
     def test_api_server_hint_scopes_media_tag_guidance(self):
         """api_server MEDIA: interception is partial (#68402, corrected):
@@ -1378,7 +1384,7 @@ class TestPromptBuilderConstants:
         adapter would have rendered. The hint must affirm markdown, not
         forbid it."""
         for key in ("whatsapp", "signal"):
-            hint = PLATFORM_HINTS[key]
+            hint = _default_platform_hint(key)
             assert "do not use markdown" not in hint.lower()
             assert "markdown" in hint.lower()
 
@@ -1400,26 +1406,17 @@ class TestPromptBuilderConstants:
         # check that this test is calibrated correctly).
         # Dieted (#95681): messaging hints now share the _MEDIA_NATIVE
         # spine ("write MEDIA:/absolute/path..."), not per-hint prose.
-        assert "MEDIA:/absolute/path" in PLATFORM_HINTS["telegram"]
+        assert "MEDIA:/absolute/path" in _default_platform_hint("telegram")
 
-    def test_platform_hints_mattermost(self):
-        hint = PLATFORM_HINTS["mattermost"]
-        assert "Mattermost" in hint
-        assert "MEDIA:" in hint
-        assert "Markdown" in hint
-
-    def test_platform_hints_matrix(self):
-        hint = PLATFORM_HINTS["matrix"]
-        assert "Matrix" in hint
-        assert "MEDIA:" in hint
-        assert "markdown" in hint.lower()
-        assert "table" in hint.lower()
-
-    def test_platform_hints_feishu(self):
-        hint = PLATFORM_HINTS["feishu"]
-        assert "Feishu" in hint
-        assert "MEDIA:" in hint
-        assert "Markdown" in hint
+    @pytest.mark.parametrize(("platform", "tokens"), [
+        ("mattermost", ("Mattermost", "MEDIA:", "Markdown")),
+        ("matrix", ("Matrix", "MEDIA:", "markdown", "table")),
+        ("feishu", ("Feishu", "MEDIA:", "Markdown")),
+    ])
+    def test_plugin_platform_hints(self, platform, tokens):
+        hint = _default_platform_hint(platform)
+        for token in tokens:
+            assert token.lower() in hint.lower() if token.islower() else token in hint
 
 
 # =========================================================================
@@ -1479,7 +1476,7 @@ class TestEnvironmentHints:
         assert "bash" in result
         assert "PowerShell" in result
 
-    @pytest.mark.macos_only
+    @pytest.mark.platforms("macos")
     def test_build_environment_hints_on_macos_local(self, monkeypatch):
         import agent.prompt_builder as _pb
         import sys
@@ -1627,7 +1624,7 @@ class TestEnvironmentHints:
     def test_remote_backend_list_covers_known_sandboxes(self):
         """Regression guard: if someone adds a remote backend, they must list it here."""
         import agent.prompt_builder as _pb
-        for backend in ("docker", "singularity", "modal", "daytona", "ssh"):
+        for backend in ("docker", "modal", "daytona", "ssh"):
             assert backend in _pb._REMOTE_TERMINAL_BACKENDS, (
                 f"{backend!r} must be in _REMOTE_TERMINAL_BACKENDS so its host "
                 f"info is suppressed in the system prompt"
@@ -1699,7 +1696,7 @@ class TestEnvironmentHints:
         probe must use the bare call instead of dying on TypeError."""
         import agent.prompt_builder as _pb
 
-        monkeypatch.setenv("TERMINAL_ENV", "singularity")
+        monkeypatch.setenv("TERMINAL_ENV", "daytona")
         _pb._clear_backend_probe_cache()
 
         calls = []
@@ -1720,7 +1717,7 @@ class TestEnvironmentHints:
         import tools.terminal_tool_backends as _tt
         monkeypatch.setattr(_tt, "_create_environment", lambda **kw: _LegacyEnv())
 
-        assert _pb._probe_remote_backend("singularity") is not None
+        assert _pb._probe_remote_backend("daytona") is not None
         assert calls == ["bare"]
 
     def test_probe_remote_backend_ssh_is_probe_only_and_torn_down(self, monkeypatch):

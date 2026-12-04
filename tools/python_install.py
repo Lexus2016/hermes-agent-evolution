@@ -34,7 +34,7 @@ _TRANSIENT_VENV_DIR: Optional[str] = None
 def _run(cmd: list[str], timeout: float = 60.0, env: Optional[dict] = None) -> tuple[int, str, str]:
     try:
         result = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout, check=False, env=env
+            cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, check=False, env=env
         )
         return result.returncode, (result.stdout or "").strip(), (result.stderr or "").strip()
     except FileNotFoundError:

@@ -82,7 +82,7 @@ def _ensure_venv_python(repo_root: Path, argv: list[str]) -> None:
 def _load_yaml(path: Path) -> dict:
     import hermes_yaml as yaml
 
-    with open(path, "r", encoding="utf-8") as fh:
+    with open(path, "r", encoding="utf-8-sig") as fh:
         return yaml.safe_load(fh) or {}
 
 
@@ -361,7 +361,7 @@ def _evolution_sibling_modules(repo_root: Path, family: list[Path]) -> list[str]
     candidates: set[str] = set()
     for path in family:
         try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
+            tree = ast.parse(path.read_text(encoding="utf-8-sig"))
         except (OSError, SyntaxError, ValueError):
             continue  # fail-open: an unparseable file must not block the deploy
         for node in ast.walk(tree):
@@ -484,9 +484,7 @@ def _ensure_evolution_labels(repo_root: Path, dry_run: bool = False) -> list[str
                 check=False,
                 timeout=30,
             )
-            if result.returncode == 0:
-                created.append(name)
-            elif "already exists" in (result.stderr or "").lower():
+            if result.returncode == 0 or "already exists" in (result.stderr or "").lower():
                 created.append(name)
             else:
                 print(

@@ -43,6 +43,7 @@ class LocalProcessHandle:
             self._owner = subprocess.Popen(
                 [sys.executable, "-I", str(Path(__file__).with_name("local_process_owner.py")),
                  str(child.fileno()), *args],
+                stdin=kwargs.pop("stdin", subprocess.DEVNULL),
                 pass_fds=(child.fileno(),), close_fds=True, start_new_session=False, **kwargs)
             child.close()
             self.pid = self._owner.pid
@@ -118,6 +119,31 @@ class LocalProcessHandle:
                 raise subprocess.TimeoutExpired(self._owner.args, timeout)
             time.sleep(0.01)
         return code
+
+    def communicate(self, input=None, timeout=None):
+        """Popen-compatible stream drain + bounded wait."""
+        if input is not None and self.stdin is not None:
+            with contextlib.suppress(OSError):
+                self.stdin.write(input)
+                self.stdin.close()
+        out, err = (None, None)
+        out_chunks, err_chunks = ([], [])
+        readers = []
+        for stream, bucket in ((self.stdout, out_chunks), (self.stderr, err_chunks)):
+            if stream is not None:
+                t = threading.Thread(target=lambda s=stream, b=bucket: b.append(s.read()), daemon=True)
+                t.start()
+                readers.append((stream, t))
+        self.wait(timeout=timeout)
+        for stream, t in readers:
+            t.join(timeout=1)
+            with contextlib.suppress(OSError):
+                stream.close()
+        if self.stdout is not None:
+            out = out_chunks[0] if out_chunks else ("" if self._owner.text_mode else b"")
+        if self.stderr is not None:
+            err = err_chunks[0] if err_chunks else ("" if self._owner.text_mode else b"")
+        return out, err
 
     def _send(self, command):
         with self._lock:

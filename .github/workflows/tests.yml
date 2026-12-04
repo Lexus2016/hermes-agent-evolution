@@ -70,6 +70,10 @@ jobs:
           MATRIX=$(python3 scripts/run_tests_parallel.py --generate-slices ${{ inputs.slice_count }})
           echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
 
+      - name: Check the checkout is clean
+        # Last step of every checkout job (tests/ci/test_clean_worktree_check.py).
+        uses: ./.github/actions/check-clean-worktree
+
   test:
     name: Run tests slice ${{ matrix.slice.index }}/${{ inputs.slice_count }}
     needs: generate
@@ -101,7 +105,10 @@ jobs:
       - name: Set up locked Python and test dependencies
         uses: ./.github/actions/setup-pm
         with:
-          extras: '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "parallel-web"]'
+          # Tests that drive the real scripts/build/node-deps.mjs need pnpm (and
+          # with it PM's Node) on PATH.
+          packages: pnpm
+          extras: '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "parallel-web", "keychain"]'
           test-environment: 'true'
           prune-python-cache: true
 
@@ -148,9 +155,6 @@ jobs:
           OPENAI_API_KEY: ""
           NOUS_API_KEY: ""
 
-      - name: Check the checkout is clean
-        uses: ./.github/actions/check-clean-worktree
-
       - name: Upload per-slice durations
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -158,6 +162,10 @@ jobs:
           name: test-durations-slice-${{ matrix.slice.index }}
           path: test_durations.json
           retention-days: 1
+
+      - name: Check the checkout is clean
+        # Last step of every checkout job (tests/ci/test_clean_worktree_check.py).
+        uses: ./.github/actions/check-clean-worktree
 
   # Merge per-slice duration data into a single cache, so future runs
   # (including PRs) get balanced slicing.
@@ -227,7 +235,7 @@ jobs:
         # HERMES_E2E_REQUIRE_TUI=1 below turns a missing build into a failure.
         uses: ./.github/actions/retry
         with:
-          command: npm ci --workspace ui-tui --ignore-scripts --no-audit --no-fund && npm run build --workspace ui-tui
+          command: pnpm install --frozen-lockfile --filter "{./ui-tui}..." --ignore-scripts && pnpm --dir ui-tui run build
 
       - name: Install ripgrep (prebuilt binary)
         run: |
@@ -249,6 +257,36 @@ jobs:
         # instead of reporting green over zero coverage.
         run: |
           "$HERMES_PYTHON" -c "import sqlite3, hermes_state_wal as w; print('sqlite', sqlite3.sqlite_version); assert not w.is_sqlite_wal_reset_vulnerable()"
+
+      - name: Install tmux
+        # The classic-CLI tmux suites skip without tmux, and a skip in this job
+        # is a failure (HERMES_E2E_REQUIRE_TUI=1); install it instead of trusting
+        # the runner image, then prove it is there.
+        run: |
+          set -euo pipefail
+          command -v tmux >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq tmux; }
+          tmux -V
+
+      - name: Run messaging-gated gateway cases
+        # These probe for the REAL Discord/Telegram/Slack distribution, which only
+        # this job installs (the `messaging` extra); a skip here means the file ran
+        # nowhere, so the summary must not contain one.
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/messaging-gateway.log"
+          scripts/run_tests.sh -rs \
+            tests/gateway/test_native_role_reauthorization.py \
+            tests/gateway/test_native_telegram_startup_recovery.py \
+            tests/gateway/test_native_pause_notice.py \
+            tests/gateway/test_native_reply_crash_recovery.py | tee "$log"
+          summary=$(grep '^=== Summary:' "$log")
+          case "$summary" in
+            *skipped*) echo "::error::messaging-gated gateway cases skipped: $summary"; exit 1 ;;
+          esac
+        env:
+          OPENROUTER_API_KEY: ""
+          OPENAI_API_KEY: ""
+          NOUS_API_KEY: ""
 
       - name: Run e2e tests
         # One subprocess per file, in parallel: the core suites spawn real

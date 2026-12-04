@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timezone, UTC
 from pathlib import Path
 
 # The aggregate gate's check name carries a version (``(v2)`` today): a green run
@@ -108,8 +108,8 @@ def verify_receipt(files, head, slug, runner, *, now=None):
                 or run.get("status") != "completed" or run.get("conclusion") != "success"):
             raise ValueError("Latest independent CI run is not a completed successful trusted workflow")
         baseline = _baseline_evidence(run, head, slug, runner)
-        completed = datetime.fromisoformat(run["updated_at"].replace("Z", "+00:00"))
-        age = ((now or datetime.now(timezone.utc)) - completed).total_seconds()
+        completed = datetime.fromisoformat(run["updated_at"])
+        age = ((now or datetime.now(UTC)) - completed).total_seconds()
         if not 0 <= age <= MAX_EVIDENCE_AGE_SECONDS:
             raise ValueError("CI evidence is stale or future-dated; rerun independent validation")
         run_id, attempt = int(run["id"]), int(run["run_attempt"])

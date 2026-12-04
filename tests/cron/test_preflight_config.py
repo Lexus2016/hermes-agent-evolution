@@ -17,6 +17,7 @@ spirit, different check).
 """
 
 import json
+import pytest
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -26,6 +27,8 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 import cron.jobs as cron_jobs
 from cron.scheduler import run_job
 import cron.scheduler as sched
+
+pytestmark = pytest.mark.usefixtures("cron_owner")
 
 
 _RUNTIME = {
@@ -45,7 +48,7 @@ def _job(**overrides):
         "state": "scheduled",
         "schedule": {"kind": "interval", "minutes": 5, "display": "every 5m"},
         "deliver": "local",
-        "model": None,
+        "model": "test-model",
         "provider": None,
         "base_url": None,
     }
@@ -67,13 +70,11 @@ def _run_job_patched(job, tmp_path, *, resolve=None, skill_view=None):
 
     Returns (success, output, final_response, error, agent_constructed).
     """
-    fake_db = MagicMock()
     patches = [
         patch("cron.scheduler._hermes_home", tmp_path),
         patch("cron.scheduler_delivery._resolve_origin", return_value=None),
         patch("hermes_cli.env_loader.load_hermes_dotenv"),
         patch("hermes_cli.env_loader.reset_secret_source_cache"),
-        patch("hermes_state_registry.acquire", return_value=fake_db),
         patch("tools.mcp_tool_discovery.discover_mcp_tools", return_value=[]),
     ]
     if resolve is None:
@@ -126,26 +127,25 @@ class TestMissingProviderKeyBlocks:
     def test_single_alert_across_two_ticks_and_blocked_status(self, tmp_path):
         """Two ticks of a blocked job through run_one_job deliver exactly ONE
         alert and persist last_status='blocked_config'."""
-        job = _job()
+        job = _job(failure_deliver="slack:alerts")
         deliveries = []
 
-        def fake_deliver(job, content, adapters=None, loop=None, **kwargs):
+        def fake_deliver(execution_id, job, content, **kwargs):
             deliveries.append(content)
+            return {"status": "pending"}
 
         with cron_jobs.use_cron_store(tmp_path):
             cron_jobs.save_jobs([job])
-            fake_db = MagicMock()
             for _tick in range(2):
                 fresh = next(j for j in cron_jobs.load_jobs() if j["id"] == job["id"])
                 with patch("cron.scheduler._hermes_home", tmp_path), \
                      patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
                      patch("hermes_cli.env_loader.load_hermes_dotenv"), \
                      patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-                     patch("hermes_state_registry.acquire", return_value=fake_db), \
                      patch("tools.mcp_tool_discovery.discover_mcp_tools", return_value=[]), \
                      patch("hermes_cli.runtime_provider.resolve_runtime_provider",
                            side_effect=_AuthErrorFactory()), \
-                     patch.object(sched, "_deliver_result", side_effect=fake_deliver), \
+                     patch("cron.delivery_queue.enqueue", side_effect=fake_deliver), \
                      patch("run_agent.AIAgent") as mock_agent_cls:
                     ok = sched.run_one_job(fresh)
                     assert ok is True
@@ -179,7 +179,8 @@ class TestMissingProviderKeyBlocks:
                 raise AuthError("no key")
             return {**_RUNTIME, "provider": "openrouter"}
 
-        job = _job()
+        # Unpinned: a job carrying its own model is pinned (#100437) and gets no chain.
+        job = _job(model=None)
         with cron_jobs.use_cron_store(tmp_path):
             cron_jobs.save_jobs([job])
             success, _output, _final_response, error, agent_constructed = \
@@ -259,26 +260,25 @@ class TestOptOut:
         (tmp_path / "config.yaml").write_text(
             "cron:\n  preflight: false\n", encoding="utf-8"
         )
-        job = _job()
+        job = _job(failure_deliver="slack:alerts")
         deliveries = []
 
-        def fake_deliver(job, content, adapters=None, loop=None, **kwargs):
+        def fake_deliver(execution_id, job, content, **kwargs):
             deliveries.append(content)
+            return {"status": "pending"}
 
         with cron_jobs.use_cron_store(tmp_path):
             cron_jobs.save_jobs([job])
-            fake_db = MagicMock()
             for _tick in range(2):
                 fresh = next(j for j in cron_jobs.load_jobs() if j["id"] == job["id"])
                 with patch("cron.scheduler._hermes_home", tmp_path), \
                      patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
                      patch("hermes_cli.env_loader.load_hermes_dotenv"), \
                      patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-                     patch("hermes_state_registry.acquire", return_value=fake_db), \
                      patch("tools.mcp_tool_discovery.discover_mcp_tools", return_value=[]), \
                      patch("hermes_cli.runtime_provider.resolve_runtime_provider",
                            side_effect=_AuthErrorFactory()), \
-                     patch.object(sched, "_deliver_result", side_effect=fake_deliver), \
+                     patch("cron.delivery_queue.enqueue", side_effect=fake_deliver), \
                      patch("run_agent.AIAgent") as mock_agent_cls:
                     sched.run_one_job(fresh)
                     assert mock_agent_cls.called is False
@@ -351,7 +351,7 @@ class TestSkillReadiness:
         job = _job(skills=["ghost-skill"])
         with cron_jobs.use_cron_store(tmp_path):
             cron_jobs.save_jobs([job])
-            success, output, final_response, error, agent_constructed = \
+            success, output, _final_response, error, agent_constructed = \
                 _run_job_patched(job, tmp_path, skill_view=fake_skill_view)
 
         assert agent_constructed is False
@@ -391,7 +391,7 @@ class TestSkillReadiness:
             cron_jobs.save_jobs([job])
             with patch("agent.skill_bundles.resolve_bundle_command_key", return_value="my-bundle"), \
                  patch("agent.skill_bundles.get_skill_bundles", return_value=fake_bundles):
-                success, output, final_response, error, agent_constructed = \
+                success, output, _final_response, error, agent_constructed = \
                     _run_job_patched(job, tmp_path, skill_view=fake_skill_view)
 
         assert agent_constructed is False
@@ -450,7 +450,7 @@ class TestBalanceLowBlock:
                 "cron.scheduler._preflight_check_provider_balance",
                 return_value=self._balance_reason(),
             ):
-                success, output, final_response, error, agent_constructed = \
+                success, output, _final_response, error, agent_constructed = \
                     _run_job_patched(job, tmp_path)
 
         assert agent_constructed is False
@@ -480,18 +480,20 @@ class TestBalanceLowBlock:
     def test_single_alert_across_two_ticks_and_balance_low_status(self, tmp_path):
         """Two ticks of a balance-low job deliver exactly ONE alert and
         persist last_status='balance_low' in jobs.json (#2872)."""
-        job = _job()
+        # A real notice lane: v0.23.1 never sends for ``local`` (output only), and
+        # the alert-once contract is about a notice leaving the host.
+        job = _job(failure_deliver="slack:alerts")
         deliveries = []
 
-        def fake_deliver(job, content, adapters=None, loop=None, **kwargs):
+        def fake_deliver(execution_id, job, content, **kwargs):
             deliveries.append(content)
-            return None
+            return {"status": "pending"}
 
         with cron_jobs.use_cron_store(tmp_path):
             cron_jobs.save_jobs([job])
             fake_db = MagicMock()
             for _tick in range(2):
-                fresh = [j for j in cron_jobs.load_jobs() if j["id"] == job["id"]][0]
+                fresh = next(j for j in cron_jobs.load_jobs() if j["id"] == job["id"])
                 with patch("cron.scheduler._hermes_home", tmp_path), \
                      patch("cron.scheduler._resolve_origin", return_value=None), \
                      patch("cron.scheduler._preflight_check_provider_key",
@@ -504,13 +506,13 @@ class TestBalanceLowBlock:
                          "cron.scheduler._preflight_check_provider_balance",
                          return_value=self._balance_reason(),
                      ), \
-                     patch.object(sched, "_deliver_result", side_effect=fake_deliver), \
+                     patch("cron.delivery_queue.enqueue", side_effect=fake_deliver), \
                      patch("run_agent.AIAgent") as mock_agent_cls:
                     ok = sched.run_one_job(fresh)
                     assert ok is True
                     assert mock_agent_cls.called is False
 
-            stored = [j for j in cron_jobs.load_jobs() if j["id"] == job["id"]][0]
+            stored = next(j for j in cron_jobs.load_jobs() if j["id"] == job["id"])
 
         assert stored["last_status"] == "balance_low"
         assert len(deliveries) == 1, (
@@ -530,12 +532,12 @@ class TestBalanceLowBlock:
                 return_value=self._balance_reason(),
             ):
                 _run_job_patched(job, tmp_path)
-            stored = [j for j in cron_jobs.load_jobs() if j["id"] == job["id"]][0]
+            stored = next(j for j in cron_jobs.load_jobs() if j["id"] == job["id"])
             assert stored.get("preflight_alerted")
             # Balance restored → healthy run clears the marker.
-            fresh = [j for j in cron_jobs.load_jobs() if j["id"] == job["id"]][0]
+            fresh = next(j for j in cron_jobs.load_jobs() if j["id"] == job["id"])
             success, *_rest, agent_constructed = _run_job_patched(fresh, tmp_path)
             assert success is True
             assert agent_constructed is True
-            stored = [j for j in cron_jobs.load_jobs() if j["id"] == job["id"]][0]
+            stored = next(j for j in cron_jobs.load_jobs() if j["id"] == job["id"])
             assert not stored.get("preflight_alerted")

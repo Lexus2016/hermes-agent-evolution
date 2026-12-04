@@ -49,12 +49,12 @@ def test_resolve_stdio_command_skips_unknown_commands():
     """Bare command names outside the npx/npm/node/uv/uvx launcher set must NOT
     be matched against the fallback paths — that would rewrite ``command:
     my-tool`` into a coincidentally-named file at /opt/homebrew/bin/my-tool."""
+    from tools.mcp_tool_errors import MissingMcpCommandError
     with patch("tools.mcp_tool_config.shutil.which", return_value=None), \
          patch("tools.mcp_tool_config.os.path.isfile", return_value=True), \
          patch("tools.mcp_tool_config.os.access", return_value=True):
-        command, _env = _resolve_stdio_command("my-tool", {"PATH": "/usr/bin:/bin"})
-
-    assert command == "my-tool"
+        with pytest.raises(MissingMcpCommandError, match="'my-tool'"):
+            _resolve_stdio_command("my-tool", {"PATH": "/usr/bin:/bin"})
 
 
 def test_resolve_stdio_command_absent_path_is_a_miss(tmp_path, monkeypatch):

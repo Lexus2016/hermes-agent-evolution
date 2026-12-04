@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Retry-spiral circuit breaker and diagnostic fallback for core tool invocations (#3241).
 
 Prevents infinite retry spirals on core tools (read_file, patch, terminal, search_files)
@@ -62,12 +61,41 @@ def get_strategy_recommendation(tool_name: str, failure_class: str, last_error: 
     return "Inspect tool arguments and preconditions before retrying."
 
 
+CIRCUIT_BREAKER_MARKER = "[CIRCUIT_BREAKER]"
+
+
+def append_diagnostic(result: Any, event: Optional[dict[str, Any]],
+                      *, label: str = "Recommended action") -> Any:
+    """Append the tripped-breaker note to a text tool result, once.
+
+    Kept in one place because the note is plain text on a JSON payload: any
+    consumer that parses the result (the execute_code RPC stubs do) must be
+    able to remove it again with :func:`strip_diagnostic`.
+    """
+    if not event or not isinstance(result, str) or CIRCUIT_BREAKER_MARKER in result:
+        return result
+    recommendation = event.get("strategy_recommendation") or ""
+    return (
+        f"{result}\n\n{CIRCUIT_BREAKER_MARKER} Tool '{event.get('tool_name')}' has failed "
+        f"{event.get('consecutive_failures')} consecutive times (budget: {event.get('budget')}). "
+        f"Class: {event.get('failure_class')}. {label}: {recommendation}"
+    )
+
+
+def strip_diagnostic(result: Any) -> Any:
+    """Drop a trailing breaker note, leaving the original result untouched."""
+    if not isinstance(result, str):
+        return result
+    idx = result.find("\n\n" + CIRCUIT_BREAKER_MARKER)
+    return result[:idx] if idx != -1 else result
+
+
 class _ToolCircuitBreakerTracker:
     """Thread-safe tracker for tool invocation success rates and retry spirals."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._state: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        self._state: dict[str, dict[str, dict[str, Any]]] = {}
 
     def record_result(
         self,
@@ -76,7 +104,7 @@ class _ToolCircuitBreakerTracker:
         status: str,
         error_message: Optional[str] = None,
         budget: Optional[int] = None,
-    ) -> Optional[Dict[str, Any]]:
+    ) -> Optional[dict[str, Any]]:
         """Record a tool result and return a diagnostic event if the circuit breaker trips."""
         with self._lock:
             sid = str(session_id or "default").strip()
@@ -124,7 +152,7 @@ class _ToolCircuitBreakerTracker:
                 tool_rec["consecutive_failures"] = 0
                 return None
 
-    def get_session_stats(self, session_id: str) -> Dict[str, Any]:
+    def get_session_stats(self, session_id: str) -> dict[str, Any]:
         with self._lock:
             sid = str(session_id or "default").strip()
             return {k: dict(v) for k, v in self._state.get(sid, {}).items()}

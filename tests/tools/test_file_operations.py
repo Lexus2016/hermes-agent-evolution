@@ -345,13 +345,10 @@ class TestSearchResultDensify:
         r = SearchResult(matches=matches, total_count=6)
         text = r.to_dict(densify=True)["matches_text"]
         recovered = []
-        cur = None
         for ln in text.split("\n"):
             row = re.match(r"^  (\d+): (.*)$", ln)
             if row:
                 recovered.append(row.group(2))
-            else:
-                cur = ln
         assert len(recovered) == 6
         for got in recovered:
             assert got == content.rstrip()
@@ -508,7 +505,7 @@ class TestShellFileOpsHelpers:
             "C:/Users/alice/notes.txt"
         ) == "'/c/Users/alice/notes.txt'"
 
-    @pytest.mark.windows_only
+    @pytest.mark.platforms("windows")
     def test_read_file_uses_bash_safe_windows_paths(self, mock_env):
         """Windows-only: proves read_file's shell commands carry the MSYS path
         form Git Bash needs — a translation that is a no-op off Windows."""
@@ -998,11 +995,13 @@ class TestPatchReplacePostWriteVerification:
             if stdin_data is not None:
                 state["content"] = stdin_data
                 return {"output": "", "returncode": 0}
+            if "base64 < " in command:  # byte-exact read
+                return {"output": _fenced_base64_reply(command, state["content"].encode()), "returncode": 0}
             if command.startswith("cat "):  # read / verify
                 return {"output": state["content"], "returncode": 0}
             if command.startswith("mkdir "):
                 return {"output": "", "returncode": 0}
-            if command.startswith("wc -c"):
+            if command.startswith("if [ -f ") or command.startswith("wc -c"):
                 return {"output": str(len(state["content"].encode())), "returncode": 0}
             return {"output": "", "returncode": 0}
 
@@ -1053,7 +1052,6 @@ class _DeletedTestGitBaselineCheck:
     instruction to keep CI green; reinstate them when the underlying
     helper is restored or replaced.
     """
-    pass
 
 
 # =========================================================================

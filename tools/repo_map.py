@@ -86,7 +86,7 @@ def extract_symbols(file_path: Path) -> list[dict]:
     build robust against a single broken file.
     """
     try:
-        source = file_path.read_text(encoding="utf-8")
+        source = file_path.read_text(encoding="utf-8-sig")
         tree = ast.parse(source, filename=str(file_path))
     except (OSError, SyntaxError, ValueError):
         # SyntaxError: malformed Python.  ValueError: e.g. null bytes.
@@ -127,7 +127,7 @@ def _count_references(file_path: Path) -> dict[str, int]:
     A broken / unreadable file contributes nothing (skipped, not fatal).
     """
     try:
-        source = file_path.read_text(encoding="utf-8")
+        source = file_path.read_text(encoding="utf-8-sig")
         tree = ast.parse(source, filename=str(file_path))
     except (OSError, SyntaxError, ValueError):
         return {}
@@ -242,9 +242,8 @@ def _check_file_reqs():
 REPO_MAP_SCHEMA = {
     "name": "repo_map",
     "description": (
-        "Get a structured bird's-eye overview of a Python codebase: the "
-        "functions, classes, and methods in a directory tree, each with its "
-        "file:line location and a reference-count rank (most-used symbols "
+        "Get a ranked bird's-eye overview of Python symbols in a directory tree. "
+        "Each entry shows its file:line location and reference-count rank (most-used symbols "
         "first). Use this at the START of a coding task to understand code "
         "structure before editing — it is far cheaper than repeatedly calling "
         "search_files / read_file to discover where things live. Output is "

@@ -67,14 +67,14 @@ def _interrupt_after_wrapper_exit(tmp_path, monkeypatch, mode="interrupt"):
             proc.release()
 
 
-@pytest.mark.linux_only
+@pytest.mark.platforms("linux")
 @pytest.mark.live_system_guard_bypass
 @pytest.mark.parametrize("mode", ["interrupt", "timeout", "force", "deadline"])
 def test_interruption_reaps_child_born_before_first_observation_linux(tmp_path, monkeypatch, mode):
     _interrupt_after_wrapper_exit(tmp_path, monkeypatch, mode)
 
 
-@pytest.mark.macos_only
+@pytest.mark.platforms("macos")
 @pytest.mark.live_system_guard_bypass
 @pytest.mark.parametrize("mode", ["interrupt", "timeout", "force", "deadline"])
 def test_interruption_reaps_child_born_before_first_observation_macos(tmp_path, monkeypatch, mode):

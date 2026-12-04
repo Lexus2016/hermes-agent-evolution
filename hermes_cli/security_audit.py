@@ -300,14 +300,16 @@ def _load_mcp_secret_audit_module():
     scripts in this codebase (see ``hermes_cli/claw.py``). Returns ``None``
     when the script is missing, so the audit degrades gracefully.
     """
-    script_path = Path(__file__).resolve().parents[1] / "scripts" / "mcp_secret_audit.py"
+    from hermes_cli._startup_fast import project_root_str
+
+    script_path = Path(project_root_str()) / "scripts" / "mcp_secret_audit.py"
     if not script_path.is_file():
         return None
     spec = importlib.util.spec_from_file_location("mcp_secret_audit", script_path)
     if spec is None or spec.loader is None:
         return None
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)  # noqa: S102 - loading a first-party repo script
+    spec.loader.exec_module(mod)
     return mod
 
 
@@ -321,7 +323,7 @@ def _run_mcp_secret_audit(hermes_home: Path) -> tuple[list[dict], int]:
     mod = _load_mcp_secret_audit_module()
     if mod is None:
         return [], 0
-    servers, _source = mod._load_mcp_servers(str(hermes_home / "config.yaml"))  # noqa: SLF001
+    servers, _source = mod._load_mcp_servers(str(hermes_home / "config.yaml"))
     return mod.audit_mcp_servers(servers), len(servers)
 
 

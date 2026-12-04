@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timezone, UTC
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -33,7 +33,7 @@ def _path(d: Path | None = None) -> Path:
     return Path(home) / "evolution" / "edit_contracts.jsonl"
 
 
-def validate_contract(c: Dict[str, Any]) -> List[str]:
+def validate_contract(c: dict[str, Any]) -> list[str]:
     """Validate required fields; returns error list."""
     stage = _stage()
     errs = [
@@ -49,7 +49,7 @@ def validate_contract(c: Dict[str, Any]) -> List[str]:
     return errs
 
 
-def record_contract(c: Dict[str, Any], d: Path | None = None) -> Dict[str, Any]:
+def record_contract(c: dict[str, Any], d: Path | None = None) -> dict[str, Any]:
     """Record a falsifiable edit contract to the append-only JSONL log."""
     errs = validate_contract(c)
     if errs:
@@ -57,7 +57,7 @@ def record_contract(c: Dict[str, Any], d: Path | None = None) -> Dict[str, Any]:
     stage = _stage()
     et = c.get("edit_type", "skill")
     entry = {
-        "timestamp": c.get("timestamp") or datetime.now(timezone.utc).isoformat(),
+        "timestamp": c.get("timestamp") or datetime.now(UTC).isoformat(),
         "edit_type": et,
         "file_path": c.get("file_path", ""),
         "issue_number": c.get("issue_number"),
@@ -80,13 +80,13 @@ def record_contract(c: Dict[str, Any], d: Path | None = None) -> Dict[str, Any]:
     return entry
 
 
-def load_contracts(d: Path | None = None) -> List[Dict[str, Any]]:
+def load_contracts(d: Path | None = None) -> list[dict[str, Any]]:
     """Load all contracts from the JSONL log."""
     p = _path(d)
     if not p.exists():
         return []
-    out: List[Dict[str, Any]] = []
-    for ln in p.read_text(encoding="utf-8").splitlines():
+    out: list[dict[str, Any]] = []
+    for ln in p.read_text(encoding="utf-8-sig").splitlines():
         ln = ln.strip()
         if not ln:
             continue
@@ -100,8 +100,8 @@ def load_contracts(d: Path | None = None) -> List[Dict[str, Any]]:
 
 
 def verify_contracts(
-    observed: Dict[str, bool], d: Path | None = None
-) -> List[Dict[str, Any]]:
+    observed: dict[str, bool], d: Path | None = None
+) -> list[dict[str, Any]]:
     """Verify unverified contracts against observed task deltas."""
     contracts = load_contracts(d)
     keys = _stage()["predicted_impact_keys"]
@@ -109,7 +109,7 @@ def verify_contracts(
         if c.get("verified"):
             continue
         pi = c.get("predicted_impact", {})
-        preds: List[str] = []
+        preds: list[str] = []
         for key in keys:
             value = pi.get(key) if isinstance(pi, dict) else None
             if isinstance(value, str):
@@ -152,14 +152,14 @@ def capture_note(path: str | Path) -> str:
     Call this BEFORE the edit replaces the note; pass the return value as
     ``prior_content`` and the path as ``prior_path`` to :func:`record_contract`.
     """
-    return Path(path).read_text(encoding="utf-8")
+    return Path(path).read_text(encoding="utf-8-sig")
 
 
 def restore_missed_contracts(
     notes_root: str | Path,
     d: Path | None = None,
     apply: bool = False,
-) -> List[Dict[str, Any]]:
+) -> list[dict[str, Any]]:
     """Put the previous note back when a contract's predicted gain did not land.
 
     The rule is deliberately narrow (issue #3554): an edit is reverted only
@@ -178,7 +178,7 @@ def restore_missed_contracts(
     """
     contracts = load_contracts(d)
     root = Path(notes_root).resolve()
-    actions: List[Dict[str, Any]] = []
+    actions: list[dict[str, Any]] = []
     for c in contracts:
         if c.get("restored"):
             continue
@@ -211,7 +211,7 @@ def restore_missed_contracts(
             resolved.parent.mkdir(parents=True, exist_ok=True)
             resolved.write_text(prior, encoding="utf-8")
             c["restored"] = True
-            c["restored_at"] = datetime.now(timezone.utc).isoformat()
+            c["restored_at"] = datetime.now(UTC).isoformat()
             action["applied"] = True
         c.pop("restore_skipped", None)
         actions.append(action)
@@ -225,9 +225,9 @@ def restore_missed_contracts(
     return actions
 
 
-def contracts_summary(contracts: List[Dict[str, Any]]) -> Dict[str, Any]:
-    bt: Dict[str, int] = {}
-    br: Dict[str, int] = {}
+def contracts_summary(contracts: list[dict[str, Any]]) -> dict[str, Any]:
+    bt: dict[str, int] = {}
+    br: dict[str, int] = {}
     for c in contracts:
         k = c.get("edit_type", "?")
         bt[k] = bt.get(k, 0) + 1
@@ -236,7 +236,7 @@ def contracts_summary(contracts: List[Dict[str, Any]]) -> Dict[str, Any]:
     return {"total": len(contracts), "by_type": bt, "by_result": br}
 
 
-def main(argv: List[str]) -> int:
+def main(argv: list[str]) -> int:
     d: Path | None = None
     args = argv[1:]
     if "--evolution-dir" in args:

@@ -176,7 +176,7 @@ def _read_hub_installed_names() -> set[str]:
             except (OSError, ValueError):
                 continue
             if (resolved / "SKILL.md").exists():
-                names.add(_read_skill_name(resolved / "SKILL.md", fallback=resolved.name))
+                names.add(read_skill_name(resolved / "SKILL.md", fallback=resolved.name))
         return names
     except (OSError, json.JSONDecodeError) as e:
         logger.debug("Failed to read hub lock file: %s", e)
@@ -217,7 +217,7 @@ def _iter_skill_mds(base: Path, *, local_only: bool) -> Iterator[tuple[str, Path
     external skill dirs mounted below the tree (curation must not touch them)."""
     for skill_md in base.rglob("SKILL.md"):
         if not (is_excluded_skill_path(skill_md) or (local_only and is_external_skill_path(skill_md))):
-            yield _read_skill_name(skill_md, fallback=skill_md.parent.name), skill_md
+            yield read_skill_name(skill_md, fallback=skill_md.parent.name), skill_md
 
 
 def _scan_local_skills(keep: Callable[[str, Path, set[str], dict[str, Any]], bool]) -> list[str]:
@@ -243,7 +243,7 @@ def list_archived_skill_names() -> list[str]:
     return sorted({p.name for p in root.iterdir() if p.is_dir()}) if root.exists() else []
 
 
-def _read_skill_name(skill_md: Path, fallback: str) -> str:
+def read_skill_name(skill_md: Path, fallback: str) -> str:
     """The frontmatter ``name:`` field of a SKILL.md (first 4000 chars), else *fallback*."""
     try:
         lines = [line.strip() for line in skill_md.read_text(encoding="utf-8-sig", errors="replace")[:4000].split("\n")]
@@ -613,6 +613,31 @@ def set_pinned(skill_name: str, pinned: bool) -> bool:
     return _set_field(skill_name, "pinned", bool(pinned))
 
 
+def set_locked(skill_name: str, locked: bool) -> bool:
+    """User declaration (``hermes curator lock``) that the autonomous passes — background review and
+    curator — must not change this skill's content. NOT curation-gated: hand-written, bundled and
+    hub skills can all be locked; archival eligibility is the separate ``pinned`` axis. True when
+    the write landed."""
+    return bool(_mutate(skill_name, lambda rec: rec.update({"locked": bool(locked)}) or True))
+
+
+def is_locked(skill_name: str) -> bool:
+    """``locked`` flag of *skill_name*. Strict on purpose: a corrupt or unreadable sidecar RAISES
+    instead of reading as "unlocked" (``load_usage`` returns {} there), so the write guard can fail
+    closed rather than silently relax a lock the user set."""
+    path = _usage_file()
+    if not path.exists():
+        return False
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    rec = data.get(skill_name) if isinstance(data, dict) else None
+    return bool(rec.get("locked")) if isinstance(rec, dict) else False
+
+
+def locked_skill_names() -> list[str]:
+    """Names carrying ``locked: true`` (best-effort listing; empty on a corrupt sidecar)."""
+    return sorted(name for name, rec in load_usage().items() if rec.get("locked"))
+
+
 def forget(skill_name: str) -> None:
     if skill_name:
         _locked_update(skill_name, lambda d: (None, d.pop(skill_name, None) is not None), "skill_usage.forget(%s) failed: %s")
@@ -699,7 +724,7 @@ def restore_skill(skill_name: str) -> tuple[bool, str]:
     candidates = [p for p in dirs if p.name == skill_name] or sorted(
         (p for p in dirs if p.name.startswith(prefix) and len(p.name) - len(prefix) == 14
          and p.name[len(prefix):].isdigit()), reverse=True) or [
-        p for p in dirs if (p / "SKILL.md").is_file() and _read_skill_name(p / "SKILL.md", fallback=p.name) == skill_name]
+        p for p in dirs if (p / "SKILL.md").is_file() and read_skill_name(p / "SKILL.md", fallback=p.name) == skill_name]
     if not candidates:
         return False, f"skill '{skill_name}' not found in archive"
     if (dest := _skills_dir() / skill_name).exists():
@@ -708,7 +733,7 @@ def restore_skill(skill_name: str) -> tuple[bool, str]:
 
 
 def _match_skill_dir(skill_mds: Iterable[Path], skill_name: str) -> Optional[Path]:
-    return next((p.parent for p in skill_mds if _read_skill_name(p, fallback=p.parent.name) == skill_name), None)
+    return next((p.parent for p in skill_mds if read_skill_name(p, fallback=p.parent.name) == skill_name), None)
 
 
 def _find_skill_dir(skill_name: str) -> Optional[Path]:
@@ -757,7 +782,7 @@ def _external_skill_names() -> set:
             continue
         for skill_md in base.rglob("SKILL.md"):
             if not is_excluded_skill_path(skill_md):
-                names.add(_read_skill_name(skill_md, fallback=skill_md.parent.name))
+                names.add(read_skill_name(skill_md, fallback=skill_md.parent.name))
     return names
 
 
@@ -809,14 +834,14 @@ def set_rationale(
         "why": narrative,
     }
 
-    def _apply(rec: Dict[str, Any]) -> None:
+    def _apply(rec: dict[str, Any]) -> None:
         rec["rationale"] = block
         rec["rationale_generation"] = _non_negative_int(rec.get("patch_generation"))
 
     _mutate(skill_name, _apply)
 
 
-def rationale_decayed(record: Dict[str, Any], *, generations_gap: int = 1) -> bool:
+def rationale_decayed(record: dict[str, Any], *, generations_gap: int = 1) -> bool:
     """Whether a skill's rationale is missing or has decayed (#2629).
 
     Decay model (arXiv:2608.11095 "catastrophic remembering"): a rationale
@@ -844,7 +869,7 @@ def set_source_run_id(skill_name: str, run_id: str) -> None:
     """
     if not run_id:
         return
-    def _apply(rec: Dict[str, Any]) -> None:
+    def _apply(rec: dict[str, Any]) -> None:
         rec["source_run_id"] = run_id[:200]
     _mutate(skill_name, _apply)
 
@@ -866,7 +891,7 @@ def record_skill_outcome(skill_name: str, success: bool) -> None:
     ``consecutive_successes`` and promote at the configured threshold; a
     failure resets the counter and may demote.
     """
-    def _apply(rec: Dict[str, Any]) -> None:
+    def _apply(rec: dict[str, Any]) -> None:
         rec["use_count"] = int(rec.get("use_count") or 0) + 1
         rec["last_used_at"] = _now_iso()
         outcomes = rec.get("_recent_outcomes") or []
@@ -881,7 +906,7 @@ def record_skill_outcome(skill_name: str, success: bool) -> None:
     _mutate(skill_name, _apply)
 
 
-def _apply_trust_transition(rec: Dict[str, Any], success: bool) -> None:
+def _apply_trust_transition(rec: dict[str, Any], success: bool) -> None:
     """Mutate *rec* for provisional→trusted lifecycle (#2256)."""
     state = rec.get("trust_state", "trusted")
     if success:
@@ -944,7 +969,7 @@ def _default_invalidation_reason(state: str) -> str:
     }.get(state, f"transition:{state}")
 
 
-def _apply_validity_transition(rec: Dict[str, Any], new_state: str, reason: str) -> None:
+def _apply_validity_transition(rec: dict[str, Any], new_state: str, reason: str) -> None:
     """Close/reopen the record's validity window (#2700).
 
     Entering stale/archived closes the current window (invalidate, not
@@ -982,7 +1007,7 @@ def _apply_validity_transition(rec: Dict[str, Any], new_state: str, reason: str)
         rec["invalidation_reason"] = None
 
 
-def _stored_record(skill_name: str) -> Optional[Dict[str, Any]]:
+def _stored_record(skill_name: str) -> Optional[dict[str, Any]]:
     """The persisted sidecar record, or None when the skill has none.
 
     Unlike ``get_record`` this does NOT fabricate a fresh record for
@@ -993,7 +1018,7 @@ def _stored_record(skill_name: str) -> Optional[Dict[str, Any]]:
     return rec if isinstance(rec, dict) else None
 
 
-def skill_validity(skill_name: str) -> Dict[str, Any]:
+def skill_validity(skill_name: str) -> dict[str, Any]:
     """Current validity window for a skill (#2700).
 
     Legacy records created before validity tracking backfill
@@ -1012,7 +1037,7 @@ def skill_validity(skill_name: str) -> Dict[str, Any]:
     }
 
 
-def skill_validity_history(skill_name: str) -> List[Dict[str, Any]]:
+def skill_validity_history(skill_name: str) -> list[dict[str, Any]]:
     """Prior (closed) validity windows for a skill, oldest first (#2700).
 
     Answers "what did this skill look like before it was demoted or
@@ -1041,7 +1066,7 @@ def skill_state_at(skill_name: str, at_iso: str) -> str:
     at = _parse_iso_timestamp(at_iso)
     if at is None:
         return "unknown"
-    windows: List[Dict[str, Any]] = []
+    windows: list[dict[str, Any]] = []
     history = rec.get("validity_history")
     if isinstance(history, list):
         windows.extend(w for w in history if isinstance(w, dict))
@@ -1063,15 +1088,15 @@ def skill_state_at(skill_name: str, at_iso: str) -> str:
 # Names external plugins imported from this module before the Sep 2026 decomposition.
 # Internal code MUST NOT use these (scripts/check_compat_pointers.py fails CI if it does).
 # The whole block is removed by reverting the commit that added it.
-import tempfile  # noqa: F401,E402
-import os  # noqa: F401,E402
-import os  # noqa: F401,E402
-import tempfile  # noqa: F401,E402
+import tempfile
+import os
+import os
+import tempfile
 
 def _suppressed_file() -> Path:
     return _skills_dir() / ".curator_suppressed"
 
-def _write_suppressed_names(names: Set[str]) -> None:
+def _write_suppressed_names(names: set[str]) -> None:
     path = _suppressed_file()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1102,7 +1127,7 @@ def add_suppressed_name(skill_name: str) -> None:
         _write_suppressed_names(names)
 
 
-def agent_created_report() -> List[Dict[str, Any]]:
+def agent_created_report() -> list[dict[str, Any]]:
     """DEPRECATED — use :func:`curated_report` instead.
 
     Used to return everything :func:`curated_report` returns (including bundled

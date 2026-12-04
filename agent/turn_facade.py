@@ -223,4 +223,40 @@ class TurnFacadeMixin:
         """Final response string of one turn; ``stream_callback`` receives each text delta."""
         return self.run_conversation(message, stream_callback=stream_callback)["final_response"]
 
+    def _execute_tool_calls_coalesced(
+        self,
+        assistant_message,
+        messages: list,
+        effective_task_id: str,
+        api_call_count: int = 0,
+    ) -> Any:
+        """Execute deterministic multi-tool calls in a single CodeAct-style coalesced round-trip."""
+        from evolution.lib.tool_coalescer import ToolCallCoalescer
+        from model_tools import handle_function_call
+
+        def _handler(name, args):
+            return handle_function_call(name, args, effective_task_id)
+
+        coalesced_res = ToolCallCoalescer.coalesce_and_execute(
+            assistant_message.tool_calls, _handler
+        )
+        messages.extend(coalesced_res.to_tool_messages())
+        return coalesced_res
+
+    def coalesce_and_execute_tool_calls(
+        self,
+        tool_calls: list,
+        task_id: Optional[str] = None,
+    ) -> Any:
+        """Coalesce and execute tool calls in a single pass without extra LLM round-trips."""
+        from evolution.lib.tool_coalescer import ToolCallCoalescer
+        from model_tools import handle_function_call
+
+        eff_task_id = task_id or getattr(self, "session_id", "default")
+
+        def _handler(name, args):
+            return handle_function_call(name, args, eff_task_id)
+
+        return ToolCallCoalescer.coalesce_and_execute(tool_calls, _handler)
+
     _run_codex_app_server_turn = _forward("agent.codex_runtime", "run_codex_app_server_turn")

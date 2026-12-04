@@ -55,7 +55,7 @@ permissions:
 # ref as before.
 concurrency:
   group: ci-${{ inputs.release == true && github.run_id || (github.event_name == 'pull_request' && github.event.pull_request.number || github.ref) }}
-  cancel-in-progress: ${{ inputs.release != true && github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ inputs.release != true && (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/main')) }}
 
 jobs:
   # ─────────────────────────────────────────────────────────────────────
@@ -71,7 +71,9 @@ jobs:
   detect:
     name: Detect affected areas
     runs-on: ubuntu-latest
-    timeout-minutes: 1
+    # 1 minute is enough for an ordinary PR; a substrate migration lists ~8.7k
+    # changed files, and the classifier needs the headroom to paginate them.
+    timeout-minutes: 10
     outputs:
       python: ${{ steps.gate-lanes.outputs.python }}
       python_prod: ${{ steps.gate-lanes.outputs.python_prod }}
@@ -86,6 +88,7 @@ jobs:
       rust: ${{ steps.gate-lanes.outputs.rust }}
       remote_backends: ${{ steps.gate-lanes.outputs.remote_backends }}
       docker_meta: ${{ steps.gate-lanes.outputs.docker_meta }}
+      catalog: ${{ steps.gate-lanes.outputs.catalog }}
       e2e: ${{ steps.gate-lanes.outputs.e2e }}
       e2e_upgrade: ${{ steps.gate-lanes.outputs.e2e_upgrade }}
       e2e_desktop_core: ${{ steps.gate-lanes.outputs.e2e_desktop_core }}
@@ -196,6 +199,16 @@ jobs:
     # changes used to run the TypeScript matrix and nothing that compiles them.
     if: needs.detect.outputs.rust == 'true'
     uses: ./.github/workflows/rust-tests.yml
+    with:
+      commit: ${{ inputs.commit }}
+
+  catalog-tests:
+    name: Catalog tests
+    needs: detect
+    # A PR that changes only catalog entry data turns the Python lane off, so
+    # these tests are what keeps it honest; required whenever detect selects it.
+    if: needs.detect.outputs.catalog == 'true'
+    uses: ./.github/workflows/catalog-tests.yml
     with:
       commit: ${{ inputs.commit }}
 
@@ -417,6 +430,7 @@ jobs:
       - lint
       - js-tests
       - rust-tests
+      - catalog-tests
       - remote-backends
       - bootstrap-installer
       - e2e-desktop
@@ -461,9 +475,12 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
           RELEASE: ${{ inputs.release }}
+          RUN_OS_TESTS: ${{ inputs.release == true || inputs.release == 'true' || contains(github.event.pull_request.labels.*.name, 'run-os-tests') }}
         run: |
           args=()
           if [ "$RELEASE" = true ]; then args+=(--release); fi
+          # #3450 deliberately gates tests-os on non-release runs without `run-os-tests`.
+          if [ "$RUN_OS_TESTS" != true ]; then args+=(--allow-skipped tests-os); fi
           printf '%s' "$NEEDS" | python3 scripts/ci/required_results.py "${args[@]}"
 
   # ─────────────────────────────────────────────────────────────────────
@@ -502,8 +519,11 @@ jobs:
       - name: Collect timings and generate report
         env:
           GITHUB_TOKEN: ${{ github.token }}
+        # --own-job-last-step closes the gate at its own last step: the PR-only
+        # baseline restore runs before collection and is not gate time.
         run: |
           python3 scripts/ci/timings_report.py \
+            --own-job-last-step "Evaluate job results" \
             --baseline ci-timings-baseline.json \
             --output ci-timings-report.html \
             --json-out ci-timings.json \

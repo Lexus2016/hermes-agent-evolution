@@ -95,7 +95,7 @@ def _patch_targets() -> dict[str, list[str]]:
 def test_patch_targets_on_run_agent_exist() -> None:
     """Patching a name run_agent does not export fails before the test body — catch it here."""
     namespace = _module_namespace(RUN_AGENT)
-    assert KNOWN_EXPORTS <= namespace, "run_agent source scan found %d names, missing anchors" % len(namespace)
+    assert KNOWN_EXPORTS <= namespace, f"run_agent source scan found {len(namespace)} names, missing anchors"
 
     targets = _patch_targets()
     assert targets, "expected the agent tests to patch run_agent.*; scanner is broken"
@@ -106,7 +106,7 @@ def test_patch_targets_on_run_agent_exist() -> None:
         if name not in namespace
     }
     assert not missing, "tests patch run_agent attributes that do not exist: " + ", ".join(
-        "%s (%s)" % (name, ", ".join(files[:3])) for name, files in sorted(missing.items())
+        f"{name} ({', '.join(files[:3])})" for name, files in sorted(missing.items())
     )
 
 
@@ -127,5 +127,5 @@ def test_plugin_compat_imports_resolve() -> None:
                 continue
             for alias in node.names:
                 if not hasattr(module, alias.name):
-                    offenders.append("%s: %s" % (path.relative_to(ROOT), alias.name))
-    assert not offenders, "%s no longer exports: %s" % (PLUGIN_COMPAT, ", ".join(sorted(offenders)))
+                    offenders.append(f"{path.relative_to(ROOT)}: {alias.name}")
+    assert not offenders, f"{PLUGIN_COMPAT} no longer exports: {', '.join(sorted(offenders))}"

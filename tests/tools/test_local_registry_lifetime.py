@@ -205,14 +205,14 @@ _CASES = ["self_managing", "two_grace_windows", "zero_grace_retry", "parent_exit
           "escaped_natural_finish"]
 
 
-@pytest.mark.linux_only
+@pytest.mark.platforms("linux")
 @pytest.mark.live_system_guard_bypass
 @pytest.mark.parametrize("case", _CASES)
 def test_adopted_registry_lifetime_linux(tmp_path, monkeypatch, case):
     _contract(tmp_path, monkeypatch, case)
 
 
-@pytest.mark.macos_only
+@pytest.mark.platforms("macos")
 @pytest.mark.live_system_guard_bypass
 @pytest.mark.parametrize("case", _CASES)
 def test_adopted_registry_lifetime_macos(tmp_path, monkeypatch, case):

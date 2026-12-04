@@ -55,7 +55,7 @@ def _refused(cleanup, monkeypatch, caplog, entrypoint, reason):
     assert "synthetic private detail" not in caplog.text
 
 
-@pytest.mark.linux_only
+@pytest.mark.platforms("linux")
 @pytest.mark.parametrize("entrypoint", ["_kill_process", "_force_kill_process", "_kill_spawned_tree"])
 @pytest.mark.parametrize("reason", ["reused", "missing", "invalid", "different_pid", "different_group",
                                     "inaccessible", "unreadable"])
@@ -63,7 +63,7 @@ def test_unverified_handle_never_discovers_or_signals(cleanup, monkeypatch, capl
     _refused(cleanup, monkeypatch, caplog, entrypoint, reason)
 
 
-@pytest.mark.macos_only
+@pytest.mark.platforms("macos")
 @pytest.mark.parametrize("entrypoint", ["_kill_process", "_force_kill_process", "_kill_spawned_tree"])
 @pytest.mark.parametrize("reason", ["reused", "missing", "invalid", "different_pid", "different_group",
                                     "inaccessible", "unreadable"])
@@ -71,7 +71,7 @@ def test_unverified_handle_never_discovers_or_signals_macos(cleanup, monkeypatch
     _refused(cleanup, monkeypatch, caplog, entrypoint, reason)
 
 
-@pytest.mark.linux_only
+@pytest.mark.platforms("linux")
 @pytest.mark.parametrize("entrypoint", ["_kill_process", "_force_kill_process", "_kill_spawned_tree"])
 @pytest.mark.parametrize("tick_delta", [1, 100, 200])
 def test_linux_near_tick_reuse_never_discovers_or_signals(cleanup, monkeypatch, caplog, entrypoint, tick_delta):
@@ -175,19 +175,19 @@ _OWNED_CASES = ["normal", "force", "shared_group", "force_shared_group", "grace_
                 "permission_reuse", "snapshot_reuse", "spawn_reuse", "drift", "oserror"]
 
 
-@pytest.mark.linux_only
+@pytest.mark.platforms("linux")
 @pytest.mark.parametrize("scenario", _OWNED_CASES)
 def test_owned_cleanup_preserves_identity_across_paths(cleanup, monkeypatch, caplog, scenario):
     _owned(cleanup, monkeypatch, caplog, scenario)
 
 
-@pytest.mark.macos_only
+@pytest.mark.platforms("macos")
 @pytest.mark.parametrize("scenario", _OWNED_CASES)
 def test_owned_cleanup_preserves_identity_across_paths_macos(cleanup, monkeypatch, caplog, scenario):
     _owned(cleanup, monkeypatch, caplog, scenario)
 
 
-@pytest.mark.windows_only
+@pytest.mark.platforms("windows")
 def test_windows_cleanup_preserves_existing_dispatch(monkeypatch):
     inherited, windows_kill = MagicMock(), MagicMock()
     monkeypatch.setattr(local.BaseEnvironment, "_kill_spawned_tree", inherited)
@@ -201,7 +201,7 @@ def test_windows_cleanup_preserves_existing_dispatch(monkeypatch):
     assert windows_kill.call_args_list == [((proc,),), ((proc,),)]
 
 
-@pytest.mark.macos_only
+@pytest.mark.platforms("macos")
 @pytest.mark.live_system_guard_bypass
 @pytest.mark.parametrize("shared_group", [False, True])
 @pytest.mark.parametrize("entrypoint", ["_kill_process", "_force_kill_process"])

@@ -3,9 +3,22 @@
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 
-from evolution_metrics import compute_health, format_health  # noqa: E402
+from evolution_metrics import compute_health, format_health
+
+
+@pytest.fixture(autouse=True)
+def _isolated_evolution_dir(tmp_path, monkeypatch):
+    """These are unit tests of a pure aggregator.
+
+    ``compute_health`` probes the evolution dir for ``halt-state.txt`` and the
+    stage-gate ledger; without this the default path (``~/.hermes/evolution``)
+    is the developer's real state, which ``tests/home_io_guard.py`` refuses.
+    """
+    monkeypatch.setenv("EVOLUTION_PROFILE_DIR", str(tmp_path))
 
 
 def _rec(date, created=0, selected=0, rejected=0, merged=0):
@@ -200,9 +213,7 @@ class TestStageGateIntegration:
 
         evolution_dir.mkdir(parents=True, exist_ok=True)
         with open(evolution_dir / "stage_gate.jsonl", "w", encoding="utf-8") as fh:
-            for b in branches:
-                fh.write(
-                    json.dumps(
+            fh.writelines(json.dumps(
                         {
                             "branch": b,
                             "stage": stage,
@@ -212,8 +223,7 @@ class TestStageGateIntegration:
                             "retained_evidence": [],
                         }
                     )
-                    + "\n"
-                )
+                    + "\n" for b in branches)
 
     def test_healthy_gate_keeps_the_healthy_tail(self, tmp_path):
         d = tmp_path / "evolution"

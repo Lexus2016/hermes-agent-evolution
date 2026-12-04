@@ -46,7 +46,9 @@ def resolve_worker_tree(repo_root: Path | None = None) -> Path:
     development tree do not break cron worker dispatch before ownership acknowledgement.
     """
     if repo_root is None:
-        repo_root = Path(__file__).resolve().parent.parent
+        from hermes_cli._startup_fast import project_root_str
+
+        repo_root = Path(project_root_str())
 
     override = os.environ.get("HERMES_CRON_WORKER_TREE")
     if override:
@@ -173,7 +175,9 @@ def pin_hermes_tree_on_pythonpath(worker_env: dict, repo_root: Path) -> dict:
     existing = [e for e in worker_env.get("PYTHONPATH", "").split(os.pathsep) if e]
     dependency = _committed_dependency_site_packages(Path(root))
     if dependency is None and (Path(root) / ".complete").exists():
-        real_root = Path(__file__).resolve().parent.parent
+        from hermes_cli._startup_fast import project_root_str
+
+        real_root = Path(project_root_str())
         dependency = _committed_dependency_site_packages(real_root)
     pinned = [root, *([str(dependency)] if dependency is not None else [])]
     worker_env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys([*pinned, *existing]))

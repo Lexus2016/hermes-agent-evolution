@@ -9,17 +9,10 @@ and every root-to-area chain at 30k, so it loads whole on 128k+ models: long for
 
 ## Fork & PR Targeting (read before opening any PR)
 
-This repository is the fork **`Lexus2016/hermes-agent-evolution`**. `NousResearch/hermes-agent` is the read-only `upstream`. **All branches, pull requests, and merges stay on the `Lexus2016` fork — never open a PR against `NousResearch`.**
+This is **`Lexus2016/hermes-agent-evolution`** (`NousResearch/hermes-agent` is read-only `upstream`). **All branches and PRs stay on the `Lexus2016` fork — never PR `NousResearch`.**
 
-- The default `gh` repo for a clone must be pinned to the fork:
-  `gh repo set-default Lexus2016/hermes-agent-evolution` (persisted as
-  `remote.origin.gh-resolved` in `.git/config`). Re-run it in every fresh clone —
-  without it, `gh` resolves the default repo to the `NousResearch` upstream.
-- `gh pr create` defaults a fork's base to the upstream parent, so do **not**
-  rely on the interactive default. Target the fork explicitly:
-  `gh pr create --repo Lexus2016/hermes-agent-evolution --base main`, or create
-  it unambiguously via `gh api repos/Lexus2016/hermes-agent-evolution/pulls`
-  (`-f head=<branch> -f base=main`).
+- Pin the fork: `gh repo set-default Lexus2016/hermes-agent-evolution`.
+- Target the fork explicitly: `gh pr create --repo Lexus2016/hermes-agent-evolution --base main`.
 
 ## What Hermes Is
 
@@ -77,14 +70,16 @@ unreachable otherwise).
 `source ./activate` (fish: `activate.fish`, PowerShell: `activate.ps1`) provisions and activates the
 PM environment; pick an isolated `HERMES_HOME`/`HERMES_RUNTIME_DIR` first
 (`website/docs/reference/package-management.md#developer-workflow`). Tests need the separate test
-environment in `CONTRIBUTING.md`. **`python scripts/check`** runs every blocking lint check CI
-runs, with CI's pinned tools; `--install-hook pre-push` runs it on every push (re-run after
-pulling to refresh the hook). `# noqa` does not waive a ratchet finding:
-`# health: allow <RULE> -- <why>` does.
+environment in `CONTRIBUTING.md`. **`python scripts/check`** (`just check`) runs every blocking
+lint check CI runs, with CI's pinned tools; `--install-hook pre-push` runs it on every push (re-run
+after pulling to refresh the hook). `just` lists every developer command, and lefthook calls the
+same recipes. A recipe only calls a script or tool: a new command is a `scripts/` file plus a recipe.
+`# noqa` does not waive a ratchet finding: `# health: allow <RULE> -- <why>` does.
 
 ## Project Structure
 
-Counts shift constantly; the filesystem is canonical. Load-bearing entry points:
+Counts shift constantly; the filesystem is canonical. Load-bearing entry points (area folders:
+the Routing Table below):
 
 ```
 hermes-agent/
@@ -94,19 +89,8 @@ hermes-agent/
 ├── cli.py                # HermesCLI (REPL, slash dispatch) + hermes_cli/cli_*_mixin.py
 ├── hermes_state.py       # SessionDB facade; hermes_state_*.py siblings
 ├── hermes_constants.py   # get_hermes_home(), display_hermes_home() — profile-aware paths
-├── agent/                # turn loop phases, providers, memory, compression, prompt builder
-├── hermes_cli/           # CLI subcommands, setup, config, plugins loader, updater, web_routers/
-├── tools/                # Tool implementations (tools/registry.py) + environments/ backends
-├── gateway/              # run.py facade + run_*.py phases + session*.py + platforms/
-├── plugins/              # memory/, context_engine/, model-providers/, kanban/, image_gen/, ...
-├── skills/               # Built-in skills (by category)   optional-skills/: shipped, not active
-├── ui-tui/, tui_gateway/ # Ink terminal UI + its Python JSON-RPC backend (also serves Desktop)
-├── apps/desktop/         # Electron desktop app (+ apps/shared)   web/: dashboard SPA
-├── cron/                 # jobs.py + scheduler.py (+ scheduler_*.py)
-├── pm/, hermes_platform/ # dependency/environment manager; machine facts + executable lookup
 ├── scripts/              # check, run_tests.sh, code_health/, ci/
-├── website/              # Docusaurus docs (developer-guide/ holds the long-form area docs)
-└── tests/                # Pytest suite, mirrors the source tree
+└── website/              # Docusaurus docs (developer-guide/ holds the long-form area docs)
 ```
 
 **User state:** `~/.hermes/config.yaml` (settings), `.env` (secrets only), `logs/` (`hermes logs`);
@@ -152,6 +136,10 @@ Every former god file is a **facade** (public entry points + the names other pac
   roots, narrow hooks and colocated action modules, `interface` for props and shared shapes,
   table-driven dispatch over condition ladders; `src/app` routes, `src/store` atoms, `src/lib` pure
   helpers.
+- **Don't add core/plugin crossings:** core never imports a specific bundled plugin, and plugins
+  use only the published plugin API (`hermes_cli/data/plugin_api.json`, `ctx`). Existing crossings
+  are baselined; `scripts/boundary_lint.py` fails CI on new ones. Details: `plugins/AGENTS.md`
+  § Boundary lint.
 - **Commits and PRs:** rebase onto `main` before merging (a squash from a stale branch silently
   reverts newer fixes); 1–2 invariant tests per fix, proven red on the base.
 - **Tests:** always `scripts/run_tests.sh`, never bare `pytest`; behaviour contracts, never
@@ -168,7 +156,7 @@ Every former god file is a **facade** (public entry points + the names other pac
 | `gateway/` | `gateway/AGENTS.md` | adapters, message guards, streaming, notifications, token locks, § Profile scope |
 | `gateway/platforms/` new adapter | `gateway/platforms/ADDING_A_PLATFORM.md` | step-by-step adapter guide |
 | `tools/`, `toolsets.py`, `model_tools.py` | `tools/AGENTS.md` | adding tools, registry, toolsets, delegation, session-scoped surface tools |
-| `plugins/`, `hermes_cli/plugins*.py` | `plugins/AGENTS.md` | plugin kinds, native compat contract, in-tree policy |
+| `plugins/`, `hermes_cli/plugins*.py` | `plugins/AGENTS.md` | plugin kinds, native compat contract, in-tree policy, boundary lint |
 | `plugin-catalog/` | `plugin-catalog/README.md` | catalog admission rules (mirrored in the developer guide; keep identical) |
 | `tui_gateway/`, `ui-tui/` | `tui_gateway/AGENTS.md` | process model, JSON-RPC transport, slash flow |
 | `web/`, `hermes_cli/web_routers/` | `web/AGENTS.md` | dashboard embeds the real TUI |

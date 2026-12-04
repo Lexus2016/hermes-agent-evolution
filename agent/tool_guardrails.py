@@ -15,7 +15,8 @@ from dataclasses import asdict, dataclass, field, fields
 from typing import TYPE_CHECKING, Any, Mapping
 
 from utils import safe_json_loads
-from agent.tool_result_classification import file_mutation_result_landed, is_guardrail_refusal
+from agent.tool_result_classification import (
+    shape_failure_error, file_mutation_result_landed, has_failure_marker, is_guardrail_refusal, is_rate_limited)
 
 if TYPE_CHECKING:  # avoid a circular import; policy_interceptors imports this module
     from agent.policy_interceptors import PolicyInterceptorRegistry
@@ -245,7 +246,7 @@ class LoopCapConfig:
     max_subagents: int = _DEFAULT_MAX_SUBAGENTS_PER_TURN
 
     @classmethod
-    def from_mapping(cls, data: Mapping[str, Any] | None) -> "LoopCapConfig":
+    def from_mapping(cls, data: Mapping[str, Any] | None) -> LoopCapConfig:
         """Build config from the ``tool_loop_guardrails.loop_caps`` section."""
         if not isinstance(data, Mapping):
             return cls()
@@ -335,7 +336,7 @@ class ToolCallGuardrailConfig:
         default_factory=lambda: IDEMPOTENT_TOOL_NAMES
     )
     mutating_tools: frozenset[str] = field(default_factory=lambda: MUTATING_TOOL_NAMES)
-    loop_caps: "LoopCapConfig" = field(default_factory=lambda: LoopCapConfig())
+    loop_caps: LoopCapConfig = field(default_factory=lambda: LoopCapConfig())
 
     @classmethod
     def from_mapping(
@@ -542,29 +543,23 @@ def classify_tool_failure(tool_name: str, result: str | None) -> tuple[bool, str
                     return True, " [error]"
         return False, ""
 
-    if tool_name == "memory":
-        data = safe_json_loads(result)
-        if isinstance(data, dict):
-            if data.get("success") is False and "exceed the limit" in data.get(
-                "error", ""
-            ):
-                return True, " [full]"
-
     # #1188 — mirror the bot_detection_warning check from _detect_tool_failure
     # so the fallback classifier never disagrees with the production path.
     data = safe_json_loads(result)
-    if (
-        isinstance(data, dict)
-        and data.get("success") is True
-        and isinstance(data.get("bot_detection_warning"), str)
-    ):
-        return True, " [bot detection]"
-
-    lower = result[:500].lower()
-    if '"error"' in lower or '"failed"' in lower or result.startswith("Error"):
-        return True, " [error]"
-
-    return False, ""
+    if isinstance(data, dict):
+        if (
+            data.get("success") is True
+            and isinstance(data.get("bot_detection_warning"), str)
+        ):
+            return True, " [bot detection]"
+        failed = data.get("success") is False
+        if tool_name == "memory" and failed and "exceed the limit" in data.get("error", ""):
+            return True, " [full]"
+        # Same rule as _detect_tool_failure: a JSON object is judged by its top-level
+        # shape, never by a substring scan of its nested content.
+        err = data.get("error") or data.get("message")
+        return (True, " [error]") if (err and (failed or "error" in data)) or shape_failure_error(data) else (False, "")
+    return (True, " [error]") if has_failure_marker(result) else (False, "")
 
 
 # Guardrail verdict text injected into the conversation, keyed by decision code.
@@ -642,8 +637,8 @@ class ToolCallGuardrailController:
     def __init__(
         self,
         config: ToolCallGuardrailConfig | None = None,
-        policy_registry: "PolicyInterceptorRegistry | None" = None,
-        recheck_controller: "RecheckController | None" = None,
+        policy_registry: PolicyInterceptorRegistry | None = None,
+        recheck_controller: RecheckController | None = None,
     ):
         self.config = config or ToolCallGuardrailConfig()
         self.policy_registry = policy_registry
@@ -912,6 +907,36 @@ class ToolCallGuardrailController:
 
         return ToolGuardrailDecision(tool_name=tool_name, signature=signature)
 
+    def _check_browser_failure_cap(
+        self,
+        tool_name: str,
+        signature: ToolCallSignature,
+        effective_streak: int,
+    ) -> ToolGuardrailDecision | None:
+        if (
+            self.config.browser_failure_cap < 1
+            or not _is_browser_tool(tool_name)
+            or effective_streak < self.config.browser_failure_cap
+        ):
+            return None
+        self._session_hard_stopped.add(tool_name)
+        decision = ToolGuardrailDecision(
+            action="halt",
+            code="browser_tool_failure_cap",
+            message=(
+                f"Stopped {tool_name}: it failed {effective_streak} times, "
+                f"reaching the browser retry cap ({self.config.browser_failure_cap}). "
+                "Browser retries are expensive and this failure is deterministic — "
+                "stop re-driving the browser and use the fallback."
+            ),
+            tool_name=tool_name,
+            count=effective_streak,
+            signature=signature,
+            fallback_directive=_fallback_directive_for(tool_name),
+        )
+        self._halt_decision = decision
+        return decision
+
     def after_call(
         self,
         tool_name: str,
@@ -942,8 +967,14 @@ class ToolCallGuardrailController:
             # the retry is a new experiment: restart the exact-args streak.
             if self._progress_since_failure.pop(signature, False):
                 self._exact_failure_counts.pop(signature, None)
-            exact_count = self._exact_failure_counts.get(signature, 0) + 1
-            self._exact_failure_counts[signature] = exact_count
+            # A throttled call retried after its cooldown is the correct move, not a replay:
+            # keep it out of the exact-args streak and never give it that streak's "stop retrying
+            # unchanged" warning, even after earlier ordinary failures with the same args.
+            # It still counts per tool below, so same_tool_failure_halt bounds a dead endpoint.
+            throttled = is_rate_limited(result)
+            exact_count = self._exact_failure_counts.get(signature, 0)
+            if not throttled:
+                exact_count = self._exact_failure_counts[signature] = exact_count + 1
             self._no_progress.pop(signature, None)
 
             same_count = self._same_tool_failure_counts.get(tool_name, 0) + 1
@@ -975,30 +1006,8 @@ class ToolCallGuardrailController:
             # even in the default hard-stop-off mode. This mirrors the per-URL
             # cap in ``tools/browser_navigate_fallback`` and does NOT change the
             # generic hard_stop circuit breaker for native tools below.
-            if (
-                self.config.browser_failure_cap >= 1
-                and _is_browser_tool(tool_name)
-                and effective_streak >= self.config.browser_failure_cap
-            ):
-                # #1826 — session-hard-stop browser tools too so they don't
-                # recur after interspersed successes on a different page.
-                self._session_hard_stopped.add(tool_name)
-                decision = ToolGuardrailDecision(
-                    action="halt",
-                    code="browser_tool_failure_cap",
-                    message=(
-                        f"Stopped {tool_name}: it failed {effective_streak} times, "
-                        f"reaching the browser retry cap ({self.config.browser_failure_cap}). "
-                        "Browser retries are expensive and this failure is deterministic — "
-                        "stop re-driving the browser and use the fallback."
-                    ),
-                    tool_name=tool_name,
-                    count=effective_streak,
-                    signature=signature,
-                    fallback_directive=_fallback_directive_for(tool_name),
-                )
-                self._halt_decision = decision
-                return decision
+            if browser_halt := self._check_browser_failure_cap(tool_name, signature, effective_streak):
+                return browser_halt
 
             # #974/#969/#970 — terminal, execute_code, and read_file are the
             # system's largest failure sources. Their retry spirals persist
@@ -1060,6 +1069,7 @@ class ToolCallGuardrailController:
 
             if (
                 self.config.warnings_enabled
+                and not throttled
                 and exact_count >= self.config.exact_failure_warn_after
             ):
                 return ToolGuardrailDecision(
@@ -1094,6 +1104,15 @@ class ToolCallGuardrailController:
                 tool_name=tool_name, count=exact_count, signature=signature
             )
 
+        return self._record_success_after_call(tool_name, signature, result)
+
+    def _record_success_after_call(
+        self,
+        tool_name: str,
+        signature: ToolCallSignature,
+        result: str | None,
+    ) -> ToolGuardrailDecision:
+        """Update failure-decay, mutation-progress, and idempotent-repeat state on success."""
         self._exact_failure_counts.pop(signature, None)
         self._same_tool_failure_counts.pop(tool_name, None)
         # #1188 — decay (decrement) the cross-turn streak instead of clearing
@@ -1233,7 +1252,7 @@ class ToolCallGuardrailController:
         *,
         tool_call_id: str = "",
         failed: bool = False,
-    ) -> "IdenticalCallObservation":
+    ) -> IdenticalCallObservation:
         """Track consecutive identical calls; return notice + dedupe stub info.
 
         Two independent outputs from the same consecutive-streak tracker:

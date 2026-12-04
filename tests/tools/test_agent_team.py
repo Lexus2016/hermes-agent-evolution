@@ -279,7 +279,7 @@ def test_team_tools_hidden_without_identity(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     clear_thread_identity()
 
-    import tools.agent_team_tools  # noqa: F401  ensure registered
+    import tools.agent_team_tools
     from tools.registry import invalidate_check_fn_cache, registry
     from toolsets import resolve_toolset
 
@@ -294,7 +294,7 @@ def test_team_tools_visible_with_env(monkeypatch, tmp_path):
     monkeypatch.setenv(TEAM_ID_ENV, "teamA")
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
 
-    import tools.agent_team_tools  # noqa: F401
+    import tools.agent_team_tools
     from tools.registry import invalidate_check_fn_cache, registry
     from toolsets import resolve_toolset
 
@@ -390,7 +390,7 @@ def test_team_task_bad_status_filter(monkeypatch, tmp_path):
 
     out = json.loads(team_task("list", status="bogus"))
     assert "error" in out
-    assert sorted(TASK_STATUSES)[0] in out["error"] or "bogus" in out["error"]
+    assert min(TASK_STATUSES) in out["error"] or "bogus" in out["error"]
 
 
 # ---------------------------------------------------------------------------
