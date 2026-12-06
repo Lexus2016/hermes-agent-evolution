@@ -1076,7 +1076,9 @@ def _leader_is_ours(pgid, expected_start) -> bool:
     exact equality made the guard refuse to kill live, legitimately-owned groups.
     When no baseline was captured, or the current reading is unreadable, keep the
     legacy best-effort behaviour rather than refusing to kill: only a LIVE leader with
-    a different start time proves recycling."""
+    a different start time proves recycling. The unverified case this function cannot
+    see — a cached group number whose leader is already gone — is refused by the
+    caller (_kill_process_group_posix) before it reaches here."""
     if pgid is None:
         return False
     if expected_start is None:
@@ -1103,19 +1105,34 @@ def _kill_process_group_posix(proc) -> None:
     init — and we wait on the group, not the wrapper, which can exit before
     grandchildren under load. POSIX-only (_IS_WINDOWS handled by the caller).
     PID-reuse guard (#43044): the group is only signalled while its leader's start
-    time still matches the spawn-time baseline — a recycled PGID is never killed."""
+    time still matches the spawn-time baseline — a recycled PGID is never killed. A
+    cached group number that is not the leader's own PID is refused outright once the
+    leader has exited and no baseline was captured: without either, the number cannot
+    be attributed to the group we spawned."""
     expected_start = getattr(proc, "_hermes_pgid_start", None)
+    leader_gone = False
     try:
         pgid = os.getpgid(proc.pid)
     except ProcessLookupError:
+        leader_gone = True
         if (pgid := getattr(proc, "_hermes_pgid", None)) is None:
             raise
-    if not _leader_is_ours(pgid, expected_start):
+    # A cached group number the live lookup could not confirm is refused exactly like a
+    # recycled one when it is not even the leader's own PID: our setsid/session spawn makes the
+    # group the leader's pid by construction, so any other number in that attribute is stale and
+    # unattributable (#43044). Without a baseline, a cached number equal to the leader's pid stays
+    # the documented legacy best-effort: the kernel keeps a PGID allocated while any member lives.
+    unverified = leader_gone and expected_start is None and pgid != proc.pid
+    if unverified or not _leader_is_ours(pgid, expected_start):
         # Leader exited and its PID/PGID may have been recycled onto an unrelated
         # process group; signalling the stale number is unsafe. Bail out — a rare
         # orphaned grandchild may leak, which is strictly preferable to killing a
         # stranger. Sweep the snapshotted descendants by PID (identity-checked)
         # so we still reach escapees that are verifiably ours.
+        if unverified:
+            logger.warning(
+                "Local process cleanup incomplete: process group %s outlived its leader and "
+                "has no identity baseline; refusing to signal a cached PGID", pgid)
         descendants = []
         try:
             import psutil
