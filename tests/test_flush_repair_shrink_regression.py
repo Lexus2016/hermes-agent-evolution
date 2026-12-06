@@ -22,6 +22,7 @@ import types
 
 from hermes_state import SessionDB
 from run_agent import AIAgent
+from agent.agent_init_session import stand_in_interface
 from agent.agent_runtime_helpers import repair_message_sequence
 
 
@@ -29,6 +30,9 @@ def _make_flusher(db, session_id):
     """A minimal stand-in exposing the real flush method against a real DB."""
     stub = types.SimpleNamespace(
         _session_db=db,
+        # The storage handle a writable hermes_state.SessionDB forwards to: the same one an agent is
+        # built with, so the flush writes through the interface instead of the SessionDB stand-in.
+        persistence=stand_in_interface(db),
         _session_db_created=True,
         _last_flushed_db_idx=0,
         _history_repaired_count=0,
