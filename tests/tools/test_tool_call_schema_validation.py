@@ -10,7 +10,7 @@ _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from tools.tool_search_validation import validate_deferred_call_args
+from tools.deferral import validate_deferred_call_args
 
 
 def _schema(properties: dict, required: list | None = None) -> dict:
@@ -72,7 +72,7 @@ class TestValidateDeferredCallArgs:
 class TestModelToolsDispatch:
     def test_wrong_type_returns_error_json(self, monkeypatch):
         from model_tools import handle_function_call
-        from tools import tool_search as ts
+        from tools import deferral as ts
         from tools.registry import registry
 
         tn = "__test_dummy_for_schema_validation"
@@ -86,8 +86,12 @@ class TestModelToolsDispatch:
             def __init__(self):
                 self.name, self.schema, self.check_fn = tn, schema, (lambda *a, **k: True)
                 self.toolset, self.emoji, self.max_result_size_chars = "test", "", None
+                self.handler = lambda *a, **k: ""
+                self.dynamic_schema_overrides = None
+                self.compat_args = frozenset()
+                self.self_checked_args = frozenset()
 
-        monkeypatch.setattr(registry, "get_entry", lambda n: _E() if n == tn else None)
+        monkeypatch.setattr(registry, "get_entry", lambda n, scope=None: _E() if n == tn else None)
         monkeypatch.setattr(registry, "get_schema", lambda n: schema if n == tn else None)
         monkeypatch.setattr(ts, "is_deferrable_tool_name", lambda n, config=None: n == tn)
         monkeypatch.setattr(ts, "scoped_deferrable_names", lambda td: frozenset({tn}))

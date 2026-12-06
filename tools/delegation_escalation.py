@@ -188,7 +188,7 @@ class EscalationRun:
 
 
 def run_with_escalation(runner, task_index, goal, child=None, parent_agent=None, **kwargs):
-    from tools.delegate_tool import _load_config
+    from agent.subagents.config import _load_config
     run = EscalationRun(child, goal, _load_config().get("escalation", {}))
     if child is not None:
         child._delegation_escalation = run

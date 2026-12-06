@@ -126,8 +126,10 @@ async def test_send_without_a_refusal_reports_no_partial(telegram_adapter):
 @pytest.mark.asyncio
 async def test_send_retry_resends_only_the_undelivered_tail(telegram_adapter, monkeypatch):
     """_send_with_retry must not re-send a head the platform already accepted."""
+    import asyncio
     from gateway.platforms import base
     import plugins.platforms.telegram.adapter as tg
+    import plugins.platforms.telegram.telegram_flood_cooldown as tg_flood
 
     # Faking the retry sleep means faking the clock with it: the refusal arms a per-chat flood
     # cooldown for exactly ``wait`` seconds, and _send_with_retry sleeps ``wait`` + jitter, so in
@@ -135,6 +137,16 @@ async def test_send_retry_resends_only_the_undelivered_tail(telegram_adapter, mo
     # have the retry gated by the penalty it just waited out.
     clock = _FakeClock()
     monkeypatch.setattr(tg, "time", clock)
+    real_loop = asyncio.get_running_loop()
+
+    class _LoopClock:
+        def time(self):
+            return clock.monotonic()
+
+        def __getattr__(self, name):
+            return getattr(real_loop, name)
+
+    monkeypatch.setattr(tg_flood.asyncio, "get_running_loop", lambda: _LoopClock())
 
     async def _sleep(seconds, *_args, **_kwargs):
         clock.advance(seconds)

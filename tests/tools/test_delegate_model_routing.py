@@ -9,28 +9,28 @@ routing error must never break delegation.
 
 import pytest
 
-from tools.delegate_tool import _route_subagent_model
+from agent.subagents.spawn import _route_subagent_model
 from tools.model_routing_table import RoutingTable
 
 
 class TestRouteSubagentModel:
     def test_disabled_returns_none(self, monkeypatch):
         monkeypatch.setattr(
-            "tools.delegate_tool._load_config",
+            "agent.subagents.config._load_config",
             lambda: {"routing": {"enabled": False}},
         )
         assert _route_subagent_model("write a poem", None, 0) is None
 
     def test_enabled_no_models_returns_none(self, monkeypatch):
         monkeypatch.setattr(
-            "tools.delegate_tool._load_config",
+            "agent.subagents.config._load_config",
             lambda: {"routing": {"enabled": True, "models": []}},
         )
         assert _route_subagent_model("write a poem", None, 0) is None
 
     def test_enabled_routes_to_model(self, monkeypatch):
         monkeypatch.setattr(
-            "tools.delegate_tool._load_config",
+            "agent.subagents.config._load_config",
             lambda: {"routing": {"enabled": True, "models": ["model-a", "model-b"]}},
         )
         routed = _route_subagent_model("write a poem", None, 0)
@@ -40,12 +40,12 @@ class TestRouteSubagentModel:
         def boom():
             raise RuntimeError("config load failed")
 
-        monkeypatch.setattr("tools.delegate_tool._load_config", boom)
+        monkeypatch.setattr("agent.subagents.config._load_config", boom)
         # A routing failure must never break delegation — returns None.
         assert _route_subagent_model("write a poem", None, 0) is None
 
     def test_fail_open_on_missing_routing_key(self, monkeypatch):
-        monkeypatch.setattr("tools.delegate_tool._load_config", dict)
+        monkeypatch.setattr("agent.subagents.config._load_config", dict)
         assert _route_subagent_model("write a poem", None, 0) is None
 
 
@@ -55,7 +55,7 @@ class TestRouteSubagentModelPersistedTable:
 
     def _enable_routing(self, monkeypatch):
         monkeypatch.setattr(
-            "tools.delegate_tool._load_config",
+            "agent.subagents.config._load_config",
             lambda: {"routing": {"enabled": True, "models": ["cfg-a", "cfg-b"]}},
         )
 

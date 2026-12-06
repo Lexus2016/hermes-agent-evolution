@@ -294,7 +294,6 @@ def _normalize_type_array(value: list, out: dict) -> None:
         out.setdefault("nullable", True)
 
 
-
 _ARRAY_KEYWORDS = frozenset({
     "items",
     "prefixItems",
@@ -306,6 +305,8 @@ _ARRAY_KEYWORDS = frozenset({
     "minContains",
     "maxContains",
 })
+
+normalize_type_array = _normalize_type_array
 
 
 def _sanitize_node(node: Any, path: str) -> Any:

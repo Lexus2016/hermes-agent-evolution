@@ -9,7 +9,7 @@ Verifies that:
 
 from types import SimpleNamespace
 
-from tools.delegate_tool import (
+from agent.subagents.spawn import (
     _goal_hard_requires_terminal,
     _goal_needs_terminal,
     _strip_blocked_tools,
@@ -100,7 +100,7 @@ class TestAutoAddTerminalLogic:
 
     def test_auto_add_when_parent_has_terminal(self):
         """Goal needs shell, child lacks terminal, parent has it → add."""
-        from tools.delegate_tool import _expand_parent_toolsets
+        from agent.subagents.spawn import _expand_parent_toolsets
 
         parent_toolsets = {"terminal", "file", "web"}
         child_toolsets = _strip_blocked_tools(["file", "web"])
@@ -111,7 +111,7 @@ class TestAutoAddTerminalLogic:
 
     def test_no_auto_add_when_parent_lacks_terminal(self):
         """Goal needs shell, parent also lacks terminal → no widening."""
-        from tools.delegate_tool import _expand_parent_toolsets
+        from agent.subagents.spawn import _expand_parent_toolsets
 
         parent_toolsets = {"file", "web"}
         _strip_blocked_tools(["file", "web"])
@@ -164,7 +164,7 @@ class TestSoftVerbTerminalGate:
         return SimpleNamespace(enabled_toolsets=toolsets)
 
     def test_soft_verb_file_goal_proceeds_without_terminal(self):
-        from tools.delegate_tool import _child_blocked_no_terminal
+        from agent.subagents.spawn import _child_blocked_no_terminal
 
         for goal in [
             "check the analysis JSON in ~/.hermes/evolution and draft issues",
@@ -177,7 +177,7 @@ class TestSoftVerbTerminalGate:
             assert _child_blocked_no_terminal(0, goal, child) is None
 
     def test_hard_verb_without_terminal_still_blocked(self):
-        from tools.delegate_tool import _child_blocked_no_terminal
+        from agent.subagents.spawn import _child_blocked_no_terminal
 
         for goal in [
             "ssh into the host and check uptime",

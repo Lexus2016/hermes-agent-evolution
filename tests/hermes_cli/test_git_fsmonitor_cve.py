@@ -19,7 +19,7 @@ from hermes_cli._subprocess_compat import (
     bounded_git_probe,
     noninteractive_git_env,
 )
-from tools.subagent_worktree import _run_git
+from agent.subagents.worktree import _run_git
 from hermes_cli.worktree_ops import _worktree_is_dirty, _git_repo_root
 
 

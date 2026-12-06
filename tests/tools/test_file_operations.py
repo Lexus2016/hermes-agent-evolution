@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 from tests.tools.file_ops_fakes import READ_SENTINEL_RE, compound_read_output
-from tools.environments.local import _find_bash, LocalEnvironment
+from terminal_backends.local import _find_bash, LocalEnvironment
 from agent.file_safety import is_write_denied as _is_write_denied
 from tools.file_operations_common import LintResult, SearchMatch
 from tools.file_operations import (
@@ -480,7 +480,7 @@ class TestShellFileOpsHelpers:
     def test_escape_shell_arg_rewrites_windows_drive_paths_to_msys(self, monkeypatch, file_ops):
         # bash eats backslashes and MSYS mangles ``C:\...``; the Git Bash
         # ``/c/...`` form is the reliable one (reuses _windows_to_msys_path).
-        import tools.environments.local as local_mod
+        import terminal_backends.local as local_mod
 
         monkeypatch.setattr(local_mod, "_IS_WINDOWS", True)
         assert file_ops._escape_shell_arg(r"C:\Users\alice\notes.txt") == "'/c/Users/alice/notes.txt'"
@@ -488,7 +488,7 @@ class TestShellFileOpsHelpers:
         assert file_ops._escape_shell_arg("/tmp/foo") == "'/tmp/foo'"
 
     def test_escape_shell_arg_normalizes_mixed_msys_paths(self, monkeypatch, file_ops):
-        import tools.environments.local as local_mod
+        import terminal_backends.local as local_mod
 
         monkeypatch.setattr(local_mod, "_IS_WINDOWS", True)
         mixed = r"/c/Users/Alexander\Documents\NewTEST\readme.txt"
@@ -954,7 +954,7 @@ class TestPatchReplacePostWriteVerification:
 
         def side_effect(command, **kwargs):
             # the byte-exact read (base64 over the transport) — both the initial read and the verify read
-            if "base64 < " in command:
+            if "base64" in command and "wc -c <" in command:
                 for path, contents in file_contents.items():
                     if path in command:
                         return {"output": _fenced_base64_reply(command, contents.encode()),
@@ -1021,7 +1021,7 @@ class TestPatchReplacePostWriteVerification:
             if stdin_data is not None:  # write (atomic temp-file + mv script)
                 state["content"] = stdin_data
                 return {"output": "", "returncode": 0}
-            if "base64 < " in command:  # byte-exact read
+            if "base64" in command and "wc -c <" in command:  # byte-exact read
                 call_count["read"] += 1
                 # First read (initial fetch) succeeds; second read (verify) fails
                 if call_count["read"] == 1:

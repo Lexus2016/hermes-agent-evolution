@@ -271,7 +271,7 @@ def _iter_registered_tools() -> Iterator[tuple[str, str, str]]:
         return
 
     try:
-        import toolsets
+        from tools import toolsets
 
         static_map: dict[str, str] = {}
         for toolset in toolsets.TOOLSETS:

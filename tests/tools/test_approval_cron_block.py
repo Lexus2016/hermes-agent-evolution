@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import pytest
 
-from tools.approval import (
+from approval.gate import (
     _cron_blocked_result,
     _is_unattended_context,
     _is_subagent_context,
@@ -30,33 +30,33 @@ class TestIsUnattendedContext:
     def test_cron_session_is_unattended(self):
         """HERMES_CRON_SESSION=1 → always unattended."""
         with patch(
-            "tools.approval.env_var_enabled",
+            "approval.gate.env_var_enabled",
             side_effect=lambda v: v == "HERMES_CRON_SESSION",
         ):
-            with patch("tools.approval._is_subagent_context", return_value=False):
+            with patch("approval.gate._is_subagent_context", return_value=False):
                 assert _is_unattended_context() is True
 
     def test_interactive_cli_not_unattended(self):
         """Interactive CLI with no cron/subagent → not unattended."""
-        with patch("tools.approval.env_var_enabled", return_value=False):
-            with patch("tools.approval._is_interactive_cli", return_value=True):
+        with patch("approval.gate.env_var_enabled", return_value=False):
+            with patch("approval.gate._is_interactive_cli", return_value=True):
                 with patch(
-                    "tools.approval._is_gateway_approval_context", return_value=False
+                    "approval.gate._is_gateway_approval_context", return_value=False
                 ):
                     with patch(
-                        "tools.approval._is_subagent_context", return_value=False
+                        "approval.gate._is_subagent_context", return_value=False
                     ):
                         assert _is_unattended_context() is False
 
     def test_gateway_not_unattended(self):
         """Gateway session → not unattended."""
-        with patch("tools.approval.env_var_enabled", return_value=False):
-            with patch("tools.approval._is_interactive_cli", return_value=False):
+        with patch("approval.gate.env_var_enabled", return_value=False):
+            with patch("approval.gate._is_interactive_cli", return_value=False):
                 with patch(
-                    "tools.approval._is_gateway_approval_context", return_value=True
+                    "approval.gate._is_gateway_approval_context", return_value=True
                 ):
                     with patch(
-                        "tools.approval._is_subagent_context", return_value=False
+                        "approval.gate._is_subagent_context", return_value=False
                     ):
                         assert _is_unattended_context() is False
 
@@ -69,20 +69,20 @@ class TestIsUnattendedContext:
         breaking tests. Absent a positive cron/subagent signal, we return
         False so callers fall back to pending_approval.
         """
-        with patch("tools.approval.env_var_enabled", return_value=False):
-            with patch("tools.approval._is_interactive_cli", return_value=False):
+        with patch("approval.gate.env_var_enabled", return_value=False):
+            with patch("approval.gate._is_interactive_cli", return_value=False):
                 with patch(
-                    "tools.approval._is_gateway_approval_context", return_value=False
+                    "approval.gate._is_gateway_approval_context", return_value=False
                 ):
                     with patch(
-                        "tools.approval._is_subagent_context", return_value=False
+                        "approval.gate._is_subagent_context", return_value=False
                     ):
                         assert _is_unattended_context() is False
 
     def test_subagent_context_is_unattended(self):
         """Subagent contextvar set → unattended (the real subagent path)."""
-        with patch("tools.approval.env_var_enabled", return_value=False):
-            with patch("tools.approval._is_subagent_context", return_value=True):
+        with patch("approval.gate.env_var_enabled", return_value=False):
+            with patch("approval.gate._is_subagent_context", return_value=True):
                 assert _is_unattended_context() is True
 
 
@@ -91,9 +91,9 @@ class TestIsSubagentContext:
 
     def test_default_not_subagent(self):
         """No contextvar / env var set → not a subagent."""
-        with patch("tools.approval._hermes_subagent_ctx") as ctx_mock:
+        with patch("approval.gate._hermes_subagent_ctx") as ctx_mock:
             ctx_mock.get.return_value = None
-            with patch("tools.approval.env_var_enabled", return_value=False):
+            with patch("approval.gate.env_var_enabled", return_value=False):
                 assert _is_subagent_context() is False
 
     def test_contextvar_set_is_subagent(self):
@@ -102,17 +102,17 @@ class TestIsSubagentContext:
         try:
             assert _is_subagent_context() is True
         finally:
-            from tools.approval import _hermes_subagent_ctx
+            from approval.gate import _hermes_subagent_ctx
 
             _hermes_subagent_ctx.reset(token)
 
     def test_contextvar_reset_clears_subagent(self):
         """Resetting the token restores the prior (non-subagent) state."""
         token = set_hermes_subagent_context(True)
-        from tools.approval import _hermes_subagent_ctx
+        from approval.gate import _hermes_subagent_ctx
 
         _hermes_subagent_ctx.reset(token)
-        with patch("tools.approval.env_var_enabled", return_value=False):
+        with patch("approval.gate.env_var_enabled", return_value=False):
             assert _is_subagent_context() is False
 
 

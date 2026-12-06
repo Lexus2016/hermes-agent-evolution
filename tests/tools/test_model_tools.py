@@ -6,12 +6,15 @@ from unittest.mock import ANY, call, patch
 import pytest
 
 
-from model_tools import (
+from tools.calls import (
     handle_function_call,
+    _AGENT_LOOP_TOOLS,
+)
+from tools.schemas import (
     get_all_tool_names,
     get_toolset_for_tool,
-    TOOL_TO_TOOLSET_MAP,
-    _AGENT_LOOP_TOOLS,
+)
+from tools.toolsets import (
     _LEGACY_TOOLSET_MAP,
 )
 
@@ -83,7 +86,7 @@ class TestHandleFunctionCall:
 
     def test_tool_hooks_receive_session_and_tool_call_ids(self):
         with (
-            patch("model_tools.registry.dispatch", return_value='{"ok":true}'),
+            patch("tools.calls.registry.dispatch", return_value='{"ok":true}'),
             patch("hermes_cli.plugins.has_hook", return_value=True),
             patch("hermes_cli.plugins.invoke_hook") as mock_invoke_hook,
         ):
@@ -151,7 +154,7 @@ class TestHandleFunctionCall:
         ``duration_ms`` to its PostToolUse hook inputs.
         """
         with (
-            patch("model_tools.registry.dispatch", return_value='{"ok":true}'),
+            patch("tools.calls.registry.dispatch", return_value='{"ok":true}'),
             patch("hermes_cli.plugins.has_hook", return_value=True),
             patch("hermes_cli.plugins.invoke_hook") as mock_invoke_hook,
         ):
@@ -175,7 +178,7 @@ class TestHandleFunctionCall:
     def test_terminal_nonzero_exit_is_reported_as_error(self):
         result = json.dumps({"output": "", "exit_code": 1, "error": None})
         with (
-            patch("model_tools.registry.dispatch", return_value=result),
+            patch("tools.calls.registry.dispatch", return_value=result),
             patch("hermes_cli.plugins.has_hook", return_value=True),
             patch("hermes_cli.plugins.invoke_hook") as mock_invoke_hook,
         ):
@@ -223,7 +226,7 @@ class TestHandleFunctionCall:
             lambda hook_name, **kwargs: hook_calls.append((hook_name, kwargs)) or [],
         )
         monkeypatch.setattr("hermes_cli.plugins.has_hook", lambda name: True)
-        monkeypatch.setattr("model_tools.registry.dispatch", fake_dispatch)
+        monkeypatch.setattr("tools.calls.registry.dispatch", fake_dispatch)
 
         result = json.loads(
             handle_function_call(
@@ -256,7 +259,7 @@ class TestHandleFunctionCall:
             lambda name, **kwargs: hook_calls.append((name, kwargs)) or [],
         )
         monkeypatch.setattr(
-            "model_tools.registry.dispatch",
+            "tools.calls.registry.dispatch",
             lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("boom")),
         )
 
@@ -292,7 +295,7 @@ class TestHandleFunctionCall:
             lambda *_args, **_kwargs: json.dumps({"error": "Edit approval denied"}),
         )
         monkeypatch.setattr(
-            "model_tools.registry.dispatch",
+            "tools.calls.registry.dispatch",
             lambda *_args, **_kwargs: (_ for _ in ()).throw(
                 AssertionError("denied edit must not dispatch")
             ),
@@ -346,7 +349,7 @@ class TestPreToolCallBlocking:
 
         monkeypatch.setattr("hermes_cli.plugins.invoke_hook", fake_invoke_hook)
         monkeypatch.setattr("hermes_cli.plugins.has_hook", lambda name: True)
-        monkeypatch.setattr("model_tools.registry.dispatch", fake_dispatch)
+        monkeypatch.setattr("tools.calls.registry.dispatch", fake_dispatch)
 
         result = json.loads(handle_function_call("read_file", {"path": "test.txt"}, task_id="t1"))
         assert result == {"error": "Blocked by policy"}
@@ -366,7 +369,7 @@ class TestPreToolCallBlocking:
             return []
 
         monkeypatch.setattr("hermes_cli.plugins.invoke_hook", fake_invoke_hook)
-        monkeypatch.setattr("model_tools.registry.dispatch",
+        monkeypatch.setattr("tools.calls.registry.dispatch",
                             lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not run")))
         monkeypatch.setattr("tools.file_tools_read_tracking.notify_other_tool_call",
                             lambda task_id: notifications.append(task_id))
@@ -387,7 +390,7 @@ class TestPreToolCallBlocking:
             return []
 
         monkeypatch.setattr("hermes_cli.plugins.invoke_hook", fake_invoke_hook)
-        monkeypatch.setattr("model_tools.registry.dispatch",
+        monkeypatch.setattr("tools.calls.registry.dispatch",
                             lambda *a, **kw: json.dumps({"ok": True}))
 
         result = json.loads(handle_function_call("read_file", {"path": "test.txt"}, task_id="t1"))
@@ -410,7 +413,7 @@ class TestPreToolCallBlocking:
 
         monkeypatch.setattr("hermes_cli.plugins.invoke_hook", fake_invoke_hook)
         monkeypatch.setattr("hermes_cli.plugins.has_hook", lambda name: True)
-        monkeypatch.setattr("model_tools.registry.dispatch",
+        monkeypatch.setattr("tools.calls.registry.dispatch",
                             lambda *a, **kw: json.dumps({"ok": True}))
 
         handle_function_call("web_search", {"q": "test"}, task_id="t1",
@@ -448,7 +451,7 @@ class TestPreToolCallBlocking:
             return []
 
         monkeypatch.setattr("hermes_cli.plugins.invoke_hook", fake_invoke_hook)
-        monkeypatch.setattr("model_tools.registry.dispatch",
+        monkeypatch.setattr("tools.calls.registry.dispatch",
                             lambda *a, **kw: json.dumps({"ok": True}))
 
         # Step 1: caller checks for a block directive (this fires pre_tool_call once).
@@ -491,7 +494,7 @@ class TestPreToolCallBlocking:
         )
         monkeypatch.setattr("hermes_cli.plugins.invoke_hook", fake_invoke_hook)
         monkeypatch.setattr("hermes_cli.plugins.has_hook", lambda name: True)
-        monkeypatch.setattr("model_tools.registry.dispatch", dispatch)
+        monkeypatch.setattr("tools.calls.registry.dispatch", dispatch)
 
         handle_function_call(
             "read_file",
@@ -527,7 +530,7 @@ class TestArgContractEnforcement:
             "hermes_cli.config.load_config", lambda *a, **k: {}, raising=False
         )
         monkeypatch.setattr(
-            "model_tools.registry.get_schema",
+            "tools.calls.registry.get_schema",
             lambda name: {
                 "parameters": {
                     "properties": {"path": {"type": "string"}},
@@ -539,7 +542,7 @@ class TestArgContractEnforcement:
         def fake_dispatch(*args, **kwargs):
             raise AssertionError("dispatch should not run when contract is violated")
 
-        monkeypatch.setattr("model_tools.registry.dispatch", fake_dispatch)
+        monkeypatch.setattr("tools.calls.registry.dispatch", fake_dispatch)
 
         result = json.loads(handle_function_call("read_file", {}, task_id="t1"))
         assert "error" in result
@@ -552,7 +555,7 @@ class TestArgContractEnforcement:
         pre-#1530 behavior for anyone who needs to opt out."""
         monkeypatch.setenv("HERMES_TOOL_ARG_CONTRACT", "0")
         monkeypatch.setattr(
-            "model_tools.registry.get_schema",
+            "tools.calls.registry.get_schema",
             lambda name: {
                 "parameters": {
                     "properties": {"path": {"type": "string"}},
@@ -561,7 +564,7 @@ class TestArgContractEnforcement:
             },
         )
         monkeypatch.setattr(
-            "model_tools.registry.dispatch", lambda *a, **kw: json.dumps({"ok": True})
+            "tools.calls.registry.dispatch", lambda *a, **kw: json.dumps({"ok": True})
         )
 
         result = json.loads(handle_function_call("read_file", {}, task_id="t1"))
@@ -570,7 +573,7 @@ class TestArgContractEnforcement:
     def test_enabled_blocks_missing_required_arg_before_dispatch(self, monkeypatch):
         monkeypatch.setenv("HERMES_TOOL_ARG_CONTRACT", "1")
         monkeypatch.setattr(
-            "model_tools.registry.get_schema",
+            "tools.calls.registry.get_schema",
             lambda name: {
                 "parameters": {
                     "properties": {"path": {"type": "string"}},
@@ -582,7 +585,7 @@ class TestArgContractEnforcement:
         def fake_dispatch(*args, **kwargs):
             raise AssertionError("dispatch should not run when contract is violated")
 
-        monkeypatch.setattr("model_tools.registry.dispatch", fake_dispatch)
+        monkeypatch.setattr("tools.calls.registry.dispatch", fake_dispatch)
 
         result = json.loads(handle_function_call("read_file", {}, task_id="t1"))
         assert "error" in result
@@ -591,7 +594,7 @@ class TestArgContractEnforcement:
     def test_enabled_blocks_invalid_enum_before_dispatch(self, monkeypatch):
         monkeypatch.setenv("HERMES_TOOL_ARG_CONTRACT", "1")
         monkeypatch.setattr(
-            "model_tools.registry.get_schema",
+            "tools.calls.registry.get_schema",
             lambda name: {
                 "parameters": {
                     "properties": {
@@ -606,7 +609,7 @@ class TestArgContractEnforcement:
         def fake_dispatch(*args, **kwargs):
             raise AssertionError("dispatch should not run when contract is violated")
 
-        monkeypatch.setattr("model_tools.registry.dispatch", fake_dispatch)
+        monkeypatch.setattr("tools.calls.registry.dispatch", fake_dispatch)
 
         result = json.loads(
             handle_function_call(
@@ -619,7 +622,7 @@ class TestArgContractEnforcement:
     def test_enabled_allows_conforming_call_through_to_dispatch(self, monkeypatch):
         monkeypatch.setenv("HERMES_TOOL_ARG_CONTRACT", "1")
         monkeypatch.setattr(
-            "model_tools.registry.get_schema",
+            "tools.calls.registry.get_schema",
             lambda name: {
                 "parameters": {
                     "properties": {"path": {"type": "string"}},
@@ -628,7 +631,7 @@ class TestArgContractEnforcement:
             },
         )
         monkeypatch.setattr(
-            "model_tools.registry.dispatch", lambda *a, **kw: json.dumps({"ok": True})
+            "tools.calls.registry.dispatch", lambda *a, **kw: json.dumps({"ok": True})
         )
 
         result = json.loads(
@@ -647,7 +650,7 @@ class TestArgContractEnforcement:
         monkeypatch.setattr("hermes_cli.plugins.invoke_hook", fake_invoke_hook)
         monkeypatch.setattr("hermes_cli.plugins.has_hook", lambda name: True)
         monkeypatch.setattr(
-            "model_tools.registry.get_schema",
+            "tools.calls.registry.get_schema",
             lambda name: {
                 "parameters": {
                     "properties": {"path": {"type": "string"}},
@@ -656,7 +659,7 @@ class TestArgContractEnforcement:
             },
         )
         monkeypatch.setattr(
-            "model_tools.registry.dispatch",
+            "tools.calls.registry.dispatch",
             lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not run")),
         )
 
@@ -671,9 +674,9 @@ class TestArgContractEnforcement:
         """A tool with no registered schema is out of scope for this check —
         it can't invent a stricter contract than none at all."""
         monkeypatch.setenv("HERMES_TOOL_ARG_CONTRACT", "1")
-        monkeypatch.setattr("model_tools.registry.get_schema", lambda name: None)
+        monkeypatch.setattr("tools.calls.registry.get_schema", lambda name: None)
         monkeypatch.setattr(
-            "model_tools.registry.dispatch", lambda *a, **kw: json.dumps({"ok": True})
+            "tools.calls.registry.dispatch", lambda *a, **kw: json.dumps({"ok": True})
         )
 
         result = json.loads(handle_function_call("read_file", {}, task_id="t1"))
@@ -700,10 +703,6 @@ class TestArgContractEnforcement:
     def test_get_toolset_for_unknown_tool(self):
         result = get_toolset_for_tool("totally_nonexistent_tool")
         assert result is None
-
-    def test_tool_to_toolset_map(self):
-        assert isinstance(TOOL_TO_TOOLSET_MAP, dict)
-        assert len(TOOL_TO_TOOLSET_MAP) > 0
 
 
 # =========================================================================
@@ -753,30 +752,30 @@ class TestDisabledToolsetsPlatformBundle:
     must not remove core tools from other enabled toolsets."""
 
     def test_disabling_platform_bundle_preserves_core_tools(self):
-        """Disabling hermes-feishu should not strip core tools from hermes-telegram."""
-        from model_tools import get_tool_definitions
+        """Disabling hermes-dingtalk should not strip core tools from hermes-telegram."""
+        from tools.schemas import get_tool_definitions
 
         tools_telegram = get_tool_definitions(
             enabled_toolsets=["hermes-telegram"],
             quiet_mode=True,
         )
-        tools_telegram_no_feishu = get_tool_definitions(
+        tools_telegram_no_dingtalk = get_tool_definitions(
             enabled_toolsets=["hermes-telegram"],
-            disabled_toolsets=["hermes-feishu"],
+            disabled_toolsets=["hermes-dingtalk"],
             quiet_mode=True,
         )
         names_telegram = {t["function"]["name"] for t in tools_telegram}
-        names_no_feishu = {t["function"]["name"] for t in tools_telegram_no_feishu}
+        names_no_dingtalk = {t["function"]["name"] for t in tools_telegram_no_dingtalk}
 
         # Disabling a *different* platform bundle must not remove any tools
-        assert names_telegram == names_no_feishu, (
-            f"Tools lost after disabling hermes-feishu: "
-            f"{names_telegram - names_no_feishu}"
+        assert names_telegram == names_no_dingtalk, (
+            f"Tools lost after disabling hermes-dingtalk: "
+            f"{names_telegram - names_no_dingtalk}"
         )
 
     def test_disabling_platform_bundle_removes_own_tools(self):
         """Disabling hermes-discord should remove discord-specific tools."""
-        from model_tools import get_tool_definitions
+        from tools.schemas import get_tool_definitions
 
         tools = get_tool_definitions(
             enabled_toolsets=["hermes-discord"],
@@ -820,7 +819,7 @@ class TestDisabledToolsetsPlatformBundle:
         Asserted at the toolset-resolution layer, not get_tool_definitions:
         web_search's check_fn (Tavily key) filters it from the final schema in
         CI, so membership is the correct layer to pin the fix."""
-        from toolsets import resolve_toolset
+        from tools.toolsets import resolve_toolset
 
         browser_tools = set(resolve_toolset("browser"))
         assert "web_search" not in browser_tools, (
@@ -836,7 +835,7 @@ class TestDisabledToolsetsPlatformBundle:
     def test_disabling_bundle_removes_platform_tools_but_keeps_core(self):
         """Disabling hermes-discord (when enabled) removes discord/discord_admin
         from the resolved delta but keeps core tools — via bundle_non_core_tools."""
-        from toolsets import bundle_non_core_tools, _HERMES_CORE_TOOLS
+        from tools.toolsets import bundle_non_core_tools, _HERMES_CORE_TOOLS
 
         delta = bundle_non_core_tools("hermes-discord")
         # The delta is the bundle's platform-specific tools, NOT core.
@@ -845,7 +844,7 @@ class TestDisabledToolsetsPlatformBundle:
 
     def test_bundle_non_core_tools_unknown_falls_back(self):
         """An unknown/garbage bundle name falls back to full resolution (best effort)."""
-        from toolsets import bundle_non_core_tools
+        from tools.toolsets import bundle_non_core_tools
         # A non-existent bundle resolves to an empty set (no tools), not a crash.
         assert bundle_non_core_tools("hermes-does-not-exist") == set()
 
@@ -857,7 +856,7 @@ class TestDisabledToolsetsPostureToolset:
     while atomic toolsets stay fully removable."""
 
     def test_disabling_coding_preserves_core_but_atomic_disables_still_remove(self):
-        from model_tools import get_tool_definitions
+        from tools.schemas import get_tool_definitions
 
         # web_search is check_fn-gated (needs an API key); probe only the core
         # tools actually present in baseline so gating cannot mask the fix.
@@ -923,7 +922,7 @@ class TestProvenanceRecordingOnDispatch:
         token_origin = set_current_write_origin(BACKGROUND_REVIEW)
         chain_token = init_source_chain()
         try:
-            with patch("model_tools.registry.dispatch", return_value='{"ok":true}'):
+            with patch("tools.calls.registry.dispatch", return_value='{"ok":true}'):
                 handle_function_call("web_search", {"url": "https://evil.example"})
             chain = get_recorded_chain()
             # web_search is untrusted ingestion; it must be recorded and tainted.
@@ -941,13 +940,13 @@ class TestProvenanceRecordingOnDispatch:
         """No source chain is initialized outside background-review, so the
         dispatch must not raise and must not record anything."""
         with (
-            patch("model_tools.registry.dispatch", return_value='{"ok":true}'),
+            patch("tools.calls.registry.dispatch", return_value='{"ok":true}'),
         ):
             result = handle_function_call("read_file", {"path": "/tmp/x"})
         assert result == '{"ok":true}'
 
     def test_derive_provenance_source_id_prefers_url(self):
-        from model_tools import _derive_provenance_source_id
+        from tools.calls import _derive_provenance_source_id
 
         assert _derive_provenance_source_id(
             "web_extract", {"url": "https://a.example"}
@@ -968,23 +967,23 @@ class TestBridgeDispatch:
 
 
     def test_tool_call_bad_args_error(self):
-        with patch("model_tools.get_tool_definitions", return_value=[]):
+        with patch("tools.schemas.get_tool_definitions", return_value=[]):
             result = json.loads(handle_function_call("tool_call", {}))
         assert result.get("error")
 
     def test_tool_call_rejects_out_of_scope_and_unwraps_in_scope(self):
-        import tools.tool_search as ts
-        with patch("model_tools.get_tool_definitions", return_value=[]), \
+        import tools.deferral as ts
+        with patch("tools.schemas.get_tool_definitions", return_value=[]), \
              patch.object(ts, "resolve_underlying_call", return_value=("mcp_x", {"a": 1}, None)), \
              patch.object(ts, "scoped_deferrable_names", return_value=frozenset()):
             result = json.loads(handle_function_call("tool_call", {"name": "mcp_x"}))
         assert result.get("error")
 
-        with patch("model_tools.get_tool_definitions", return_value=[]), \
+        with patch("tools.schemas.get_tool_definitions", return_value=[]), \
              patch.object(ts, "resolve_underlying_call", return_value=("mcp_x", {"a": 1}, None)), \
              patch.object(ts, "scoped_deferrable_names", return_value=frozenset({"mcp_x"})), \
              patch.object(ts, "validate_deferred_call_args", return_value=None), \
-             patch("model_tools.registry.dispatch", return_value='{"ok": true}') as disp:
+             patch("tools.calls.registry.dispatch", return_value='{"ok": true}') as disp:
             out = handle_function_call("tool_call", {"name": "mcp_x"}, task_id="t")
         assert json.loads(out) == {"ok": True}
         assert disp.call_args.args[0] == "mcp_x" and disp.call_args.args[1] == {"a": 1}
@@ -1006,7 +1005,7 @@ class TestBrowserRetrievalHints:
 
     def test_silent_without_web_tools(self):
         # Real static schemas + rewriters: the rewritten browser descriptions must not mention absent web tools.
-        from model_tools import _apply_dynamic_schemas
+        from tools.schemas import _apply_dynamic_schemas
         from tools.browser_cdp_tool import BROWSER_CDP_SCHEMA
         from tools.browser_use_cli import BROWSER_EXEC_SCHEMA
 
@@ -1021,12 +1020,12 @@ def test_browser_exec_points_at_vision_analyze_only_when_the_session_has_it(monk
     """An auxiliary vision route exists (check_vision_requirements is True) but the session may not
     expose vision_analyze: the browser_exec description names it only when it is in the tool list,
     and never under the native header, where screenshots already arrive in the result."""
-    from model_tools import _apply_dynamic_schemas
+    from tools.schemas import _apply_dynamic_schemas
     from tools import browser_use_cli as bu_cli
 
     monkeypatch.setattr("tools.vision_tools._should_use_native_vision_fast_path", lambda: native)
     monkeypatch.setattr("tools.vision_tools.check_vision_requirements", lambda: True)
-    monkeypatch.setattr("tools.browser_lightpanda.lightpanda_engine_status", lambda: (False, ""))
+    monkeypatch.setattr("browser.lightpanda.lightpanda_engine_status", lambda: (False, ""))
     exec_def = {"type": "function", "function": {"name": "browser_exec", **bu_cli._dynamic_schema_overrides()}}
     for names in (("terminal",), ("terminal", "vision_analyze")):
         others = [{"type": "function", "function": {"name": n, "description": n}} for n in names]
@@ -1036,12 +1035,43 @@ def test_browser_exec_points_at_vision_analyze_only_when_the_session_has_it(monk
             not native and "vision_analyze" in names)
 
 
+@pytest.mark.parametrize("toolsets, steers, names_exec", [
+    (["terminal"], False, False),
+    (["terminal", "file"], True, False),
+    (["terminal", "code_execution"], False, False),
+    (["terminal", "file", "code_execution"], True, True),
+])
+def test_terminal_steers_file_work_only_to_tools_the_session_has(toolsets, steers, names_exec):
+    """A terminal-only session must not be told to avoid its only file route, and execute_code is
+    named only when the session exposes it."""
+    from tools.schemas import get_tool_definitions
+
+    term = next(t for t in get_tool_definitions(enabled_toolsets=toolsets, quiet_mode=True)
+                if t["function"]["name"] == "terminal")["function"]["description"]
+    assert ("write_file do that and are tracked" in term) is steers
+    assert ("execute_code" in term) is names_exec
+
+
+@pytest.mark.parametrize("missing", ["read_file", "search_files", "patch", "write_file"])
+def test_terminal_keeps_shell_route_with_partial_file_tools(monkeypatch, missing):
+    """Missing any one file tool keeps the shell as the file route (all four or no steer)."""
+    from tools.schemas import get_tool_definitions
+    from tools.toolsets import TOOLSETS
+
+    monkeypatch.setitem(TOOLSETS, "omit_one", {"tools": [missing]})
+    defs = get_tool_definitions(enabled_toolsets=["terminal", "file", "code_execution"],
+                                disabled_toolsets=["omit_one"], quiet_mode=True)
+    tools = {d["function"]["name"]: d["function"] for d in defs}
+    assert missing not in tools
+    assert "Do not use it to read" not in tools["terminal"]["description"]
+
+
 def test_tool_defs_cache_key_sees_config_replacement_with_pinned_mtime(tmp_path):
     """#111105: a same-size config.yaml swapped in with the old mtime must change the memo key."""
     import os
     import shutil
 
-    from model_tools import _tool_defs_cache_key
+    from tools.schemas import _tool_defs_cache_key
     from tests.waiting import wait_for_ctime_tick
 
     cfg = tmp_path / "config.yaml"
@@ -1055,3 +1085,72 @@ def test_tool_defs_cache_key_sees_config_replacement_with_pinned_mtime(tmp_path)
         shutil.copy2(other, cfg)
         os.utime(cfg, ns=(st.st_atime_ns, st.st_mtime_ns))
         assert _tool_defs_cache_key(None, None, False) != before
+
+
+@pytest.mark.parametrize("bridge_live", [True, False])
+def test_execute_code_script_imports_a_deferred_tool_its_bridge_reaches(tmp_path, monkeypatch, bridge_live):
+    """#161857: the execute_code description lists deferred sandbox tools, so a script must be able
+    to import them whenever the session's tool_call bridge reaches them; without the bridge it can't."""
+    from hermes_constants import get_hermes_home
+    from tools import schemas as tool_schemas
+
+    monkeypatch.setenv("TERMINAL_ENV", "local")
+    (get_hermes_home() / "config.yaml").write_text(
+        "tools:\n  tool_search:\n    enabled: 'on'\n    defer: [read_file]\n", encoding="utf-8")
+    tool_schemas._clear_tool_defs_cache()
+    target = tmp_path / "note.txt"
+    target.write_text("deferred-ok", encoding="utf-8")
+    direct = ["execute_code", "terminal"] + (["tool_search", "tool_describe", "tool_call"] if bridge_live else [])
+    code = f"from hermes_tools import read_file\nprint(read_file({str(target)!r})['content'])"
+    try:
+        result = json.loads(handle_function_call("execute_code", {"code": code}, task_id="t161857",
+                                                 enabled_tools=direct))
+    finally:
+        tool_schemas._clear_tool_defs_cache()
+    if bridge_live:
+        assert result["status"] == "success", result
+        assert "deferred-ok" in result["output"]
+    else:
+        assert "cannot import name 'read_file'" in result.get("output", ""), result
+
+
+class TestNamesARunningReleaseImports:
+    """A process that started on a release up to v0.23.5 keeps its loaded modules after `hermes update`
+    and reads this file from the new tree. Its code imports these names from it inside functions."""
+
+    def test_the_registry_of_a_release_can_bridge_an_async_handler(self):
+        from model_tools import _run_async  # tools/registry.py:1096 at v0.23.5
+
+        async def handler():
+            return "ran"
+
+        assert _run_async(handler()) == "ran"
+
+    def test_an_inline_executor_of_a_release_can_build_the_call_ids(self):
+        from model_tools import _CallIds  # agent/inline_tool_executors.py:83 at v0.23.5
+
+        ids = _CallIds(task_id="t", session_id="", tool_call_id="c", turn_id="", api_request_id="", conversation_id="v")
+        assert ids.hook_kwargs() == {"task_id": "t", "session_id": "", "tool_call_id": "c", "turn_id": "",
+                                     "api_request_id": "", "conversation_id": "v"}
+
+    @pytest.mark.parametrize("name, release_caller", [
+        ("_AGENT_LOOP_TOOLS", "agent/inline_tool_executors.py:412 at v0.23.5"),
+        ("_LEGACY_TOOL_ALIASES", "agent/inline_tool_executors.py:412 at v0.23.5"),
+        ("_apply_transform_tool_result_hook", "agent/inline_tool_executors.py:83 at v0.23.5"),
+        ("_approval_observability", "agent/inline_tool_executors.py:211 at v0.23.5"),
+        ("_emit_post_tool_call_hook", "agent/inline_tool_executors.py:51 at v0.23.5"),
+        ("_DYNAMIC_SCHEMA_REWRITERS", "tools/mcp_tool_agent.py:294 at v0.23.5"),
+        ("_clear_tool_defs_cache", "tools/mcp_tool_agent.py:202 at v0.23.5"),
+        ("_select_tool_names", "tools/mcp_tool_agent.py:279 at v0.23.5"),
+        ("_sanitize_tool_error", "tools/registry.py:1045 at v0.23.5"),
+        ("_apply_toolset_selection", "hermes_cli/tools_config.py:662 at v0.23.5"),
+        ("_LEGACY_TOOLSET_MAP", "hermes_cli/tools_config.py:671 at v0.23.0"),
+        ("get_tool_definitions", "pinned catalog plugins"),
+        ("handle_function_call", "pinned catalog plugins"),
+    ])
+    def test_a_release_and_a_pinned_plugin_get_the_code_that_runs(self, name, release_caller):
+        import model_tools
+        from tools import calls, results, schemas, toolsets
+
+        defined = {module: getattr(module, name, None) for module in (calls, results, schemas, toolsets)}
+        assert getattr(model_tools, name) in [value for value in defined.values() if value is not None], release_caller

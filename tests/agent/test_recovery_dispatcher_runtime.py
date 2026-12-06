@@ -38,8 +38,8 @@ def _mock_tool_call(name, arguments="{}", call_id=None):
 
 def _make_agent(*tool_names: str, config: dict | None = None) -> AIAgent:
     with (
-        patch("model_tools.get_tool_definitions", return_value=_make_tool_defs(*tool_names)),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=_make_tool_defs(*tool_names)),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("hermes_cli.config.load_config", return_value=config or {}),
         patch("hermes_cli.config.load_config_readonly", return_value=config or {}),
         patch("agent.process_bootstrap.OpenAI"),
@@ -65,7 +65,7 @@ def _run_failing_call(agent: AIAgent, tool_name: str, result: str, call_id: str)
     tc = _mock_tool_call(tool_name, "{}", call_id)
     msg = SimpleNamespace(content="", tool_calls=[tc])
     messages: list = []
-    with patch("model_tools.handle_function_call", return_value=result):
+    with patch("tools.calls.handle_function_call", return_value=result):
         agent._execute_tool_calls_sequential(msg, messages, "task-1")
     return messages
 
@@ -105,6 +105,6 @@ def test_recovery_gate_enabled_is_inert_on_successful_call():
     tc = _mock_tool_call("read_file", "{}", "c-ok")
     msg = SimpleNamespace(content="", tool_calls=[tc])
     messages: list = []
-    with patch("model_tools.handle_function_call", return_value=json.dumps({"content": "hello"})):
+    with patch("tools.calls.handle_function_call", return_value=json.dumps({"content": "hello"})):
         agent._execute_tool_calls_sequential(msg, messages, "task-1")
     assert "Recovery strategy" not in messages[0]["content"]

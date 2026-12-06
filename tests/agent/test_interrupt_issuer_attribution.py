@@ -11,7 +11,7 @@ import threading
 
 from agent.interrupt_compat import request_hard_interrupt
 from agent.interrupt_control import interrupt_issuer, interrupt_skip_wording
-from tools.interrupt import set_interrupt
+from tools.context import set_interrupt
 
 
 def _bare_agent():
@@ -117,6 +117,7 @@ def test_soft_interrupt_with_tool_reason_is_attributed_to_the_system():
         with (
             patch("agent.terminal_approval_batch.take_prepared_call", return_value=prepared),
             patch.object(te, "_resolve_sequential_tool_timeout", return_value=0.05),
+            patch("agent.tool_executor_deadline.declared_deadline_floor", return_value=None),
             patch.object(te, "_emit_terminal_post_tool_call"),
         ):
             te._run_sequential_tool_execution_middleware(
@@ -172,7 +173,7 @@ def test_soft_interrupt_with_tool_reason_is_attributed_to_the_system():
             with (
                 patch.object(tab, "_TerminalBatch", _Batch),
                 patch("gateway.session_context.get_session_env", return_value="desktop"),
-                patch("tools.approval._gateway_notify_cb", lambda _k: object()),
+                patch("approval.gate._gateway_notify_cb", lambda _k: object()),
                 patch.object(te, "_parse_tool_call", _parse),
                 tab.terminal_approval_batch(agent, [1, 2], [], "t"),
             ):

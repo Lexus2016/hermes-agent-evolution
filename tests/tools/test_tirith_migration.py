@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tools import approval
+from approval import gate as approval
 
 
 @pytest.mark.parametrize("security", [{"tirith_enabled": False}, {"tirith_enabled": False, "tirith_fail_open": False}])

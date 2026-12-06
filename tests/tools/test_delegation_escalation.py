@@ -9,7 +9,7 @@ from scripts.delegation_escalation_report import fit, runs, summarize
 
 def test_real_result_commit_preserves_roles_and_denials(tmp_path, monkeypatch):
     from agent import tool_executor as executor
-    from tools.budget_config import BudgetConfig
+    from tools.results import BudgetConfig
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     child = MagicMock()
@@ -59,7 +59,7 @@ def test_real_result_commit_preserves_roles_and_denials(tmp_path, monkeypatch):
 
 
 def test_default_runs_profile_isolation_and_verified_learning(tmp_path, monkeypatch):
-    from tools import delegate_tool
+    from agent.subagents import config as delegate_tool
     monkeypatch.setattr(delegate_tool, "_load_config", dict)
     monkeypatch.setattr(EscalationRun, "_consult", lambda *_: (_ for _ in ()).throw(AssertionError("default must not spend")))
     paths = [tmp_path / "a", tmp_path / "b", tmp_path / "a"]

@@ -58,23 +58,26 @@ class TestEnsureSessionDbUsable:
             db.close()
 
     def test_reaped_connection_is_reopened(self, tmp_path, monkeypatch):
-        db = SessionDB(db_path=tmp_path / "state.db")
-        db.create_session("test-session-82", source="test")
+        from persistence_assembly import open_persistence as real_open_persistence, profile_scope
+
+        db = real_open_persistence(profile_scope(home=tmp_path))
         agent = _make_agent(db)
-        # Simulate the connection being reaped underneath the live handle.
+        # Simulate the connection being closed underneath the live handle.
         db.close()
-        assert getattr(db, "_conn", None) is None
+        assert getattr(db, "_release", None) is None
 
         # Redirect the lazy re-open to a temp path instead of canonical home.
-        from hermes_state import SessionDB as RealSessionDB
-
         monkeypatch.setattr(
-            "hermes_state.SessionDB",
-            lambda *a, **k: RealSessionDB(db_path=tmp_path / "reopened.db"),
+            "persistence_assembly.open_persistence",
+            lambda *a, **k: real_open_persistence(profile_scope(home=tmp_path / "reopened")),
         )
-        assert agent._ensure_session_db_usable() is True
-        assert agent._session_db is not db
-        assert getattr(agent._session_db, "_conn", None) is not None
+        try:
+            assert agent._ensure_session_db_usable() is True
+            assert agent._session_db is not db
+            assert getattr(agent._session_db, "_release", None) is not None
+        finally:
+            if agent._session_db is not None:
+                agent._session_db.close()
 
     def test_unopenable_store_returns_false(self, tmp_path, monkeypatch):
         agent = _make_agent(None)
@@ -82,7 +85,7 @@ class TestEnsureSessionDbUsable:
         def _boom(*a, **k):
             raise RuntimeError("state.db cannot be opened")
 
-        monkeypatch.setattr("hermes_state.SessionDB", _boom)
+        monkeypatch.setattr("persistence_assembly.open_persistence", _boom)
         assert agent._ensure_session_db_usable() is False
 
 
@@ -93,7 +96,7 @@ class TestSpoolFallback:
         def _boom(*a, **k):
             raise RuntimeError("state.db cannot be opened")
 
-        monkeypatch.setattr("hermes_state.SessionDB", _boom)
+        monkeypatch.setattr("persistence_assembly.open_persistence", _boom)
         monkeypatch.setattr(
             "hermes_constants.get_hermes_home", lambda: Path(tmp_path)
         )

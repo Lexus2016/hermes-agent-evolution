@@ -26,7 +26,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from agent.message_content import flatten_message_text
+from session_rules.turns import flatten_message_text
 
 
 def _clamp01(value: float) -> float:

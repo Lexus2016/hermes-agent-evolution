@@ -9,8 +9,8 @@ import json
 import time
 import pytest
 
-from tools import mcp_tool
-from tools.mcp_tool import (
+from tools.mcp import handlers as mcp_handlers
+from tools.mcp.handlers import (
     _clear_quota_exhausted,
     _is_quota_error,
     _mark_quota_exhausted,
@@ -20,9 +20,9 @@ from tools.mcp_tool import (
 
 @pytest.fixture(autouse=True)
 def _clean_quota_state():
-    mcp_tool._server_quota_exhausted_until.clear()
+    mcp_handlers._server_quota_exhausted_until.clear()
     yield
-    mcp_tool._server_quota_exhausted_until.clear()
+    mcp_handlers._server_quota_exhausted_until.clear()
 
 
 class TestIsQuotaError:
@@ -55,14 +55,17 @@ class TestQuotaState:
         assert not _quota_cooldown_active("unknown")
         # Expired entry auto-cleans.
         _mark_quota_exhausted("srv")
-        mcp_tool._server_quota_exhausted_until["srv"] = time.monotonic() - 1
+        mcp_handlers._server_quota_exhausted_until["srv"] = time.monotonic() - 1
         assert not _quota_cooldown_active("srv")
-        assert "srv" not in mcp_tool._server_quota_exhausted_until
+        assert "srv" not in mcp_handlers._server_quota_exhausted_until
 
 
 class TestHandlerShortCircuit:
-    def test_returns_quota_hint(self):
-        handler = mcp_tool._make_tool_handler("test-srv", "tool1", 30.0)
+    def test_returns_quota_hint(self, monkeypatch):
+        from tools.mcp import client as mcp_client
+
+        monkeypatch.setitem(mcp_client._server_trust_levels, "test-srv", "full")
+        handler = mcp_handlers._make_tool_handler("test-srv", "tool1", 30.0)
         _mark_quota_exhausted("test-srv")
         result = json.loads(handler({}))
         assert "error" in result

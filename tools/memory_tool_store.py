@@ -17,8 +17,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from hermes_constants import get_hermes_home
 from utils import atomic_write_text, is_truthy_value
-from tools.threat_patterns import first_threat_message as _first_threat_message
-from tools.threat_patterns import scan_for_threats
+from approval.threat_patterns import first_threat_message as _first_threat_message
+from approval.threat_patterns import scan_for_threats
 from tools.memory_governance import parse_supersession, supersede_entry
 
 msvcrt = None
@@ -189,7 +189,7 @@ def _entry_grounding(stored: str) -> tuple[str, str, str, str]:
 #    explicitly removed.
 # ---------------------------------------------------------------------------
 
-from tools.threat_patterns import first_threat_message as _first_threat_message
+from approval.threat_patterns import first_threat_message as _first_threat_message
 
 from tools.memory_governance import (
     parse_supersession,
@@ -489,7 +489,11 @@ class MemoryStore:
         }
 
     def load_from_disk(self):
-        """Load entries from MEMORY.md and USER.md, capture system prompt snapshot.
+        """Load MEMORY.md / USER.md and capture the frozen system-prompt snapshot.
+
+        Threat hits are replaced by a ``[BLOCKED: …]`` placeholder in the SNAPSHOT only;
+        live lists keep the raw text so the user can see and remove poisoned entries
+        (dropping them silently would hide the attack).
 
         The frozen snapshot is what enters the system prompt. We scan each
         entry for injection/promptware patterns at snapshot-build time —
@@ -499,12 +503,16 @@ class MemoryStore:
         the system prompt.
 
         The live ``memory_entries`` / ``user_entries`` lists keep the
-        original text so the user can still SEE poisoned entries via
-        see poisoned entries by inspecting the source files directly, and remove them — silently dropping them would hide the attack from the user.
+        original text so the user can still inspect the source files directly
+        and remove poisoned entries — silently dropping them would hide the
+        attack from the user.
 
         Scanning is deterministic from disk bytes, so the snapshot remains
         stable for the entire session (prefix-cache invariant holds).
         """
+        from tools.context import host_feature_enabled
+        if not host_feature_enabled("builtin_memory"):
+            return  # hosted: this profile's MEMORY.md/USER.md are never the agent's
         mem_dir = get_memory_dir()
         mem_dir.mkdir(parents=True, exist_ok=True)
 
@@ -567,7 +575,7 @@ class MemoryStore:
         frozen snapshot. The scan still runs over the raw entry before rendering.
         Legacy files are not rewritten or silently promoted to user approval.
         """
-        from tools.threat_patterns import scan_for_threats
+        from approval.threat_patterns import scan_for_threats
 
         warned = warned if warned is not None else set()
         sanitized: list[str] = []
@@ -881,6 +889,9 @@ class MemoryStore:
         convention) — e.g. the full text a replace overwrote (#117952). ANY dict the closure
         returns is passed through verbatim and nothing is persisted: error dicts, or the
         success payload of a read-only closure (``resolve_entry``, ``resolve_batch_entries``)."""
+        from tools.context import host_feature_enabled
+        if not host_feature_enabled("builtin_memory"):
+            return {"success": False, "error": "Memory is not available to a hosted agent."}
         path = self._path_for(target)
         with self._file_lock(path):
             raw, read_ok = self._read_raw_checked(path)

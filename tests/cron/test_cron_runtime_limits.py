@@ -112,7 +112,7 @@ def test_watchdog_drains_background_delegations(cron_home, monkeypatch):
         calls.append((session_id, deadline_seconds))
         return {"waited": 0, "completed": 0, "interrupted": 0, "timed_out": False}
 
-    monkeypatch.setattr("tools.async_delegation.wait_for_session_delegations", _fake_wait)
+    monkeypatch.setattr("agent.subagents.background.wait_for_session_delegations", _fake_wait)
     assert _run_watchdog()["final_response"] == "ok"
     assert calls == [("cron_j1_20260101_000000", 5.0)]
 
@@ -121,7 +121,7 @@ def test_watchdog_skips_drain_when_disabled(cron_home, monkeypatch):
     _write_config(cron_home, "cron:\n  inactivity_timeout_seconds: 0\n"
                              "  delegation_drain_seconds: 0\n")
     monkeypatch.setattr(
-        "tools.async_delegation.wait_for_session_delegations",
+        "agent.subagents.background.wait_for_session_delegations",
         lambda *a, **k: pytest.fail("drain must not run when disabled"))
     assert _run_watchdog()["final_response"] == "ok"
 
@@ -133,7 +133,7 @@ def test_watchdog_survives_drain_failure(cron_home, monkeypatch):
     def _boom(*args, **kwargs):
         raise RuntimeError("registry unavailable")
 
-    monkeypatch.setattr("tools.async_delegation.wait_for_session_delegations", _boom)
+    monkeypatch.setattr("agent.subagents.background.wait_for_session_delegations", _boom)
     assert _run_watchdog()["final_response"] == "ok"
 
 

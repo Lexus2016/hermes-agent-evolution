@@ -14,7 +14,8 @@ import time
 
 import pytest
 
-from tools.process_registry import ProcessRegistry, _handle_process
+from terminal_backends.process_registry import ProcessRegistry
+from tools.process_manage_tool import _handle_process
 
 
 @pytest.fixture()
@@ -41,8 +42,10 @@ def registry():
 @pytest.fixture()
 def handler(registry, monkeypatch):
     """Return _handle_process patched to use our fixture registry."""
-    import tools.process_registry as mod
+    import terminal_backends.process_registry as pr_mod
+    import tools.process_manage_tool as mod
 
+    monkeypatch.setattr(pr_mod, "process_registry", registry)
     monkeypatch.setattr(mod, "process_registry", registry)
     return _handle_process
 

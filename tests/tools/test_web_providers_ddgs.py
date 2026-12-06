@@ -294,7 +294,7 @@ class TestDDGSProviderSearch:
         monkeypatch.setattr(prov, "_test_hook", "sleep", raising=True)
         monkeypatch.setattr(prov, "_SEARCH_TIMEOUT_SECS", 0.4, raising=True)
         monkeypatch.setattr(prov, "_TERMINATE_GRACE_SECS", 0.5, raising=True)
-        monkeypatch.setattr("tools.interrupt.is_interrupted", lambda: False)
+        monkeypatch.setattr("tools.context.is_interrupted", lambda: False)
 
         start = time.monotonic()
         result = prov.DDGSWebSearchProvider().search("hangs forever", limit=5)
@@ -333,6 +333,67 @@ class TestDDGSProviderSearch:
         result = prov.DDGSWebSearchProvider().search("nothing", limit=5)
         assert result["success"] is True
         assert result["data"]["web"] == []
+
+
+@pytest.mark.live_system_guard_bypass
+class TestDDGSProcessIsolation:
+    def test_gil_holding_worker_times_out_and_is_reaped(self, monkeypatch):
+        """#68096: parent deadline still fires when the child holds its GIL."""
+        _install_fake_ddgs(monkeypatch)
+        import plugins.web.ddgs.provider as prov
+
+        monkeypatch.setattr(prov, "_test_hook", "gil", raising=True)
+        monkeypatch.setattr(prov, "_SEARCH_TIMEOUT_SECS", 0.5, raising=True)
+        monkeypatch.setattr(prov, "_TERMINATE_GRACE_SECS", 0.5, raising=True)
+        monkeypatch.setattr("tools.context.is_interrupted", lambda: False)
+
+        start = time.monotonic()
+        result = prov.DDGSWebSearchProvider().search("gil hold", limit=5)
+        elapsed = time.monotonic() - start
+
+        assert result["success"] is False
+        assert "timed out" in result["error"].lower()
+        assert elapsed < 5.0, f"GIL-hold search did not time out promptly ({elapsed:.1f}s)"
+        _assert_worker_reaped(prov)
+
+    def test_interrupt_terminates_worker_promptly(self, monkeypatch):
+        """TUI/gateway interrupt must kill the DDGS child before the deadline."""
+        _install_fake_ddgs(monkeypatch)
+        import plugins.web.ddgs.provider as prov
+
+        # Flip interrupt after the first poll so the wait loop observes it.
+        calls = {"n": 0}
+
+        def _interrupt_after_poll():
+            calls["n"] += 1
+            return calls["n"] >= 2
+
+        monkeypatch.setattr(prov, "_test_hook", "sleep", raising=True)
+        monkeypatch.setattr(prov, "_SEARCH_TIMEOUT_SECS", 30, raising=True)
+        monkeypatch.setattr(prov, "_TERMINATE_GRACE_SECS", 0.5, raising=True)
+        monkeypatch.setattr("tools.context.is_interrupted", _interrupt_after_poll)
+
+        start = time.monotonic()
+        result = prov.DDGSWebSearchProvider().search("interrupt me", limit=5)
+        elapsed = time.monotonic() - start
+
+        assert result["success"] is False
+        assert "interrupted" in result["error"].lower()
+        assert elapsed < 5.0, f"interrupt did not return promptly ({elapsed:.1f}s)"
+        _assert_worker_reaped(prov)
+
+
+    def test_no_orphan_after_successful_search(self, monkeypatch):
+        _install_fake_ddgs(monkeypatch)
+        import plugins.web.ddgs.provider as prov
+
+        monkeypatch.setattr(prov, "_test_hook", "empty", raising=True)
+        monkeypatch.setattr("tools.context.is_interrupted", lambda: False)
+        monkeypatch.setattr("tools.web_tools._rescue_eligible", lambda _prov: False)
+
+        result = prov.DDGSWebSearchProvider().search("q", limit=5)
+        assert result["success"] is True
+        _assert_worker_reaped(prov)
 
 
 # ---------------------------------------------------------------------------
@@ -433,9 +494,7 @@ class TestDDGSSearchOnlyErrors:
             return True
 
         monkeypatch.setattr(web_tools, "async_is_safe_url", _allow_ssrf)
-        monkeypatch.setattr(
-            "tools.interrupt.is_interrupted", lambda: False, raising=False
-        )
+        monkeypatch.setattr("tools.context.is_interrupted", lambda: False, raising=False)
 
         result_str = asyncio.get_event_loop().run_until_complete(
             web_tools.web_extract_tool(["https://example.com"])

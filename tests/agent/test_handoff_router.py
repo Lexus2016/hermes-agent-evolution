@@ -7,7 +7,7 @@ from agent.handoff_router import (
     extract_dependency_graph,
     select_handoff_format,
 )
-from tools.delegate_tool import _apply_handoff_collapse
+from agent.subagents.spawn import _apply_handoff_collapse
 
 
 def test_extract_dependency_graph():

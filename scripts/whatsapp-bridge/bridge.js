@@ -19,7 +19,7 @@
  *   node bridge.js --port 3000 --session ~/.hermes/whatsapp/session
  */
 
-import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage, getAggregateVotesInPollMessage, decryptPollVote, getKeyAuthor, jidNormalizedUser } from '@whiskeysockets/baileys';
+import { makeWASocket, useMultiFileAuthState, DisconnectReason, DEFAULT_CONNECTION_CONFIG, fetchLatestBaileysVersion, fetchLatestWaWebVersion, downloadMediaMessage, getAggregateVotesInPollMessage, decryptPollVote, getKeyAuthor, jidNormalizedUser } from '@whiskeysockets/baileys';
 import express from 'express';
 import { Boom } from '@hapi/boom';
 import pino from 'pino';
@@ -35,13 +35,17 @@ import { attachPasskeyFlow, loadPasskeySigner } from './passkey_socket.js';
 import { matchesAllowedSender, matchesAllowedUser, matchesInboundWhatsAppGroup, parseAllowedUsers } from './allowlist.js';
 import { createOutboundIdTracker } from './outbound_ids.js';
 import { classifyOwnerMessageGate } from './owner_message_gate.js';
+import { bridgeAuthProof, createBridgeAuthMiddleware } from './bridge_auth.js';
 import {
   addMentions,
   buildPollPayload,
+  createCloseBackoff,
   createReconnectScheduler,
-  createVersionResolver,
+  createVersionSelector,
+  createCloseBackoff,
   createExponentialBackoff,
   installConsoleStamps,
+  pairCloseFailure,
   buildLocationPayload,
   buildTextSendPayload,
   createBoundedMessageStore,
@@ -53,6 +57,7 @@ import {
   inferMediaType,
   mediaPayloadForFile,
   normalizeWhatsAppId,
+  parseWaVersionOverride,
   pollCreationMessageFromPayload,
   pollUpdateForAggregation,
   writeJsonLine,
@@ -130,16 +135,30 @@ const AUDIO_CACHE_DIR = process.env.HERMES_AUDIO_CACHE_DIR
 // keeps serving the old behavior forever).
 let SCRIPT_HASH = '';
 try {
-  SCRIPT_HASH = createHash('sha256')
-    .update(readFileSync(fileURLToPath(import.meta.url)))
-    .digest('hex')
-    .slice(0, 16);
+  // bridge_auth.js is in the hash: an adapter must never adopt a bridge whose auth code is stale.
+  const entryPath = fileURLToPath(import.meta.url);
+  const digest = createHash('sha256');
+  for (const sourcePath of [entryPath, path.join(path.dirname(entryPath), 'bridge_auth.js')]) {
+    digest.update(path.basename(sourcePath));
+    digest.update('\0');
+    digest.update(readFileSync(sourcePath));
+    digest.update('\0');
+  }
+  SCRIPT_HASH = digest.digest('hex').slice(0, 16);
 } catch {}
 const PAIR_ONLY = args.includes('--pair-only');
 // Exit status the gateway adapter reads as a non-retryable "pair with a passkey first" (PASSKEY_REQUIRED_EXIT in adapter.py).
 const PASSKEY_REQUIRED_EXIT = 78;
 const PAIR_JSON = args.includes('--pair-json');
 const PASSKEY_BROWSER = getArg('passkey-browser', '');
+let WA_VERSION_OVERRIDE = null;
+try {
+  WA_VERSION_OVERRIDE = parseWaVersionOverride(process.env.WHATSAPP_WEB_VERSION);
+} catch (error) {
+  emitPairEvent({ event: 'error', error: error.message });
+  if (!PAIR_JSON) console.error(error.message);
+  process.exit(1);
+}
 let passkeySigner;
 try {
   passkeySigner = await loadPasskeySigner(PASSKEY_BROWSER, {
@@ -149,6 +168,10 @@ try {
   console.error(error.message);
   process.exit(1);
 }
+// Per-session secret the adapter spawned us with. Loopback binding does not identify the caller:
+// any local process can POST /send on this port, so every API route demands this bearer and
+// /auth-proof lets the adapter verify a listener knows the secret before handing it over.
+const BRIDGE_TOKEN = process.env.HERMES_WHATSAPP_BRIDGE_TOKEN || '';
 const WHATSAPP_MODE = getArg('mode', process.env.WHATSAPP_MODE || 'self-chat'); // "bot" or "self-chat"
 const WHATSAPP_DM_POLICY = String(process.env.WHATSAPP_DM_POLICY || 'open').trim().toLowerCase();
 const WHATSAPP_GROUP_POLICY = String(process.env.WHATSAPP_GROUP_POLICY || 'pairing').trim().toLowerCase();
@@ -429,10 +452,19 @@ function emitPairEvent(event) {
 }
 
 const scheduleReconnect = createReconnectScheduler(() => startSocket());
-const getWAVersion = createVersionResolver(fetchLatestBaileysVersion);
+const selectWAVersion = createVersionSelector({
+  override: WA_VERSION_OVERRIDE,
+  fetchers: [fetchLatestBaileysVersion, fetchLatestWaWebVersion],
+  fallback: DEFAULT_CONNECTION_CONFIG.version,
+});
+const closeBackoff = createCloseBackoff();
 // Issue #118: back off the reconnect delay on consecutive disconnects so a
 // 428/503 flap stops hammering WhatsApp every 3s; reset on a stable 'open'.
 const reconnectBackoff = createExponentialBackoff();
+// What the current socket presented, for close messages and /health.
+let waVersion = { version: null, source: 'not connected yet' };
+let versionRefusals = 0;
+const describeWaVersion = () => `WhatsApp Web ${waVersion.version ? waVersion.version.join('.') : 'unknown'} (${waVersion.source})`;
 
 async function confirmPasskeyCode(code, signal) {
   const terminal = createInterface({ input: process.stdin, output: process.stdout });
@@ -446,7 +478,9 @@ async function confirmPasskeyCode(code, signal) {
 
 async function startSocket() {
   const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
-  const version = await getWAVersion();
+  waVersion = await selectWAVersion();
+  const { version } = waVersion;
+  if (!PAIR_JSON) console.log(`Connecting with ${describeWaVersion()}.`);
 
   sock = makeWASocket({
     ...(version ? { version } : {}),
@@ -513,14 +547,30 @@ async function startSocket() {
           console.log('❌ Logged out. Delete session and restart to re-authenticate.');
         }
         process.exit(1);
+      } else if (PAIR_ONLY && pairCloseFailure(reason)) {
+        const error = `${pairCloseFailure(reason, lastDisconnect?.error?.message)} Tried ${describeWaVersion()}.`;
+        emitPairEvent({ event: 'error', error, reason });
+        if (!PAIR_JSON) console.log(`❌ ${error}`);
+        process.exit(1);
       } else {
         // 515 = restart requested (common after pairing). Always reconnect.
         emitPairEvent({ event: 'disconnected', reason });
+        const { delayMs: closeDelayMs, refused, hint } = closeBackoff.onClose(reason);
+        versionRefusals = refused;
+        const reconnectDelayMs = (reason === 405 || reason === 515) ? closeDelayMs : reconnectBackoff.next();
         if (!PAIR_JSON) {
           if (reason === 515) {
             console.log('↻ WhatsApp requested restart (code 515). Reconnecting...');
+          } else if (reason === 405) {
+            // A refused build, not a logout: the session stays as it is.
+            console.log(`⚠️  WhatsApp refused ${describeWaVersion()} (405, ${refused} in a row). `
+              + `Reconnecting in ${Math.round(closeDelayMs / 1000)}s...`);
+            if (hint) {
+              console.log('   The session is kept: a 405 is not a logout, so do not re-pair. ' + (WA_VERSION_OVERRIDE
+                ? 'This build is pinned by whatsapp.web_version in config.yaml: update or remove the pin, then restart the gateway.'
+                : 'Run `hermes update`, or pin a current build with whatsapp.web_version in config.yaml and restart the gateway.'));
+            }
           } else {
-            const delayMs = reconnectBackoff.next();
             const attempts = reconnectBackoff.getAttempts();
             if (attempts === 5) {
               // Issue #118: one distinct alert per flap burst (not per
@@ -534,17 +584,19 @@ async function startSocket() {
               );
             }
             console.log(
-              `⚠️  Connection closed (reason: ${reason}). Reconnecting in ${Math.round(delayMs / 1000)}s...`,
+              `⚠️  Connection closed (reason: ${reason}). Reconnecting in ${Math.round(reconnectDelayMs / 1000)}s...`,
             );
-            scheduleReconnect(delayMs);
           }
+          scheduleReconnect(reconnectDelayMs);
         } else {
-          scheduleReconnect(reason === 515 ? 1000 : reconnectBackoff.next());
+          scheduleReconnect(reason === 515 ? 1000 : reconnectDelayMs);
         }
       }
     } else if (connection === 'open') {
       connectionState = 'connected';
       reconnectBackoff.reset();
+      closeBackoff.onOpen();
+      versionRefusals = 0;
       const connectedUser = sock?.user
         ? {
             id: sock.user.id || null,
@@ -738,8 +790,10 @@ async function startSocket() {
             writeJsonLine({
               event: 'ignored',
               reason: 'self_chat_mode_rejects_non_self',
-              chatId,
-              senderId,
+              // Every other chat on the owner's own account lands here: full ids would turn
+              // bridge.log into a contact and group list (#149860).
+              chatId: redactWhatsAppId(chatId),
+              senderId: redactWhatsAppId(senderId),
             });
           } catch {}
           continue;
@@ -899,7 +953,6 @@ async function startSocket() {
 
 // HTTP server
 const app = express();
-app.use(express.json());
 
 // Host-header validation — defends against DNS rebinding.
 // The bridge binds loopback-only (127.0.0.1) but a victim browser on
@@ -931,6 +984,24 @@ app.use((req, res, next) => {
   }
   next();
 });
+
+// Challenge-response identity proof: the adapter sends a fresh nonce and no credential, and
+// adopts this listener only when the returned HMAC shows it already holds the session secret.
+// Registered BEFORE the bearer gate so the adapter never discloses the secret to an impostor
+// that bound the port first (it could otherwise replay a reflected bearer as its own proof).
+app.get('/auth-proof', (req, res) => {
+  const challenge = req.headers['x-hermes-bridge-challenge'];
+  if (typeof challenge !== 'string' || !challenge) {
+    return res.status(400).json({ error: 'Missing bridge challenge' });
+  }
+  res.json({ authProof: bridgeAuthProof(BRIDGE_TOKEN, challenge) });
+});
+
+// Every other route (including /health and /messages — inbound text is as sensitive as outbound)
+// requires `Authorization: Bearer <HERMES_WHATSAPP_BRIDGE_TOKEN>`. JSON bodies are parsed only
+// after the gate so an unauthenticated caller cannot drive the body parser.
+app.use(createBridgeAuthMiddleware(BRIDGE_TOKEN));
+app.use(express.json());
 
 // Poll for new messages (long-poll style)
 app.get('/messages', (req, res) => {
@@ -1233,6 +1304,9 @@ app.get('/health', (req, res) => {
     uptime: process.uptime(),
     scriptHash: SCRIPT_HASH,
     sendReadReceipts: SEND_READ_RECEIPTS,
+    waVersion: waVersion.version ? waVersion.version.join('.') : null,
+    waVersionSource: waVersion.source,
+    versionRefusals,
     // path.resolve, not realpath: the adapter compares against os.path.abspath, which keeps symlinks.
     session: path.resolve(SESSION_DIR),
     capabilities: { outboundMentions: true },
@@ -1257,6 +1331,11 @@ if (PAIR_ONLY) {
     process.exit(1);
   });
 } else {
+  if (!BRIDGE_TOKEN) {
+    // Refusing beats serving: without a secret every local process could read and send as the user.
+    console.error('HERMES_WHATSAPP_BRIDGE_TOKEN is required; start the bridge through `hermes gateway`.');
+    process.exit(1);
+  }
   const server = app.listen(PORT, '127.0.0.1', () => {
     console.log(`🌉 WhatsApp bridge listening on port ${PORT} (mode: ${WHATSAPP_MODE})`);
     console.log(`📁 Session stored in: ${SESSION_DIR}`);

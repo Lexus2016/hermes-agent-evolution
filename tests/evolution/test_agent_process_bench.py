@@ -63,7 +63,7 @@ def test_risky_tool_rejected_before_invocation(monkeypatch):
 
     # Py3.14 daemon_pool incompatibility (pre-existing); use the stdlib pool.
     monkeypatch.setattr(
-        "tools.daemon_pool.DaemonThreadPoolExecutor", ThreadPoolExecutor
+        "agent.daemon_pool.DaemonThreadPoolExecutor", ThreadPoolExecutor
     )
 
     def _fast_mw(agent, *, function_name, function_args, execute, **kw):
@@ -333,7 +333,7 @@ def test_remedy_only_names_registered_tools():
     """
     import re
 
-    import toolsets as tset
+    import tools.toolsets as tset
 
     from evolution.lib.agent_process_bench import REMEDY_BY_FLAG
 

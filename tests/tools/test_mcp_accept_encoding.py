@@ -17,7 +17,7 @@ import pytest
 
 
 def _build_sse_server():
-    from tools.mcp_tool import MCPServerTask
+    from tools.mcp.client import MCPServerTask
 
     server = MCPServerTask("accept-encoding-test")
     server._auth_type = ""
@@ -54,14 +54,14 @@ def patch_sse_client():
         async def __aexit__(self, *a):
             return False
 
-    with patch("tools.mcp_tool.sse_client", new=fake_sse_client), patch(
-        "tools.mcp_tool.ClientSession", new=_FakeSession
+    with patch("tools.mcp.client.sse_client", new=fake_sse_client), patch(
+        "tools.mcp.client.ClientSession", new=_FakeSession
     ):
         yield captured
 
 
 def _drive_run_http(server, config):
-    from tools.mcp_tool import MCPServerTask
+    from tools.mcp.client import MCPServerTask
 
     async def drive():
         with patch.object(

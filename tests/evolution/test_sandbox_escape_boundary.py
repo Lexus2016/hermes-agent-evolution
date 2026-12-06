@@ -18,7 +18,7 @@ from agent import file_safety
 from agent import secret_scope
 from agent.proxy_sources.iron_proxy import TokenMapping
 from agent.proxy_sources.iron_proxy import build_proxy_config
-from tools.environments.local import LocalEnvironment
+from terminal_backends.local import LocalEnvironment
 
 
 class TestSandboxEscapeBoundary:
@@ -79,7 +79,7 @@ class TestSandboxEscapeBoundary:
         env = LocalEnvironment(cwd=str(tmp_path), timeout=30)
         try:
             with mock.patch(
-                "tools.environments.local.subprocess.Popen",
+                "terminal_backends.local.subprocess.Popen",
                 side_effect=recording_popen,
             ):
                 result = env.execute("printf 'escape-probe'")

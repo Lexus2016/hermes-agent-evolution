@@ -5,7 +5,8 @@ from __future__ import annotations
 import pytest
 
 import evolution.lib.shadow_mcp as sm
-from tools.mcp_tool import _classify_mcp_failure, _govern_outbound_endpoint
+from tools.mcp.errors import _classify_mcp_failure
+from tools.mcp.transport import _govern_outbound_endpoint
 
 
 @pytest.fixture(autouse=True)

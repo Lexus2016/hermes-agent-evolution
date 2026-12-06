@@ -10,8 +10,8 @@ from agent.prompt_builder import (
 )
 from agent.system_prompt import build_system_prompt_parts
 from run_agent import AIAgent
-from toolsets import resolve_toolset, TOOLSETS
-from tools.delegate_tool import _goal_needs_file, _build_child_agent
+from tools.toolsets import resolve_toolset, TOOLSETS
+from agent.subagents.spawn import _goal_needs_file, _build_child_agent
 
 
 def _make_agent(valid_tool_names=None, platform="cli"):
@@ -87,7 +87,7 @@ class TestIssue3093DelegationToolsetInheritance:
 
         with (
             patch("run_agent.AIAgent") as mock_child_cls,
-            patch("tools.delegate_tool._load_config", return_value={}),
+            patch("agent.subagents.config._load_config", return_value={}),
         ):
             mock_child = MagicMock()
             mock_child_cls.return_value = mock_child

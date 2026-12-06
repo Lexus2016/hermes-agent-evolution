@@ -5,7 +5,8 @@ from unittest.mock import Mock
 import pytest
 
 from hermes_cli import config
-from tools import approval, tirith_security
+from approval import gate as approval
+from tools import tirith_security
 
 # Main365acb DEFAULT_CONFIG.security and scanner fallback use these exact values.
 MAIN_DEFAULT_POLICY = {

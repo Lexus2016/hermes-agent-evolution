@@ -29,7 +29,7 @@ class TestRefusalNudgeSubagent:
 
     def test_refusal_triggers_nudge_call(self):
         """When child completes with refusal text, maybe_refusal_nudge is called."""
-        from tools import delegate_tool
+        from agent.subagents import spawn as delegate_tool
 
         child = MagicMock()
         child.session_id = "test-sess"
@@ -63,7 +63,7 @@ class TestRefusalNudgeSubagent:
 
     def test_recovery_adopted_when_rerun_has_tool_calls(self):
         """If re-run produces tool calls, the recovered outcome is adopted."""
-        from tools.delegate_tool import _derive_child_outcome
+        from agent.subagents.spawn import _derive_child_outcome
 
         refusal_result = _make_result(
             "I cannot assist with that request.",

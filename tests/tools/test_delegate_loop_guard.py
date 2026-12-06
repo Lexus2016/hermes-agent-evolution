@@ -10,7 +10,7 @@ from tools.delegate_loop_guard import (
     DELEGATE_LOOP_GUARD,
     _compute_goal_signature,
 )
-from tools.delegate_tool import delegate_task
+from agent.subagents.spawn import delegate_task
 
 
 @pytest.fixture(autouse=True)
@@ -147,7 +147,7 @@ def test_empty_children_early_return_triggers_guard():
         {"goal": "task 2 with empty tools"},
     ]
 
-    with patch("tools.delegate_tool._build_child_agent", return_value=mock_child):
+    with patch("agent.subagents.spawn._build_child_agent", return_value=mock_child):
         for _ in range(DEFAULT_DELEGATE_MAX_LOOP_FAILURES - 1):
             res = json.loads(delegate_task(tasks=tasks, parent_agent=parent))
             assert "delegate_loop_guard_tripped" not in res

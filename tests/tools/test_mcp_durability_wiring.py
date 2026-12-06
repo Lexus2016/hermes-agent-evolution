@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from agent.durability import FileDurabilityBackend, NoOpDurability
-from tools.mcp_tool import _resolve_durability_backend, _wrap_with_durability
+from tools.mcp.registration import _resolve_durability_backend, _wrap_with_durability
 
 
 class TestWrapWithDurability:
@@ -98,12 +98,12 @@ class TestWrapWithDurability:
         """
         import inspect
 
-        from tools import mcp_tool
+        from tools.mcp import registration as _mcp_reg
 
-        assert hasattr(mcp_tool, "_wrap_with_durability")
-        assert hasattr(mcp_tool, "_resolve_durability_backend")
+        assert hasattr(_mcp_reg, "_wrap_with_durability")
+        assert hasattr(_mcp_reg, "_resolve_durability_backend")
 
-        source = inspect.getsource(mcp_tool._register_server_tools)
+        source = inspect.getsource(_mcp_reg._register_server_tools)
         assert "_wrap_with_durability" in source, (
             "Production call site missing: _register_server_tools must call "
             "_wrap_with_durability to wire MCP tool calls through the "

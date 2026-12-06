@@ -58,6 +58,7 @@ def test_safety_refusal_stops_dispatch_and_survives_recovery(tmp_path, monkeypat
             _tool_guardrails=ToolCallGuardrailController(),
             _stall_guards_enabled=lambda: False,
             _failure_recovery_enabled=True,
+            _set_tool_guardrail_halt=lambda *_a, **_k: None,
         )
         observed = AIAgent._append_guardrail_observation(
             observer, name, args, result, failed=True,

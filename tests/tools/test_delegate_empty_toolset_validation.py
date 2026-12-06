@@ -14,7 +14,7 @@ import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
-from tools.delegate_tool import delegate_task
+from agent.subagents.spawn import delegate_task
 
 
 def _make_mock_parent(depth=0):
@@ -68,7 +68,7 @@ class TestEmptyToolsetValidation(unittest.TestCase):
     def test_empty_toolset_produces_error_result(self):
         """0 tools → error entry in results, child never run, {'results': [...]}."""
         parent = _make_mock_parent()
-        with patch("tools.delegate_tool._build_child_agent") as MockBuild:
+        with patch("agent.subagents.spawn._build_child_agent") as MockBuild:
             child = _make_mock_child(empty=True)
             MockBuild.return_value = child
             result = json.loads(delegate_task(goal="foo", parent_agent=parent))
@@ -82,7 +82,7 @@ class TestEmptyToolsetValidation(unittest.TestCase):
     def test_non_empty_toolset_runs_normally(self):
         """≥1 tool → normal flow, no error entry."""
         parent = _make_mock_parent()
-        with patch("tools.delegate_tool._build_child_agent") as MockBuild:
+        with patch("agent.subagents.spawn._build_child_agent") as MockBuild:
             child = _make_mock_child(empty=False)
             child.run_conversation.return_value = {
                 "final_response": "ok",
@@ -113,7 +113,7 @@ class TestEmptyToolsetValidation(unittest.TestCase):
     def test_batch_all_empty_returns_error_per_task(self):
         """All tasks empty → one error per task, no IndexError."""
         parent = _make_mock_parent()
-        with patch("tools.delegate_tool._build_child_agent") as MockBuild:
+        with patch("agent.subagents.spawn._build_child_agent") as MockBuild:
             MockBuild.return_value = _make_mock_child(empty=True)
             tasks = [
                 {"goal": "Investigate module A", "context": None},
@@ -150,7 +150,7 @@ class TestEmptyToolsetValidation(unittest.TestCase):
                 {"role": "assistant", "content": "ok"},
             ],
         }
-        with patch("tools.delegate_tool._build_child_agent") as MockBuild:
+        with patch("agent.subagents.spawn._build_child_agent") as MockBuild:
             MockBuild.side_effect = [empty, valid]
             tasks = [
                 {"goal": "Investigate empty task", "context": None},
@@ -167,7 +167,7 @@ class TestEmptyToolsetValidation(unittest.TestCase):
     def test_error_entry_has_required_fields(self):
         """Error entry must carry fields the parent expects in any result."""
         parent = _make_mock_parent()
-        with patch("tools.delegate_tool._build_child_agent") as MockBuild:
+        with patch("agent.subagents.spawn._build_child_agent") as MockBuild:
             MockBuild.return_value = _make_mock_child(empty=True)
             result = json.loads(delegate_task(goal="foo", parent_agent=parent))
 

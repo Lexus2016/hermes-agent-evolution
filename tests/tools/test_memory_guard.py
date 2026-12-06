@@ -212,7 +212,7 @@ class TestStripAction:
         assert STRIP_REPLACEMENT in stored
 
     def test_strip_result_is_scanner_clean(self, make_store):
-        from tools.threat_patterns import scan_for_threats
+        from approval.threat_patterns import scan_for_threats
 
         store = make_store(guard=self._guard())
         store.add("memory", POISON, source_class="external_tool", trust_tier="low")
@@ -369,7 +369,7 @@ class TestReplaceGated:
         assert store.search("memory")[0]["text"] == "harmless original"
 
     def test_replace_strip_cleans(self, make_store):
-        from tools.threat_patterns import scan_for_threats
+        from approval.threat_patterns import scan_for_threats
 
         guard = MemoryGuardPolicy(
             rules=[MemoryGuardRule("strip", frozenset(), "s")], default_action="block"

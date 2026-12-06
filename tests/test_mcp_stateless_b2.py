@@ -23,7 +23,7 @@ import pytest
 
 def _make_server(stateless: bool = False):
     """Build an MCPServerTask instance (bypass __init__ heavy deps)."""
-    from tools.mcp_tool import MCPServerTask
+    from tools.mcp.client import MCPServerTask
 
     srv = MCPServerTask.__new__(MCPServerTask)
     srv.name = "test-server"

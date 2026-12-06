@@ -16,7 +16,7 @@ import json
 import threading
 from unittest.mock import MagicMock, patch
 
-from tools.delegate_tool import (
+from agent.subagents.spawn import (
     _marker_token,
     delegate_task,
     expand_template_markers,
@@ -149,7 +149,7 @@ def test_batch_with_known_marker_proceeds_after_substitution():
     # A goal carrying <NOW-ISO> must be substituted and dispatched, not
     # rejected — the exact silent no-op reported in issue #95.
     goal = "Record the pipeline run timestamp <NOW-ISO> in the output file"
-    with patch("tools.delegate_tool._run_single_child") as mock_run:
+    with patch("agent.subagents.spawn._run_single_child") as mock_run:
         mock_run.side_effect = [_completed(0), _completed(1)]
         result = _call([{"goal": GOOD_A}, {"goal": goal}])
     assert "error" not in result
@@ -233,7 +233,7 @@ def test_batch_with_date_marker_proceeds_after_substitution():
     # The exact production shape that regressed: a goal carrying the cron
     # {date} marker must be substituted and dispatched, not rejected.
     goal = "write EVOLUTION/research/{date}.md from the gathered notes"
-    with patch("tools.delegate_tool._run_single_child") as mock_run:
+    with patch("agent.subagents.spawn._run_single_child") as mock_run:
         mock_run.side_effect = [_completed(0), _completed(1)]
         result = _call([{"goal": GOOD_A}, {"goal": goal}])
     assert "error" not in result

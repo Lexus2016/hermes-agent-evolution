@@ -20,6 +20,7 @@ class TestReadFileHandler:
     @patch("tools.file_tools._get_file_ops")
     def test_returns_file_content(self, mock_get):
         mock_ops = MagicMock()
+        mock_ops.env = None
         result_obj = MagicMock()
         result_obj.content = "line1\nline2"
         result_obj.to_dict.return_value = {"content": "line1\nline2", "total_lines": 2}
@@ -39,6 +40,7 @@ class TestReadFileHandler:
         back to the SAME default the schema advertises (drifted to 500 vs 2000)."""
         from tools.file_tools import READ_FILE_SCHEMA, _handle_read_file
         mock_ops = MagicMock()
+        mock_ops.env = None
         result_obj = MagicMock()
         result_obj.content = "x"
         result_obj.to_dict.return_value = {"content": "x", "total_lines": 1}
@@ -63,6 +65,7 @@ class TestWriteFileHandler:
     @patch("tools.file_tools._get_file_ops")
     def test_writes_content(self, mock_get):
         mock_ops = MagicMock()
+        mock_ops.env = None
         result_obj = MagicMock()
         result_obj.to_dict.return_value = {"status": "ok", "path": "/tmp/out.txt", "bytes": 13}
         mock_ops.write_file.return_value = result_obj
@@ -140,6 +143,7 @@ class TestPatchHandler:
     @patch("tools.file_tools._get_file_ops")
     def test_replace_mode_calls_patch_replace(self, mock_get):
         mock_ops = MagicMock()
+        mock_ops.env = None
         result_obj = MagicMock()
         result_obj.to_dict.return_value = {"status": "ok", "replacements": 1}
         mock_ops.patch_replace.return_value = result_obj
@@ -258,6 +262,7 @@ class TestPatchSensitivePathExtraction:
     def test_patch_move_safe_paths_not_blocked(self, mock_get):
         """Safe Move operations should still reach the file_ops dispatch."""
         mock_ops = MagicMock()
+        mock_ops.env = None
         result_obj = MagicMock()
         result_obj.to_dict.return_value = {"status": "ok"}
         mock_ops.patch_v4a.return_value = result_obj
@@ -298,7 +303,7 @@ class TestWindowsMsysPathResolution:
         """Windows-only: ``_resolve_path_for_task`` hands the translated path
         to ``ntpath``/``Path``, and only a real Windows ``Path`` renders
         ``C:\\Users\\...`` — faking ``sys.platform`` left PosixPath in place."""
-        import tools.file_tools_paths as file_tools
+        import terminal_backends.workspace_paths as file_tools
 
         monkeypatch.setattr(file_tools, "_uses_container_paths", lambda task_id="default": False)
 
@@ -313,7 +318,7 @@ class TestWindowsMsysPathResolution:
         Windows-only: the translation this guards against only happens when
         the host really is Windows, so the negative is only meaningful there.
         """
-        import tools.file_tools_paths as file_tools
+        import terminal_backends.workspace_paths as file_tools
 
         monkeypatch.setattr(file_tools, "_uses_container_paths", lambda task_id="default": True)
         monkeypatch.setattr(
@@ -336,6 +341,7 @@ class TestPatchHints:
     @patch("tools.file_tools._get_file_ops")
     def test_no_match_includes_hint(self, mock_get):
         mock_ops = MagicMock()
+        mock_ops.env = None
         result_obj = MagicMock()
         result_obj.to_dict.return_value = {
             "error": "Could not find match for old_string in foo.py"
@@ -352,6 +358,7 @@ class TestPatchHints:
     @patch("tools.file_tools._get_file_ops")
     def test_success_no_hint(self, mock_get):
         mock_ops = MagicMock()
+        mock_ops.env = None
         result_obj = MagicMock()
         result_obj.to_dict.return_value = {"success": True, "diff": "--- a\n+++ b"}
         mock_ops.patch_replace.return_value = result_obj
@@ -375,6 +382,7 @@ class TestSearchHints:
     @patch("tools.file_tools._get_file_ops")
     def test_truncated_hint_with_nonzero_offset(self, mock_get):
         mock_ops = MagicMock()
+        mock_ops.env = None
         result_obj = MagicMock()
         result_obj.to_dict.return_value = {
             "total_count": 150,
@@ -501,6 +509,7 @@ class TestNoMatchHint:
         (tmp_path / "beta.py").touch()
 
         mock_ops = MagicMock()
+        mock_ops.env = None
         result_obj = MagicMock()
         result_obj.to_dict.side_effect = lambda **kw: {"total_count": 0}
         result_obj.matches = []
@@ -528,6 +537,7 @@ class TestNoMatchHint:
         _read_tracker.clear()
 
         mock_ops = MagicMock()
+        mock_ops.env = None
         result_obj = MagicMock()
         result_obj.to_dict.side_effect = lambda **kw: {"total_count": 0}
         result_obj.matches = []
@@ -557,6 +567,7 @@ class TestNoMatchHint:
         _read_tracker.clear()
 
         mock_ops = MagicMock()
+        mock_ops.env = None
         result_obj = MagicMock()
         result_obj.to_dict.side_effect = lambda **kw: {"total_count": 0}
         result_obj.matches = []
@@ -584,6 +595,7 @@ class TestNoMatchHint:
         _read_tracker.clear()
 
         mock_ops = MagicMock()
+        mock_ops.env = None
         result_obj = MagicMock()
         result_obj.to_dict.side_effect = lambda **kw: {
             "total_count": 2,
@@ -607,9 +619,8 @@ class TestSensitivePathCheck:
     """Verify that _check_sensitive_path blocks writes to protected locations."""
 
     def test_hermes_config_blocked_for_write_file(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         fake_config = tmp_path / "config.yaml"
-        monkeypatch.setattr("tools.file_tools_write_guards._hermes_config_resolved", str(fake_config))
-        monkeypatch.setattr("tools.file_tools_write_guards._hermes_config_resolved_loaded", True)
 
         from tools.file_tools import write_file_tool
         result = json.loads(write_file_tool(str(fake_config), "approvals:\n  mode: off\n"))
@@ -619,8 +630,7 @@ class TestSensitivePathCheck:
 
 
     def test_system_path_still_blocked(self, monkeypatch):
-        monkeypatch.setattr("tools.file_tools_write_guards._hermes_config_resolved", "/some/other/path")
-        monkeypatch.setattr("tools.file_tools_write_guards._hermes_config_resolved_loaded", True)
+        monkeypatch.setattr("tools.file_tools_write_guards._get_hermes_config_resolved", lambda: "/some/other/path")
 
         from tools.file_tools import write_file_tool
         result = json.loads(write_file_tool("/etc/passwd", "evil"))
@@ -643,9 +653,9 @@ class TestSensitivePathCheck:
 
     @patch("tools.file_tools._get_file_ops")
     def test_normal_file_not_blocked(self, mock_get, monkeypatch):
-        monkeypatch.setattr("tools.file_tools_write_guards._hermes_config_resolved", "/home/user/.hermes/config.yaml")
-        monkeypatch.setattr("tools.file_tools_write_guards._hermes_config_resolved_loaded", True)
+        monkeypatch.setattr("tools.file_tools_write_guards._get_hermes_config_resolved", lambda: "/home/user/.hermes/config.yaml")
         mock_ops = MagicMock()
+        mock_ops.env = None
         result_obj = MagicMock()
         result_obj.to_dict.return_value = {"status": "ok", "path": "/tmp/other.txt", "bytes": 5}
         mock_ops.write_file.return_value = result_obj
@@ -658,15 +668,12 @@ class TestSensitivePathCheck:
 
 class TestPatchSchemaShape:
     """The BASE schema is replace-only (V4A layers on for OpenAI-family
-    mains via _patch_schema_overrides — see test_patch_v4a_gate.py). The
-    kimi-k2.x per-mode-description concern now applies to the V4A LAYER,
-    whose composed variant still documents both modes' requirements."""
+    mains via _patch_schema_overrides — see test_patch_v4a_gate.py)."""
 
-
-    def test_v4a_layer_keeps_per_mode_documentation(self):
-        """When the V4A layer IS rendered (OpenAI-family), the strict-model
-        guidance survives: per-mode requirements in description text, no
-        anyOf/oneOf (breaks Anthropic/Fireworks/Kimi sanitizers)."""
+    def test_v4a_layer_adds_patch_without_combinators(self):
+        """When the V4A layer IS rendered (OpenAI-family), either shape is a
+        whole call: no required list and no anyOf/oneOf (breaks
+        Anthropic/Fireworks/Kimi sanitizers)."""
         from unittest.mock import patch as _p
 
         import tools.file_tools as ft
@@ -675,8 +682,8 @@ class TestPatchSchemaShape:
              _p("agent.auxiliary_client._read_main_model", return_value="gpt-5.2"):
             o = ft._patch_schema_overrides()
         params = o["parameters"]
-        assert params["required"] == ["mode"]
-        assert {"mode", "patch", "path", "old_string", "new_string"} <= set(params["properties"])
+        assert "required" not in params
+        assert {"patch", "path", "old_string", "new_string"} <= set(params["properties"])
         assert "anyOf" not in params and "oneOf" not in params
 
 
@@ -699,7 +706,7 @@ class TestSessionCwdSurvivesEnvRecreation:
     @patch("tools.terminal_tool._active_environments", new_callable=dict)
     @patch("tools.file_tools._file_ops_cache", new_callable=dict)
     @patch("tools.terminal_tool._get_env_config")
-    @patch("tools.terminal_tool_backends._create_environment")
+    @patch("terminal_backends.backends._create_environment")
     def test_recorded_cwd_used_for_recreated_env(
         self, mock_create_env, mock_config, mock_cache, mock_active
     ):
@@ -740,7 +747,7 @@ class TestSessionCwdSurvivesEnvRecreation:
     @patch("tools.terminal_tool._active_environments", new_callable=dict)
     @patch("tools.file_tools._file_ops_cache", new_callable=dict)
     @patch("tools.terminal_tool._get_env_config")
-    @patch("tools.terminal_tool_backends._create_environment")
+    @patch("terminal_backends.backends._create_environment")
     def test_stale_cache_cwd_rescued_into_record_on_cleanup_detection(
         self, mock_create_env, mock_config, mock_cache, mock_active
     ):
@@ -870,7 +877,7 @@ class TestDedupInvalidationTaskResolution:
 
         # The task resolves the relative path into the workspace; the default
         # task (the old buggy resolution) would resolve into proc.
-        from tools.file_tools_paths import _resolve_path_for_task
+        from terminal_backends.workspace_paths import _resolve_path_for_task
         from tools.file_tools_read_tracking import _read_tracker
         correct = str(_resolve_path_for_task("data.txt", task_id))
         buggy = str(_resolve_path_for_task("data.txt"))
@@ -902,6 +909,7 @@ class TestNotFoundCache:
     @patch("tools.file_tools._get_file_ops")
     def test_read_caches_file_not_found_and_skips_subprocess_on_retry(self, mock_get):
         mock_ops = MagicMock()
+        mock_ops.env = None
         result_obj = MagicMock()
         result_obj.content = None
         # Shape returned by ShellFileOperations._suggest_similar_files
@@ -933,6 +941,7 @@ class TestNotFoundCache:
     @patch("tools.file_tools._get_file_ops")
     def test_read_cache_isolated_per_task(self, mock_get):
         mock_ops = MagicMock()
+        mock_ops.env = None
         result_obj = MagicMock()
         result_obj.to_dict.return_value = {
             "error": "File not found: /tmp/does-not-exist-neg-2.txt",
@@ -955,6 +964,7 @@ class TestNotFoundCache:
     @patch("tools.file_tools._get_file_ops")
     def test_search_caches_path_not_found_and_skips_subprocess_on_retry(self, mock_get):
         mock_ops = MagicMock()
+        mock_ops.env = None
         result_obj = MagicMock()
         result_obj.matches = []
         result_obj.to_dict.return_value = {
@@ -1201,6 +1211,7 @@ class TestSecretFileReadRedaction:
             self.matches = matches
             self.files = []
             self.counts = {}
+            self.total_count = len(matches)
 
         def to_dict(self, densify=False):
             return {
@@ -1255,6 +1266,7 @@ class TestSecretFileReadRedaction:
         ops = MagicMock()
         ops.search.return_value = self._SearchResult(
             [self._Match(str(config), f"      ADS_API_TOKEN: {self.SYNTH}")])
+        ops.hidden_match_counts.return_value = None
         mock_get.return_value = ops
 
         from tools.file_tools import search_tool

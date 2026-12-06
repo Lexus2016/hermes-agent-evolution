@@ -5,7 +5,7 @@ import pytest
 import hermes_telemetry as tel
 
 # OTel is an opt-in extra (pyproject `otel`); skip cleanly if it's absent.
-pytest.importorskip("opentelemetry")
+pytest.importorskip("opentelemetry.sdk.trace.export")
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 
 

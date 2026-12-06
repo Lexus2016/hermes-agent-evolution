@@ -8,7 +8,7 @@ against the tool's JSON Schema before dispatch.
 
 from unittest.mock import patch
 
-import model_tools
+import tools.schemas
 from tools.arg_coercion import (
     coerce_tool_args,
     _coerce_value,
@@ -131,7 +131,7 @@ class TestCoerceToolArgs:
         the literal array string to the tool.
         """
         schema = self._mock_schema({"path": {"type": "string"}})
-        with patch("model_tools.registry.get_schema", return_value=schema):
+        with patch("tools.arg_coercion.registry.get_schema", return_value=schema):
             args = {"path": '["path/a", "path/b"]'}
             result = coerce_tool_args("test_tool", args)
             assert result["path"] == "path/a"
@@ -139,7 +139,7 @@ class TestCoerceToolArgs:
     def test_stringified_single_element_array_on_string_param(self):
         """Single-element stringified array also unwrapped."""
         schema = self._mock_schema({"path": {"type": "string"}})
-        with patch("model_tools.registry.get_schema", return_value=schema):
+        with patch("tools.arg_coercion.registry.get_schema", return_value=schema):
             args = {"path": '["only.py"]'}
             result = coerce_tool_args("test_tool", args)
             assert result["path"] == "only.py"
@@ -147,7 +147,7 @@ class TestCoerceToolArgs:
     def test_plain_string_path_not_affected_by_array_guard(self):
         """A normal string path must pass through unchanged."""
         schema = self._mock_schema({"path": {"type": "string"}})
-        with patch("model_tools.registry.get_schema", return_value=schema):
+        with patch("tools.arg_coercion.registry.get_schema", return_value=schema):
             args = {"path": "src/main.py"}
             result = coerce_tool_args("test_tool", args)
             assert result["path"] == "src/main.py"
@@ -155,7 +155,7 @@ class TestCoerceToolArgs:
     def test_stringified_array_of_non_strings_left_alone(self):
         """A JSON array of numbers on a string-typed param is NOT mangled."""
         schema = self._mock_schema({"path": {"type": "string"}})
-        with patch("model_tools.registry.get_schema", return_value=schema):
+        with patch("tools.arg_coercion.registry.get_schema", return_value=schema):
             args = {"path": "[1, 2, 3]"}
             result = coerce_tool_args("test_tool", args)
             assert result["path"] == "[1, 2, 3]"
@@ -163,7 +163,7 @@ class TestCoerceToolArgs:
     def test_malformed_bracket_string_left_alone(self):
         """A string starting with '[' but not valid JSON is untouched."""
         schema = self._mock_schema({"path": {"type": "string"}})
-        with patch("model_tools.registry.get_schema", return_value=schema):
+        with patch("tools.arg_coercion.registry.get_schema", return_value=schema):
             args = {"path": "[not-json-at-all"}
             result = coerce_tool_args("test_tool", args)
             assert result["path"] == "[not-json-at-all"
@@ -172,7 +172,7 @@ class TestCoerceToolArgs:
         """#1681 — bracket-wrapped comma-separated path list (not valid
         JSON, so json.loads fails) should still extract the first path."""
         schema = self._mock_schema({"path": {"type": "string"}})
-        with patch("model_tools.registry.get_schema", return_value=schema):
+        with patch("tools.arg_coercion.registry.get_schema", return_value=schema):
             args = {"path": "[path/a, path/b]"}
             result = coerce_tool_args("test_tool", args)
             assert result["path"] == "path/a"
@@ -181,7 +181,7 @@ class TestCoerceToolArgs:
         """#1681 — bare comma-separated path list (no brackets) also
         extracts the first path."""
         schema = self._mock_schema({"path": {"type": "string"}})
-        with patch("model_tools.registry.get_schema", return_value=schema):
+        with patch("tools.arg_coercion.registry.get_schema", return_value=schema):
             args = {"path": "src/main.py, src/utils.py"}
             result = coerce_tool_args("test_tool", args)
             assert result["path"] == "src/main.py"
@@ -189,7 +189,7 @@ class TestCoerceToolArgs:
     def test_comma_in_sentence_not_mangled(self):
         """#1681 — a normal sentence containing a comma is NOT a path list."""
         schema = self._mock_schema({"path": {"type": "string"}})
-        with patch("model_tools.registry.get_schema", return_value=schema):
+        with patch("tools.arg_coercion.registry.get_schema", return_value=schema):
             args = {"path": "just a comma, in a sentence"}
             result = coerce_tool_args("test_tool", args)
             assert result["path"] == "just a comma, in a sentence"
@@ -197,14 +197,14 @@ class TestCoerceToolArgs:
     def test_bare_word_comma_not_path_list(self):
         """#1681 — 'value1, value2' (no path separators in rest) untouched."""
         schema = self._mock_schema({"path": {"type": "string"}})
-        with patch("model_tools.registry.get_schema", return_value=schema):
+        with patch("tools.arg_coercion.registry.get_schema", return_value=schema):
             args = {"path": "value1, value2"}
             result = coerce_tool_args("test_tool", args)
             assert result["path"] == "value1, value2"
 
     def test_content_param_with_commas_not_truncated(self):
         schema = self._mock_schema({"content": {"type": "string"}})
-        with patch("model_tools.registry.get_schema", return_value=schema):
+        with patch("tools.arg_coercion.registry.get_schema", return_value=schema):
             args = {"content": "line one, line two, line three"}
             result = coerce_tool_args("test_tool", args)
             assert result["content"] == "line one, line two, line three"
@@ -219,7 +219,7 @@ class TestCoerceToolArgs:
         schema = self._mock_schema({
             "path": {"type": ["string", "array"]},
         })
-        with patch("model_tools.registry.get_schema", return_value=schema):
+        with patch("tools.arg_coercion.registry.get_schema", return_value=schema):
             args = {"path": '["a.py", "b.py"]'}
             result = coerce_tool_args("test_tool", args)
             assert result["path"] == ["a.py", "b.py"]
@@ -230,7 +230,7 @@ class TestCoerceToolArgs:
         """#2953 — a bare string on an array|null union must be wrapped into
         a single-element list instead of reaching the tool malformed."""
         schema = self._mock_schema({"tags": {"type": ["array", "null"]}})
-        with patch("model_tools.registry.get_schema", return_value=schema):
+        with patch("tools.arg_coercion.registry.get_schema", return_value=schema):
             args = {"tags": "urgent"}
             result = coerce_tool_args("test_tool", args)
             assert result["tags"] == ["urgent"]
@@ -239,7 +239,7 @@ class TestCoerceToolArgs:
         """#2953 — a comma-separated string on an array|null union is still
         split into a real list (existing path preserved)."""
         schema = self._mock_schema({"tags": {"type": ["array", "null"]}})
-        with patch("model_tools.registry.get_schema", return_value=schema):
+        with patch("tools.arg_coercion.registry.get_schema", return_value=schema):
             args = {"tags": "urgent, review"}
             result = coerce_tool_args("test_tool", args)
             assert result["tags"] == ["urgent", "review"]
@@ -248,7 +248,7 @@ class TestCoerceToolArgs:
         """#2953 — a bare string on a string|array union stays a string
         (string branch is type-valid; do not mangle it)."""
         schema = self._mock_schema({"path": {"type": ["array", "string"]}})
-        with patch("model_tools.registry.get_schema", return_value=schema):
+        with patch("tools.arg_coercion.registry.get_schema", return_value=schema):
             args = {"path": "src/main.py"}
             result = coerce_tool_args("test_tool", args)
             assert result["path"] == "src/main.py"
@@ -259,7 +259,7 @@ class TestCoerceToolArgs:
         import logging
 
         schema = self._mock_schema({"tags": {"type": ["array", "null"]}})
-        with patch("model_tools.registry.get_schema", return_value=schema):
+        with patch("tools.arg_coercion.registry.get_schema", return_value=schema):
             with caplog.at_level(logging.WARNING, logger="model_tools"):
                 result = coerce_tool_args("test_tool", {"tags": "urgent"})
             assert result["tags"] == ["urgent"]
@@ -333,17 +333,17 @@ class TestParseStringifiedArrayToList:
     """Unit tests for the _parse_stringified_array_to_list helper."""
 
     def test_json_array_of_strings(self):
-        from model_tools import _parse_stringified_array_to_list
+        from tools.arg_coercion import _parse_stringified_array_to_list
 
         assert _parse_stringified_array_to_list('["a.py", "b.py"]') == ["a.py", "b.py"]
 
     def test_single_element_json_array(self):
-        from model_tools import _parse_stringified_array_to_list
+        from tools.arg_coercion import _parse_stringified_array_to_list
 
         assert _parse_stringified_array_to_list('["only.py"]') == ["only.py"]
 
     def test_comma_separated_paths(self):
-        from model_tools import _parse_stringified_array_to_list
+        from tools.arg_coercion import _parse_stringified_array_to_list
 
         assert _parse_stringified_array_to_list("src/a.py, src/b.py") == [
             "src/a.py",
@@ -351,7 +351,7 @@ class TestParseStringifiedArrayToList:
         ]
 
     def test_bracket_non_json_paths(self):
-        from model_tools import _parse_stringified_array_to_list
+        from tools.arg_coercion import _parse_stringified_array_to_list
 
         assert _parse_stringified_array_to_list("[src/a.py, src/b.py]") == [
             "src/a.py",
@@ -359,23 +359,23 @@ class TestParseStringifiedArrayToList:
         ]
 
     def test_non_path_comma_string_returns_none(self):
-        from model_tools import _parse_stringified_array_to_list
+        from tools.arg_coercion import _parse_stringified_array_to_list
 
         assert _parse_stringified_array_to_list("hello, world") is None
 
     def test_json_array_of_numbers_returns_none(self):
-        from model_tools import _parse_stringified_array_to_list
+        from tools.arg_coercion import _parse_stringified_array_to_list
 
         assert _parse_stringified_array_to_list("[1, 2, 3]") is None
 
     def test_plain_path_returns_none(self):
         """A single path with no comma is not a list."""
-        from model_tools import _parse_stringified_array_to_list
+        from tools.arg_coercion import _parse_stringified_array_to_list
 
         assert _parse_stringified_array_to_list("src/main.py") is None
 
     def test_non_string_returns_none(self):
-        from model_tools import _parse_stringified_array_to_list
+        from tools.arg_coercion import _parse_stringified_array_to_list
 
         assert _parse_stringified_array_to_list(None) is None
         assert _parse_stringified_array_to_list(123) is None

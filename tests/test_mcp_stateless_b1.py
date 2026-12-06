@@ -12,7 +12,7 @@ import pytest
 
 def _make_server():
     """Build an MCPServerTask instance (bypass __init__ heavy deps)."""
-    from tools.mcp_tool import MCPServerTask
+    from tools.mcp.client import MCPServerTask
 
     srv = MCPServerTask.__new__(MCPServerTask)
     srv.name = "test-server"
@@ -26,7 +26,7 @@ class TestStatelessFlag:
         """Without HERMES_MCP_STATELESS, _stateless_enabled must be False."""
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("HERMES_MCP_STATELESS", None)
-            from tools.mcp_tool import MCPServerTask
+            from tools.mcp.client import MCPServerTask
 
             srv = MCPServerTask.__new__(MCPServerTask)
             MCPServerTask.__init__(srv, "test")
@@ -34,21 +34,21 @@ class TestStatelessFlag:
 
     def test_flag_on_with_1(self):
         with patch.dict(os.environ, {"HERMES_MCP_STATELESS": "1"}):
-            from tools.mcp_tool import MCPServerTask
+            from tools.mcp.client import MCPServerTask
 
             srv = MCPServerTask("test")
             assert srv._stateless_enabled is True
 
     def test_flag_on_with_true(self):
         with patch.dict(os.environ, {"HERMES_MCP_STATELESS": "true"}):
-            from tools.mcp_tool import MCPServerTask
+            from tools.mcp.client import MCPServerTask
 
             srv = MCPServerTask("test")
             assert srv._stateless_enabled is True
 
     def test_flag_off_with_empty(self):
         with patch.dict(os.environ, {"HERMES_MCP_STATELESS": ""}):
-            from tools.mcp_tool import MCPServerTask
+            from tools.mcp.client import MCPServerTask
 
             srv = MCPServerTask("test")
             assert srv._stateless_enabled is False

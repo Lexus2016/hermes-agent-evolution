@@ -7,7 +7,7 @@ is enabled.
 
 from unittest.mock import patch
 
-from tools.tool_search import CatalogEntry, ToolSearchConfig, dispatch_tool_search
+from tools.deferral import CatalogEntry, ToolSearchConfig, dispatch_tool_search
 
 
 def _entry(name, description):
@@ -31,7 +31,7 @@ def _hits_bm25_suboptimal():
 def test_tool_search_default_off_preserves_bm25_order():
     cfg = ToolSearchConfig.from_raw(None)
     with (
-        patch("tools.tool_search.search_catalog", return_value=_hits_bm25_suboptimal()),
+        patch("tools.deferral.search_catalog", return_value=_hits_bm25_suboptimal()),
         patch("hermes_cli.config.load_config", return_value={}),
         patch("hermes_cli.config.load_config_readonly", return_value={}),
     ):
@@ -45,7 +45,7 @@ def test_tool_search_default_off_preserves_bm25_order():
 def test_tool_search_listwise_rerank_promotes_best_match():
     cfg = ToolSearchConfig.from_raw(None)
     with (
-        patch("tools.tool_search.search_catalog", return_value=_hits_bm25_suboptimal()),
+        patch("tools.deferral.search_catalog", return_value=_hits_bm25_suboptimal()),
         patch("hermes_cli.config.load_config", return_value={"skill_routing": {"listwise_rerank": True}}),
         patch("hermes_cli.config.load_config_readonly", return_value={"skill_routing": {"listwise_rerank": True}}),
     ):
@@ -62,7 +62,7 @@ def test_tool_search_listwise_rerank_promotes_best_match():
 def test_tool_search_rerank_failure_degrades_gracefully():
     cfg = ToolSearchConfig.from_raw(None)
     with (
-        patch("tools.tool_search.search_catalog", return_value=_hits_bm25_suboptimal()),
+        patch("tools.deferral.search_catalog", return_value=_hits_bm25_suboptimal()),
         patch("agent.skill_routing.maybe_rerank_hits", side_effect=RuntimeError("boom")),
         patch("hermes_cli.config.load_config", return_value={"skill_routing": {"listwise_rerank": True}}),
         patch("hermes_cli.config.load_config_readonly", return_value={"skill_routing": {"listwise_rerank": True}}),

@@ -24,7 +24,7 @@ import pytest
 
 def test_enrichment_lists_available_prompts(monkeypatch):
     """available_prompts must carry the real prompt names from the server."""
-    from tools import mcp_tool
+    from tools.mcp import client as mcp_tool
 
     server = MagicMock()
     server._rpc_lock = MagicMock()
@@ -47,7 +47,7 @@ def test_enrichment_lists_available_prompts(monkeypatch):
 
 def test_enrichment_hint_for_skill_like_name():
     """A name with '-' must get the skill_view suggestion in the hint."""
-    from tools import mcp_tool
+    from tools.mcp import client as mcp_tool
 
     monkeypatch_holder = pytest.MonkeyPatch()
     monkeypatch_holder.setattr(mcp_tool, "_run_on_mcp_loop", lambda fn, timeout=30: [])
@@ -63,7 +63,7 @@ def test_enrichment_hint_for_skill_like_name():
 
 def test_enrichment_hint_for_underscore_name():
     """A name with '_' must also get the skill_view suggestion."""
-    from tools import mcp_tool
+    from tools.mcp import client as mcp_tool
 
     mp = pytest.MonkeyPatch()
     mp.setattr(mcp_tool, "_run_on_mcp_loop", lambda fn, timeout=30: [])
@@ -78,7 +78,7 @@ def test_enrichment_hint_for_underscore_name():
 
 def test_enrichment_hint_for_plain_name_no_skill_suggestion():
     """A name without '-' or '_' must NOT get the skill_view suggestion."""
-    from tools import mcp_tool
+    from tools.mcp import client as mcp_tool
 
     mp = pytest.MonkeyPatch()
     mp.setattr(mcp_tool, "_run_on_mcp_loop", lambda fn, timeout=30: [])
@@ -94,7 +94,7 @@ def test_enrichment_hint_for_plain_name_no_skill_suggestion():
 def test_enrichment_degrades_gracefully_when_list_fails():
     """If the list_prompts call itself raises, available_prompts must be []
     and the hint must still be a usable string (no exception escapes)."""
-    from tools import mcp_tool
+    from tools.mcp import client as mcp_tool
 
     def boom(fn, timeout=30):
         raise RuntimeError("server gone")

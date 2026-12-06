@@ -22,7 +22,7 @@ from tools.file_operations import (
     _enrich_search_parse_error,
     classify_file_error,
 )
-from tools.environments.local import LocalEnvironment
+from terminal_backends.local import LocalEnvironment
 
 
 def _ops(root):

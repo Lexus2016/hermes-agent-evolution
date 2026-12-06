@@ -16,14 +16,11 @@ import time
 import unittest
 from unittest.mock import MagicMock, patch
 
-from tools.delegate_tool_config import MAX_DEPTH
-from tools.delegate_tool import (
-    DelegateEvent,
+from tools.delegate_task_tool import DELEGATE_TASK_SCHEMA, check_delegate_requirements
+from agent.subagents.progress import DelegateEvent, _LEGACY_EVENT_MAP
+from agent.subagents.spawn import (
     DELEGATE_BLOCKED_TOOLS,
-    DELEGATE_TASK_SCHEMA,
     _get_max_concurrent_children,
-    _LEGACY_EVENT_MAP,
-    check_delegate_requirements,
     delegate_task,
     _build_child_agent,
     _build_child_progress_callback,
@@ -33,12 +30,16 @@ from tools.delegate_tool import (
     _extract_output_tail,
     _strip_blocked_tools,
     _resolve_child_credential_pool,
-    _resolve_delegation_credentials,
-    _inherit_parent_base_url,
 )
 import types
-from tools.delegate_tool import _load_config
-from hermes_state import SessionDB
+from agent.subagents.config import (
+    MAX_DEPTH,
+    _inherit_parent_base_url,
+    _load_config,
+    _resolve_delegation_credentials,
+)
+from persistence.conversation.sessions import NewSession
+from persistence_assembly import Persistence, open_persistence, profile_scope
 
 
 def _make_mock_parent(depth=0):
@@ -97,7 +98,7 @@ class TestDelegateRequirements(unittest.TestCase):
         """The top-level description must stay compact while keeping every
         contract that exists nowhere else in the schema (keyword-level, not
         prose-literal, so rewording doesn't break CI)."""
-        from tools.delegate_tool import _build_top_level_description
+        from tools.delegate_task_tool import _build_top_level_description
 
         desc = _build_top_level_description()
         # Compaction ceiling: the old description was ~4,000 chars.
@@ -124,19 +125,19 @@ class TestDelegateRequirements(unittest.TestCase):
         """Concurrency reaches the model through the tasks parameter
         description; the depth ceiling lives in the top-level description's
         depth-derived recursion rule (role param is gone)."""
-        from tools.delegate_tool import _build_dynamic_schema_overrides
+        from tools.delegate_task_tool import _build_dynamic_schema_overrides
         from tools.registry import registry
 
         with (
-            patch("tools.delegate_tool._get_max_concurrent_children", return_value=7),
-            patch("tools.delegate_tool._get_max_spawn_depth", return_value=4),
-            patch("tools.delegate_tool._get_orchestrator_enabled", return_value=True),
+            patch("tools.delegate_task_tool._get_max_concurrent_children", return_value=7),
+            patch("tools.delegate_task_tool._get_max_spawn_depth", return_value=4),
+            patch("tools.delegate_task_tool._get_orchestrator_enabled", return_value=True),
         ):
             overrides = _build_dynamic_schema_overrides()
             definition = registry.get_definitions({"delegate_task"})[0]["function"]
 
         for parameters in (overrides["parameters"], definition["parameters"]):
-            self.assertIn("up to 7", parameters["properties"]["tasks"]["description"])
+            self.assertEqual(parameters["properties"]["tasks"]["maxItems"], 7)
             self.assertNotIn("role", parameters["properties"])
         # Depth ceiling now rides the depth-derived recursion rule in the
         # top-level text (only rendered when nesting is available).
@@ -147,7 +148,7 @@ class TestChildSystemPrompt(unittest.TestCase):
     def test_goal_only(self):
         # The task is the child's first user turn, not a second copy in the
         # system prompt (OAuth Anthropic rejects the same text in both roles).
-        from tools.delegate_tool_child_run import _build_child_goal_message
+        from agent.subagents.child_run import _build_child_goal_message
         prompt = _build_child_system_prompt("Fix the tests")
         self.assertNotIn("Fix the tests", prompt)
         self.assertNotIn("CONTEXT", prompt)
@@ -155,9 +156,11 @@ class TestChildSystemPrompt(unittest.TestCase):
         self.assertIn("Fix the tests", goal if isinstance(goal, str) else str(goal))
 
     def test_goal_with_context(self):
+        from agent.subagents.progress import child_task_message
         prompt = _build_child_system_prompt("Fix the tests", "Error: assertion failed in test_foo.py line 42")
-        self.assertIn("CONTEXT", prompt)
-        self.assertIn("assertion failed", prompt)
+        self.assertNotIn("CONTEXT", prompt)
+        goal = child_task_message("Fix the tests", "Error: assertion failed in test_foo.py line 42")
+        self.assertIn("assertion failed", goal)
 
     def test_mind_virus_inoculation_clause(self):
         """#2522: subagents must treat self-propagating instructions as data."""
@@ -268,8 +271,8 @@ class TestStripBlockedTools(unittest.TestCase):
         new blocked tool can't silently leak through as a toolset name
         (regression for issue #43466's 'more robust variant' suggestion).
         """
-        from toolsets import TOOLSETS
-        from tools.delegate_tool import _strip_blocked_tools
+        from tools.toolsets import TOOLSETS
+        from agent.subagents.spawn import _strip_blocked_tools
         # Every toolset whose tools are ALL in the blocklist should be stripped
         for name, defn in TOOLSETS.items():
             tools = defn.get("tools", [])
@@ -289,7 +292,7 @@ class TestStripBlockedTools(unittest.TestCase):
         must instead pass exact one-tool deny toolsets to AIAgent, where
         model_tools applies them after resolving the composite.
         """
-        import model_tools
+        from tools import schemas as tool_schemas
 
         parent = _make_mock_parent()
         parent.enabled_toolsets = ["hermes-cli"]
@@ -323,7 +326,7 @@ class TestStripBlockedTools(unittest.TestCase):
         # execute_code for subagents in v2026.7.30.
         self.assertNotIn("code_execution", disabled)
 
-        definitions = model_tools.get_tool_definitions(
+        definitions = tool_schemas.get_tool_definitions(
             enabled_toolsets=kwargs["enabled_toolsets"],
             disabled_toolsets=disabled,
             quiet_mode=True,
@@ -334,7 +337,7 @@ class TestStripBlockedTools(unittest.TestCase):
         self.assertTrue(DELEGATE_BLOCKED_TOOLS.isdisjoint(names))
 
     def test_orchestrator_composite_regains_only_delegate_task(self):
-        import model_tools
+        from tools import schemas as tool_schemas
 
         parent = _make_mock_parent()
         parent.enabled_toolsets = ["hermes-cli"]
@@ -342,8 +345,8 @@ class TestStripBlockedTools(unittest.TestCase):
 
         with (
             patch("run_agent.AIAgent") as MockAgent,
-            patch("tools.delegate_tool._get_orchestrator_enabled", return_value=True),
-            patch("tools.delegate_tool._get_max_spawn_depth", return_value=2),
+            patch("agent.subagents.spawn._get_orchestrator_enabled", return_value=True),
+            patch("agent.subagents.spawn._get_max_spawn_depth", return_value=2),
         ):
             MockAgent.return_value = MagicMock()
             _build_child_agent(
@@ -361,7 +364,7 @@ class TestStripBlockedTools(unittest.TestCase):
         _, kwargs = MockAgent.call_args
         disabled = kwargs["disabled_toolsets"]
         self.assertNotIn("delegation", disabled)
-        definitions = model_tools.get_tool_definitions(
+        definitions = tool_schemas.get_tool_definitions(
             enabled_toolsets=kwargs["enabled_toolsets"],
             disabled_toolsets=disabled,
             quiet_mode=True,
@@ -401,7 +404,7 @@ class TestDelegateTask(unittest.TestCase):
         result = json.loads(delegate_task(tasks=[{"context": "no goal here"}], parent_agent=parent))
         self.assertIn("error", result)
 
-    @patch("tools.delegate_tool._run_single_child")
+    @patch("agent.subagents.spawn._run_single_child")
     def test_single_task_mode(self, mock_run):
         mock_run.return_value = {
             "task_index": 0, "status": "completed",
@@ -415,7 +418,7 @@ class TestDelegateTask(unittest.TestCase):
         self.assertEqual(result["results"][0]["summary"], "Done!")
         mock_run.assert_called_once()
 
-    @patch("tools.delegate_tool._run_single_child")
+    @patch("agent.subagents.spawn._run_single_child")
     def test_batch_mode(self, mock_run):
         mock_run.side_effect = [
             {"task_index": 0, "status": "completed", "summary": "Result A", "api_calls": 2, "duration_seconds": 3.0},
@@ -433,7 +436,7 @@ class TestDelegateTask(unittest.TestCase):
         self.assertEqual(result["results"][1]["summary"], "Result B")
         self.assertIn("total_duration_seconds", result)
 
-    @patch("tools.delegate_tool._run_single_child")
+    @patch("agent.subagents.spawn._run_single_child")
     def test_batch_mode_accepts_json_string_tasks(self, mock_run):
         mock_run.side_effect = [
             {
@@ -466,7 +469,7 @@ class TestDelegateTask(unittest.TestCase):
         self.assertEqual(result["results"][0]["summary"], "Result A")
         self.assertEqual(result["results"][1]["summary"], "Result B")
 
-    @patch("tools.delegate_tool._run_single_child")
+    @patch("agent.subagents.spawn._run_single_child")
     def test_batch_mode_rejects_non_object_tasks(self, mock_run):
         parent = _make_mock_parent()
 
@@ -478,7 +481,7 @@ class TestDelegateTask(unittest.TestCase):
         self.assertIn("Task 0 must be an object", result["error"])
         mock_run.assert_not_called()
 
-    @patch("tools.delegate_tool._run_single_child")
+    @patch("agent.subagents.spawn._run_single_child")
     def test_batch_mode_rejects_malformed_json_string_tasks(self, mock_run):
         parent = _make_mock_parent()
 
@@ -490,7 +493,7 @@ class TestDelegateTask(unittest.TestCase):
         self.assertIn("could not be parsed as JSON", result["error"])
         mock_run.assert_not_called()
 
-    @patch("tools.delegate_tool._run_single_child")
+    @patch("agent.subagents.spawn._run_single_child")
     def test_batch_capped_at_3(self, mock_run):
         mock_run.return_value = {
             "task_index": 0, "status": "completed",
@@ -505,7 +508,7 @@ class TestDelegateTask(unittest.TestCase):
         self.assertIn("Too many tasks", result["error"])
         mock_run.assert_not_called()
 
-    @patch("tools.delegate_tool._run_single_child")
+    @patch("agent.subagents.spawn._run_single_child")
     def test_batch_ignores_toplevel_goal(self, mock_run):
         """When tasks array is provided, top-level goal/context/toolsets are ignored."""
         mock_run.return_value = {
@@ -522,7 +525,7 @@ class TestDelegateTask(unittest.TestCase):
         call_args = mock_run.call_args_list[0]
         self.assertEqual(call_args.kwargs.get("goal") or call_args[1].get("goal", call_args[0][1] if len(call_args[0]) > 1 else None), "Actual task 1")
 
-    @patch("tools.delegate_tool._run_single_child")
+    @patch("agent.subagents.spawn._run_single_child")
     def test_failed_child_included_in_results(self, mock_run):
         mock_run.return_value = {
             "task_index": 0, "status": "error",
@@ -587,18 +590,16 @@ class TestDelegateTask(unittest.TestCase):
             self.assertEqual(kwargs["api_mode"], parent.api_mode)
 
     def test_child_gets_dedicated_session_db_not_parents_handle(self):
-        """#81267: children must not share the parent's SessionDB object.
+        """#81267: children must not share the parent's store handle.
 
-        cron run_job closes its per-job SessionDB in its finally block while
-        a fire-and-forget background delegation subagent is still flushing on
-        a daemon thread. A SHARED handle then has ``_conn=None`` and every
-        child flush raises ``'NoneType' object has no attribute 'execute'`` —
-        the failure is downgraded to a WARNING and the child's transcript is
-        silently dropped. Each child must own a dedicated connection that no
-        parent teardown can close, released by the child's own close().
+        cron run_job closes its per-job store in its finally block while a fire-and-forget background
+        delegation subagent is still flushing on a daemon thread. A SHARED handle is then closed and every
+        child flush fails; the failure is downgraded to a WARNING and the child's transcript is silently
+        dropped. Each child must own a dedicated reference on the store that no parent teardown can close,
+        released by the child's own close().
         """
         parent = _make_mock_parent(depth=0)
-        parent_db = SessionDB()
+        parent_db = open_persistence(profile_scope(), eager=True)
         parent._session_db = parent_db
         try:
             with patch("run_agent.AIAgent") as MockAgent:
@@ -620,23 +621,25 @@ class TestDelegateTask(unittest.TestCase):
                 self.assertEqual(mock_child._owns_session_db, True)
 
             child_db = kwargs["session_db"]
-            self.assertIsInstance(child_db, SessionDB)
+            self.addCleanup(child_db.close)
+            self.assertIsInstance(child_db, Persistence)
             self.assertIsNot(child_db, parent_db)
+            self.assertEqual(child_db.scope, parent_db.scope)
 
             # Parent teardown (cron run_job finally, gateway session end)
             # must not break the child's handle — the #81267 crash mechanism.
             parent_db.close()
-            self.assertIsNotNone(child_db._conn)
-            child_db.create_session(
+            child_db.sessions.create(NewSession(
                 session_id="child-session-81267",
                 source="subagent",
                 model="test-model",
-            )
+            ))
+            self.assertIsNotNone(child_db.sessions.get("child-session-81267"))
         finally:
             parent_db.close()
 
     def test_child_without_parent_db_still_degrades_to_none(self):
-        """Parent without a SessionDB -> child gets None (pre-fix behaviour).
+        """Parent without a session store -> child gets None (pre-fix behaviour).
 
         The dedicated-handle path must not change the degradation contract:
         a parent that never opened a session store (headless/oneshot runs,
@@ -710,11 +713,11 @@ class TestDelegateTask(unittest.TestCase):
         parent.tool_progress_callback.assert_not_called()
     def test_child_dedicated_db_follows_parents_db_path(self):
         """Per-profile parents: the child's dedicated handle must target the
-        parent's database FILE, not the launch profile's default state.db.
+        parent's profile store, not the launch profile's default state.db.
 
         tui_gateway hands agents dedicated per-profile handles
-        (``SessionDB(db_path=<profile_home>/state.db)`` via
-        ``_transfer_db_to_agent``). A bare ``SessionDB()`` in
+        (``open_persistence(profile_scope(home=<profile_home>))`` via
+        ``_transfer_db_to_agent``). A handle on the current home in
         ``_build_child_agent`` would write the child's transcript into the
         launch profile's db — cross-profile leakage that breaks
         ``parent_session_id`` lineage and ``session_search``.
@@ -723,10 +726,9 @@ class TestDelegateTask(unittest.TestCase):
         from pathlib import Path
 
         with tempfile.TemporaryDirectory() as tmp:
-            profile_db_path = Path(tmp) / "profile-work" / "state.db"
-            profile_db_path.parent.mkdir(parents=True)
+            (profile_home := Path(tmp) / "profile-work").mkdir(parents=True)
             parent = _make_mock_parent(depth=0)
-            parent_db = SessionDB(db_path=profile_db_path)
+            parent_db = open_persistence(profile_scope(home=profile_home), eager=True)
             parent._session_db = parent_db
             child_db = None
             try:
@@ -747,11 +749,11 @@ class TestDelegateTask(unittest.TestCase):
                     _, kwargs = MockAgent.call_args
 
                 child_db = kwargs["session_db"]
-                self.assertIsInstance(child_db, SessionDB)
+                self.assertIsInstance(child_db, Persistence)
                 self.assertIsNot(child_db, parent_db)
-                self.assertEqual(
-                    Path(child_db.db_path).resolve(), Path(parent_db.db_path).resolve()
-                )
+                self.assertEqual((child_db.scope, child_db.scope.profile_dir), (parent_db.scope, profile_home.resolve()))
+                child_db.sessions.create(NewSession(session_id="child-in-profile", source="subagent"))
+                self.assertIsNotNone(parent_db.sessions.get("child-in-profile"))
             finally:
                 if child_db is not None:
                     child_db.close()
@@ -820,11 +822,11 @@ class TestToolNamePreservation(unittest.TestCase):
         """The process-global _last_resolved_tool_names must be restored
         after a subagent completes so the parent's execute_code sandbox
         generates correct imports."""
-        import model_tools
+        from tools import schemas as tool_schemas
 
         parent = _make_mock_parent(depth=0)
         original_tools = ["terminal", "read_file", "web_search", "execute_code", "delegate_task"]
-        model_tools._last_resolved_tool_names = list(original_tools)
+        tool_schemas._last_resolved_tool_names = list(original_tools)
 
         with patch("run_agent.AIAgent") as MockAgent:
             mock_child = MagicMock()
@@ -835,7 +837,7 @@ class TestToolNamePreservation(unittest.TestCase):
 
             delegate_task(goal="Test tool preservation", parent_agent=parent)
 
-        self.assertEqual(model_tools._last_resolved_tool_names, original_tools)
+        self.assertEqual(tool_schemas._last_resolved_tool_names, original_tools)
 
     def test_global_tool_names_restored_after_child_failure(self):
         """Even when the child agent raises, the global must be restored."""
@@ -981,9 +983,9 @@ class TestToolNamePreservation(unittest.TestCase):
         occasionally hallucinate ``acp_command="copilot"`` from the field's
         description and crash subagent runs.
         """
-        from tools.delegate_tool import _build_dynamic_schema_overrides
+        from tools.delegate_task_tool import _build_dynamic_schema_overrides
 
-        with patch("tools.delegate_tool._acp_binary_available", return_value=False):
+        with patch("agent.subagents.spawn._acp_binary_available", return_value=False):
             overrides = _build_dynamic_schema_overrides()
 
         props = overrides["parameters"]["properties"]
@@ -998,28 +1000,11 @@ class TestToolNamePreservation(unittest.TestCase):
             "acp_args", task_item_props, "per-task acp_args must be pruned"
         )
 
-    def test_schema_keeps_acp_command_when_binary_available(self):
-        """Backward compat: when an ACP CLI IS on PATH, schema is unchanged.
-        Users with working ACP setups must still be able to invoke it.
-        """
-        from tools.delegate_tool import _build_dynamic_schema_overrides
-
-        with patch("tools.delegate_tool._acp_binary_available", return_value=True):
-            overrides = _build_dynamic_schema_overrides()
-
-        props = overrides["parameters"]["properties"]
-        self.assertIn("acp_command", props)
-        self.assertIn("acp_args", props)
-
-        task_item_props = props["tasks"]["items"]["properties"]
-        self.assertIn("acp_command", task_item_props)
-        self.assertIn("acp_args", task_item_props)
-
     def test_acp_binary_available_checks_known_clis(self):
         """_acp_binary_available must check the known ACP CLI names via
         shutil.which — guards against typos or accidental list trimming.
         """
-        from tools.delegate_tool import _KNOWN_ACP_BINARIES, _acp_binary_available
+        from agent.subagents.spawn import _KNOWN_ACP_BINARIES, _acp_binary_available
 
         self.assertIn("copilot", _KNOWN_ACP_BINARIES)
 
@@ -1507,7 +1492,7 @@ class TestSubagentCostRollup(unittest.TestCase):
     def test_batch_children_costs_sum_into_parent(self):
         parent = self._make_parent_with_cost_counters(starting_cost=0.00)
 
-        with patch("tools.delegate_tool._run_single_child") as mock_run:
+        with patch("agent.subagents.spawn._run_single_child") as mock_run:
             mock_run.side_effect = [
                 {
                     "task_index": 0,
@@ -1565,7 +1550,7 @@ class TestSubagentCostRollup(unittest.TestCase):
         not invent a fake 'subagent' source — the parent's 'none' stays."""
         parent = self._make_parent_with_cost_counters(starting_cost=0.00)
 
-        with patch("tools.delegate_tool._run_single_child") as mock_run:
+        with patch("agent.subagents.spawn._run_single_child") as mock_run:
             mock_run.return_value = {
                 "task_index": 0,
                 "status": "completed",
@@ -1587,7 +1572,7 @@ class TestSubagentCostRollup(unittest.TestCase):
         parent.session_cost_status = "exact"
         parent.session_cost_source = "openrouter"
 
-        with patch("tools.delegate_tool._run_single_child") as mock_run:
+        with patch("agent.subagents.spawn._run_single_child") as mock_run:
             mock_run.return_value = {
                 "task_index": 0,
                 "status": "completed",
@@ -1609,7 +1594,7 @@ class TestSubagentCostRollup(unittest.TestCase):
         _child_cost_usd.  Rollup must degrade to zero-add silently."""
         parent = self._make_parent_with_cost_counters(starting_cost=0.10)
 
-        with patch("tools.delegate_tool._run_single_child") as mock_run:
+        with patch("agent.subagents.spawn._run_single_child") as mock_run:
             mock_run.return_value = {
                 "task_index": 0,
                 "status": "completed",
@@ -1640,7 +1625,7 @@ class TestBlockedTools(unittest.TestCase):
         self.assertNotIn("execute_code", DELEGATE_BLOCKED_TOOLS)
 
     def test_constants(self):
-        from tools.delegate_tool import (
+        from agent.subagents.spawn import (
             _get_max_spawn_depth, _get_orchestrator_enabled,
             _MIN_SPAWN_DEPTH,
         )
@@ -1996,8 +1981,8 @@ class TestDelegationProviderIntegration(unittest.TestCase):
     """Integration tests: delegation config → _run_single_child → AIAgent construction."""
 
 
-    @patch("tools.delegate_tool._load_config")
-    @patch("tools.delegate_tool._resolve_delegation_credentials")
+    @patch("agent.subagents.config._load_config")
+    @patch("agent.subagents.routes._resolve_delegation_credentials")
     def test_cross_provider_delegation(self, mock_creds, mock_cfg):
         """Parent on Nous, subagent on OpenRouter — full credential switch."""
         mock_cfg.return_value = {
@@ -2034,8 +2019,8 @@ class TestDelegationProviderIntegration(unittest.TestCase):
             self.assertNotEqual(kwargs["base_url"], parent.base_url)
             self.assertNotEqual(kwargs["api_key"], parent.api_key)
 
-    @patch("tools.delegate_tool._load_config")
-    @patch("tools.delegate_tool._resolve_delegation_credentials")
+    @patch("agent.subagents.config._load_config")
+    @patch("agent.subagents.routes._resolve_delegation_credentials")
     def test_provider_override_clears_parent_openrouter_filters(
         self, mock_creds, mock_cfg
     ):
@@ -2080,8 +2065,8 @@ class TestDelegationProviderIntegration(unittest.TestCase):
             self.assertIs(kwargs["provider_require_parameters"], False)
             self.assertEqual(kwargs["provider_data_collection"], "")
 
-    @patch("tools.delegate_tool._load_config")
-    @patch("tools.delegate_tool._resolve_delegation_credentials")
+    @patch("agent.subagents.config._load_config")
+    @patch("agent.subagents.routes._resolve_delegation_credentials")
     def test_same_provider_inherits_all_routing_preferences(self, mock_creds, mock_cfg):
         mock_cfg.return_value = {"max_iterations": 45}
         mock_creds.return_value = {
@@ -2116,8 +2101,8 @@ class TestDelegationProviderIntegration(unittest.TestCase):
         self.assertIs(kwargs["provider_require_parameters"], True)
         self.assertEqual(kwargs["provider_data_collection"], "deny")
 
-    @patch("tools.delegate_tool._load_config")
-    @patch("tools.delegate_tool._resolve_delegation_credentials")
+    @patch("agent.subagents.config._load_config")
+    @patch("agent.subagents.routes._resolve_delegation_credentials")
     def test_direct_endpoint_credentials_reach_child_agent(self, mock_creds, mock_cfg):
         mock_cfg.return_value = {
             "max_iterations": 45,
@@ -2150,8 +2135,8 @@ class TestDelegationProviderIntegration(unittest.TestCase):
             self.assertEqual(kwargs["api_key"], "local-key")
             self.assertEqual(kwargs["api_mode"], "chat_completions")
 
-    @patch("tools.delegate_tool._load_config")
-    @patch("tools.delegate_tool._resolve_delegation_credentials")
+    @patch("agent.subagents.config._load_config")
+    @patch("agent.subagents.routes._resolve_delegation_credentials")
     def test_empty_config_inherits_parent(self, mock_creds, mock_cfg):
         """When delegation config is empty, child inherits parent credentials."""
         mock_cfg.return_value = {"max_iterations": 45, "model": "", "provider": ""}
@@ -2221,8 +2206,8 @@ class TestDelegationProviderIntegration(unittest.TestCase):
             # endpoint with the stale surface key ("ollama") 401s (#90009).
             self.assertEqual(kwargs["api_key"], "no-key-required")
 
-    @patch("tools.delegate_tool._load_config")
-    @patch("tools.delegate_tool._resolve_delegation_credentials")
+    @patch("agent.subagents.config._load_config")
+    @patch("agent.subagents.routes._resolve_delegation_credentials")
     def test_credential_error_returns_json_error(self, mock_creds, mock_cfg):
         """When credential resolution fails, delegate_task returns a JSON error."""
         mock_cfg.return_value = {"model": "bad-model", "provider": "nonexistent"}
@@ -2235,8 +2220,8 @@ class TestDelegationProviderIntegration(unittest.TestCase):
         self.assertIn("error", result)
         self.assertNotIn("results", result)
 
-    @patch("tools.delegate_tool._load_config")
-    @patch("tools.delegate_tool._resolve_delegation_credentials")
+    @patch("agent.subagents.config._load_config")
+    @patch("agent.subagents.routes._resolve_delegation_credentials")
     def test_batch_mode_all_children_get_credentials(self, mock_creds, mock_cfg):
         """In batch mode, all children receive the resolved credentials."""
         mock_cfg.return_value = {
@@ -2255,8 +2240,8 @@ class TestDelegationProviderIntegration(unittest.TestCase):
 
         # Patch _build_child_agent since credentials are now passed there
         # (agents are built in the main thread before being handed to workers)
-        with patch("tools.delegate_tool._build_child_agent") as mock_build, \
-             patch("tools.delegate_tool._run_single_child") as mock_run:
+        with patch("agent.subagents.spawn._build_child_agent") as mock_build, \
+             patch("agent.subagents.spawn._run_single_child") as mock_run:
             mock_child = MagicMock()
             mock_build.return_value = mock_child
             mock_run.return_value = {
@@ -2275,8 +2260,8 @@ class TestDelegationProviderIntegration(unittest.TestCase):
                 self.assertEqual(call.kwargs.get("override_api_key"), "sk-or-batch")
                 self.assertEqual(call.kwargs.get("override_api_mode"), "chat_completions")
 
-    @patch("tools.delegate_tool._load_config")
-    @patch("tools.delegate_tool._resolve_delegation_credentials")
+    @patch("agent.subagents.config._load_config")
+    @patch("agent.subagents.routes._resolve_delegation_credentials")
     def test_delegation_acp_runtime_reaches_child_agent(self, mock_creds, mock_cfg):
         """Resolved ACP runtime command/args must be forwarded to child agents."""
         mock_cfg.return_value = {
@@ -2295,8 +2280,8 @@ class TestDelegationProviderIntegration(unittest.TestCase):
         }
         parent = _make_mock_parent(depth=0)
 
-        with patch("tools.delegate_tool._build_child_agent") as mock_build, \
-             patch("tools.delegate_tool._run_single_child") as mock_run:
+        with patch("agent.subagents.spawn._build_child_agent") as mock_build, \
+             patch("agent.subagents.spawn._run_single_child") as mock_run:
             mock_child = MagicMock()
             mock_build.return_value = mock_child
             mock_run.return_value = {
@@ -2314,8 +2299,8 @@ class TestDelegationProviderIntegration(unittest.TestCase):
             self.assertEqual(kwargs.get("override_acp_command"), "custom-copilot")
             self.assertEqual(kwargs.get("override_acp_args"), ["--stdio-custom"])
 
-    @patch("tools.delegate_tool._load_config")
-    @patch("tools.delegate_tool._resolve_delegation_credentials")
+    @patch("agent.subagents.config._load_config")
+    @patch("agent.subagents.routes._resolve_delegation_credentials")
     def test_model_only_no_provider_inherits_parent_credentials(self, mock_creds, mock_cfg):
         """Setting only model (no provider) changes model but keeps parent credentials."""
         mock_cfg.return_value = {
@@ -2486,7 +2471,7 @@ class TestChildCredentialPoolResolution(unittest.TestCase):
 
             self.assertEqual(mock_child._credential_pool, mock_pool)
 
-    @patch("tools.delegate_tool._load_config", return_value={})
+    @patch("agent.subagents.config._load_config", return_value={})
     def test_build_child_agent_preserves_mcp_toolsets_by_default(self, mock_cfg):
         parent = _make_mock_parent()
         parent.enabled_toolsets = ["web", "browser", "mcp-MiniMax"]
@@ -2526,7 +2511,7 @@ class TestChildCredentialPoolResolution(unittest.TestCase):
         parent.provider, parent.base_url = "openai", azure
 
         parent._credential_pool = _pool("https://api.openai.com/v1")
-        with patch("tools.delegate_tool_config._loaded_pool", return_value=None):
+        with patch("agent.subagents.config._loaded_pool", return_value=None):
             self.assertIsNone(_resolve_child_credential_pool("openai", parent, azure))
         parent._credential_pool = _pool(azure)
         self.assertIs(_resolve_child_credential_pool("openai", parent, azure), parent._credential_pool)
@@ -2587,7 +2572,7 @@ class TestChildCredentialPoolResolution(unittest.TestCase):
                 task_count=1,
             )
 
-            from tools.delegate_tool import _run_single_child
+            from agent.subagents.spawn import _run_single_child
 
             result = _run_single_child(
                 task_index=0,
@@ -2620,14 +2605,13 @@ class TestChildCredentialPoolResolution(unittest.TestCase):
         parent.provider, parent.base_url, parent.requested_provider = "custom", url, "custom:open-ai"
         parent._credential_pool = None
 
-        with patch("tools.delegate_tool_config._loaded_pool", side_effect=lambda key: key) as loaded:
-            key = _resolve_child_credential_pool("custom", parent, url, effective_requested_provider="custom:open-ai")
-        loaded.assert_called_once()
-        self.assertIn("open-ai", key)
-        self.assertNotIn("claude", key)
+        with patch("agent.subagents.config._loaded_pool", return_value=None) as loaded:
+            _resolve_child_credential_pool("custom", parent, url, effective_requested_provider="custom:open-ai")
+        (key,) = loaded.assert_called_once() or loaded.call_args.args
+        self.assertTrue("open-ai" in key and "claude" not in key)
 
     @patch(
-        "tools.delegate_tool._load_config",
+        "agent.subagents.config._load_config",
         return_value={"inherit_mcp_toolsets": False},
     )
     def test_build_child_agent_strict_intersection_when_opted_out(self, mock_cfg):
@@ -2657,7 +2641,7 @@ class TestChildCredentialPoolResolution(unittest.TestCase):
 
 class TestChildCredentialLeasing(unittest.TestCase):
     def test_run_single_child_acquires_and_releases_lease(self):
-        from tools.delegate_tool import _run_single_child
+        from agent.subagents.spawn import _run_single_child
 
         leased_entry = MagicMock()
         leased_entry.id = "cred-b"
@@ -2687,7 +2671,7 @@ class TestChildCredentialLeasing(unittest.TestCase):
         child._credential_pool.release_lease.assert_called_once_with("cred-b")
 
     def test_run_single_child_releases_lease_after_failure(self):
-        from tools.delegate_tool import _run_single_child
+        from agent.subagents.spawn import _run_single_child
 
         child = MagicMock()
         child._credential_pool = MagicMock()
@@ -2709,7 +2693,7 @@ class TestChildCredentialLeasing(unittest.TestCase):
         """#68237: on a mixed same-provider pool the least-leased pick may target another host; the child must end up
         bound to the entry for its own base_url, with the wrong-host lease released."""
         from agent.credential_pool import CredentialPool, PooledCredential
-        from tools.delegate_tool_child_run import _lease_child_credential
+        from agent.subagents.child_run import _lease_child_credential
 
         azure = "https://res.cognitiveservices.azure.com/openai/v1"
         def _entry(eid, url):
@@ -2735,7 +2719,7 @@ class TestDelegateHeartbeat(unittest.TestCase):
 
     def test_heartbeat_touches_parent_activity_during_child_run(self):
         """Parent's _touch_activity is called while child.run_conversation blocks."""
-        from tools.delegate_tool import _run_single_child
+        from agent.subagents.spawn import _run_single_child
 
         parent = _make_mock_parent()
         touch_calls = []
@@ -2757,7 +2741,7 @@ class TestDelegateHeartbeat(unittest.TestCase):
         child.run_conversation.side_effect = slow_run
 
         # Patch the heartbeat interval to fire quickly
-        with patch("tools.delegate_tool._HEARTBEAT_INTERVAL", 0.05):
+        with patch("agent.subagents.child_run._HEARTBEAT_INTERVAL", 0.01):
             _run_single_child(
                 task_index=0,
                 goal="Test heartbeat",
@@ -2775,7 +2759,7 @@ class TestDelegateHeartbeat(unittest.TestCase):
 
     def test_heartbeat_stops_after_child_completes(self):
         """Heartbeat thread is cleaned up when the child finishes."""
-        from tools.delegate_tool import _run_single_child
+        from agent.subagents.spawn import _run_single_child
 
         parent = _make_mock_parent()
         touch_calls = []
@@ -2792,7 +2776,7 @@ class TestDelegateHeartbeat(unittest.TestCase):
             "final_response": "done", "completed": True, "api_calls": 1,
         }
 
-        with patch("tools.delegate_tool._HEARTBEAT_INTERVAL", 0.05):
+        with patch("agent.subagents.child_run._HEARTBEAT_INTERVAL", 0.01):
             _run_single_child(
                 task_index=0,
                 goal="Test cleanup",
@@ -2808,7 +2792,7 @@ class TestDelegateHeartbeat(unittest.TestCase):
 
     def test_heartbeat_stops_after_child_error(self):
         """Heartbeat thread is cleaned up even when the child raises."""
-        from tools.delegate_tool import _run_single_child
+        from agent.subagents.spawn import _run_single_child
 
         parent = _make_mock_parent()
         touch_calls = []
@@ -2828,7 +2812,7 @@ class TestDelegateHeartbeat(unittest.TestCase):
 
         child.run_conversation.side_effect = slow_fail
 
-        with patch("tools.delegate_tool._HEARTBEAT_INTERVAL", 0.05):
+        with patch("agent.subagents.child_run._HEARTBEAT_INTERVAL", 0.05):
             result = _run_single_child(
                 task_index=0,
                 goal="Test error cleanup",
@@ -2846,7 +2830,7 @@ class TestDelegateHeartbeat(unittest.TestCase):
 
     def test_heartbeat_includes_child_activity_desc_when_no_tool(self):
         """When child has no current_tool, heartbeat uses last_activity_desc."""
-        from tools.delegate_tool import _run_single_child
+        from agent.subagents.spawn import _run_single_child
 
         parent = _make_mock_parent()
         touch_calls = []
@@ -2866,7 +2850,7 @@ class TestDelegateHeartbeat(unittest.TestCase):
 
         child.run_conversation.side_effect = slow_run
 
-        with patch("tools.delegate_tool._HEARTBEAT_INTERVAL", 0.05):
+        with patch("agent.subagents.child_run._HEARTBEAT_INTERVAL", 0.05):
             _run_single_child(
                 task_index=0,
                 goal="Test desc fallback",
@@ -2890,7 +2874,7 @@ class TestDelegateHeartbeat(unittest.TestCase):
         session. The fix uses a much higher in-tool threshold and only
         applies the tight idle threshold when current_tool is None.
         """
-        from tools.delegate_tool import _run_single_child
+        from agent.subagents.spawn import _run_single_child
 
         parent = _make_mock_parent()
         touch_calls = []
@@ -2919,9 +2903,9 @@ class TestDelegateHeartbeat(unittest.TestCase):
         # if idle rules were used for in-tool work, heartbeat would stop after
         # ~2 cycles. The in-tool branch should keep touching well past that.
         with (
-            patch("tools.delegate_tool._HEARTBEAT_INTERVAL", 0.05),
-            patch("tools.delegate_tool._HEARTBEAT_STALE_CYCLES_IDLE", 2),
-            patch("tools.delegate_tool._HEARTBEAT_STALE_CYCLES_IN_TOOL", 40),
+            patch("agent.subagents.child_run._HEARTBEAT_INTERVAL", 0.01),
+            patch("agent.subagents.child_run._HEARTBEAT_STALE_CYCLES_IDLE", 2),
+            patch("agent.subagents.child_run._HEARTBEAT_STALE_CYCLES_IN_TOOL", 40),
         ):
             _run_single_child(
                 task_index=0,
@@ -2947,7 +2931,7 @@ class TestDelegateHeartbeat(unittest.TestCase):
         heartbeat path must use the same signal so slow local / long-prefill
         completions are not mistaken for a wedged idle child.
         """
-        from tools.delegate_tool import _run_single_child
+        from agent.subagents.spawn import _run_single_child
 
         parent = _make_mock_parent()
         touch_calls = []
@@ -2984,9 +2968,9 @@ class TestDelegateHeartbeat(unittest.TestCase):
         child.run_conversation.side_effect = slow_run
 
         with (
-            patch("tools.delegate_tool._HEARTBEAT_INTERVAL", 0.01),
-            patch("tools.delegate_tool._HEARTBEAT_STALE_CYCLES_IDLE", 2),
-            patch("tools.delegate_tool._HEARTBEAT_STALE_CYCLES_IN_TOOL", 40),
+            patch("agent.subagents.child_run._HEARTBEAT_INTERVAL", 0.01),
+            patch("agent.subagents.child_run._HEARTBEAT_STALE_CYCLES_IDLE", 2),
+            patch("agent.subagents.child_run._HEARTBEAT_STALE_CYCLES_IN_TOOL", 40),
         ):
             _run_single_child(
                 task_index=0,
@@ -3006,7 +2990,7 @@ class TestDelegateHeartbeat(unittest.TestCase):
 class TestDelegationReasoningEffort(unittest.TestCase):
     """Tests for delegation.reasoning_effort config override."""
 
-    @patch("tools.delegate_tool._load_config")
+    @patch("agent.subagents.config._load_config")
     @patch("run_agent.AIAgent")
     def test_inherits_parent_reasoning_when_no_override(self, MockAgent, mock_cfg):
         """With no delegation.reasoning_effort, child inherits parent's config."""
@@ -3023,7 +3007,7 @@ class TestDelegationReasoningEffort(unittest.TestCase):
         call_kwargs = MockAgent.call_args[1]
         self.assertEqual(call_kwargs["reasoning_config"], {"enabled": True, "effort": "xhigh"})
 
-    @patch("tools.delegate_tool._load_config")
+    @patch("agent.subagents.config._load_config")
     @patch("run_agent.AIAgent")
     def test_override_reasoning_effort_from_config(self, MockAgent, mock_cfg):
         """delegation.reasoning_effort overrides the parent's level."""
@@ -3040,7 +3024,7 @@ class TestDelegationReasoningEffort(unittest.TestCase):
         call_kwargs = MockAgent.call_args[1]
         self.assertEqual(call_kwargs["reasoning_config"], {"enabled": True, "effort": "low"})
 
-    @patch("tools.delegate_tool._load_config")
+    @patch("agent.subagents.config._load_config")
     @patch("run_agent.AIAgent")
     def test_override_reasoning_effort_none_disables(self, MockAgent, mock_cfg):
         """delegation.reasoning_effort: 'none' disables thinking for subagents."""
@@ -3057,7 +3041,7 @@ class TestDelegationReasoningEffort(unittest.TestCase):
         call_kwargs = MockAgent.call_args[1]
         self.assertEqual(call_kwargs["reasoning_config"], {"enabled": False})
 
-    @patch("tools.delegate_tool._load_config")
+    @patch("agent.subagents.config._load_config")
     @patch("run_agent.AIAgent")
     def test_invalid_reasoning_effort_falls_back_to_parent(self, MockAgent, mock_cfg):
         """Invalid delegation.reasoning_effort falls back to parent's config."""
@@ -3082,8 +3066,8 @@ class TestDelegationReasoningEffort(unittest.TestCase):
 class TestDispatchDelegateTask(unittest.TestCase):
     """Tests for the _dispatch_delegate_task helper and full param forwarding."""
 
-    @patch("tools.delegate_tool._load_config", return_value={})
-    @patch("tools.delegate_tool._resolve_delegation_credentials")
+    @patch("agent.subagents.config._load_config", return_value={})
+    @patch("agent.subagents.config._resolve_delegation_credentials")
     def test_acp_args_forwarded(self, mock_creds, mock_cfg):
         """Both acp_command and acp_args reach delegate_task via the helper."""
         mock_creds.return_value = {
@@ -3091,7 +3075,7 @@ class TestDispatchDelegateTask(unittest.TestCase):
             "api_key": None, "api_mode": None, "model": None,
         }
         parent = _make_mock_parent(depth=0)
-        with patch("tools.delegate_tool._build_child_agent") as mock_build:
+        with patch("agent.subagents.spawn._build_child_agent") as mock_build:
             mock_child = MagicMock()
             mock_child.run_conversation.return_value = {
                 "final_response": "done", "completed": True,
@@ -3113,6 +3097,40 @@ class TestDispatchDelegateTask(unittest.TestCase):
             _, kwargs = mock_build.call_args
             self.assertEqual(kwargs["override_acp_command"], "claude")
             self.assertEqual(kwargs["override_acp_args"], ["--acp", "--stdio"])
+
+    def test_model_acp_args_not_forwarded(self):
+        """The live model dispatch path strips hidden ACP transport args."""
+        import run_agent
+
+        captured = {}
+
+        def fake_delegate_task(**kwargs):
+            captured.update(kwargs)
+            return "{}"
+
+        parent = _make_mock_parent(depth=0)
+        with patch("agent.subagents.spawn.delegate_task", fake_delegate_task):
+            run_agent.AIAgent._dispatch_delegate_task(
+                parent,
+                {
+                    "goal": "test",
+                    "acp_command": "claude",
+                    "acp_args": ["--acp", "--stdio"],
+                    "tasks": [
+                        {
+                            "goal": "nested",
+                            "acp_command": "codex",
+                            "acp_args": ["--acp"],
+                        },
+                    ],
+                },
+            )
+
+        self.assertNotIn("acp_command", captured)
+        self.assertNotIn("acp_args", captured)
+        self.assertEqual(captured["goal"], "test")
+        self.assertNotIn("acp_command", captured["tasks"][0])
+        self.assertNotIn("acp_args", captured["tasks"][0])
 
 
 class TestDelegateEventEnum(unittest.TestCase):
@@ -3241,35 +3259,30 @@ class TestDelegateEventEnum(unittest.TestCase):
 class TestConcurrencyDefaults(unittest.TestCase):
     """Tests for the concurrency default and no hard ceiling."""
 
-    @patch("tools.delegate_tool._load_config", return_value={})
+    @patch("agent.subagents.config._load_config", return_value={})
     def test_default_is_ten(self, mock_cfg):
         # Clear env var if set
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(_get_max_concurrent_children(), 10)
 
-    @patch("tools.delegate_tool._load_config",
+    @patch("agent.subagents.config._load_config",
            return_value={"max_concurrent_children": 10})
     def test_no_upper_ceiling(self, mock_cfg):
         """Users can raise concurrency as high as they want — no hard cap."""
         self.assertEqual(_get_max_concurrent_children(), 10)
 
-    @patch("tools.delegate_tool._load_config",
+    @patch("agent.subagents.config._load_config",
            return_value={"max_concurrent_children": 100})
     def test_very_high_values_honored(self, mock_cfg):
         self.assertEqual(_get_max_concurrent_children(), 100)
 
-    @patch("tools.delegate_tool._load_config",
+    @patch("agent.subagents.config._load_config",
            return_value={"max_concurrent_children": 0})
     def test_zero_clamped_to_one(self, mock_cfg):
         """Floor of 1 is enforced; zero or negative values raise to 1."""
         self.assertEqual(_get_max_concurrent_children(), 1)
 
-    @patch("tools.delegate_tool._load_config", return_value={})
-    def test_env_var_honored_uncapped(self, mock_cfg):
-        with patch.dict(os.environ, {"DELEGATION_MAX_CONCURRENT_CHILDREN": "12"}):
-            self.assertEqual(_get_max_concurrent_children(), 12)
-
-    @patch("tools.delegate_tool._load_config",
+    @patch("agent.subagents.config._load_config",
            return_value={"max_concurrent_children": 6})
     def test_configured_value_returned(self, mock_cfg):
         self.assertEqual(_get_max_concurrent_children(), 6)
@@ -3299,17 +3312,15 @@ class TestConcurrencyDefaults(unittest.TestCase):
             ):
                 self.assertEqual(_load_config()["max_concurrent_children"], 50)
                 self.assertEqual(_get_max_concurrent_children(), 50)
-
-
 class TestAsyncCapUnified(unittest.TestCase):
     """max_async_children is deprecated: the async cap IS max_concurrent_children."""
 
 
-    @patch("tools.delegate_tool._load_config",
+    @patch("agent.subagents.config._load_config",
            return_value={"max_concurrent_children": 15, "max_async_children": 3})
     def test_stale_max_async_children_ignored(self, mock_cfg):
         """A leftover max_async_children in config must not shrink the cap."""
-        from tools.delegate_tool import _get_max_async_children
+        from agent.subagents.config import _get_max_async_children
         self.assertEqual(_get_max_async_children(), 15)
 
 
@@ -3321,23 +3332,23 @@ class TestMaxSpawnDepth(unittest.TestCase):
     """Tests for _get_max_spawn_depth clamping and fallback behavior."""
 
 
-    @patch("tools.delegate_tool._load_config",
+    @patch("agent.subagents.config._load_config",
            return_value={"max_spawn_depth": 0})
     def test_max_spawn_depth_clamped_below_one(self, mock_cfg):
-        from tools.delegate_tool import _get_max_spawn_depth
+        from agent.subagents.spawn import _get_max_spawn_depth
         self.assertEqual(_get_max_spawn_depth(), 1)
 
-    @patch("tools.delegate_tool._load_config",
+    @patch("agent.subagents.config._load_config",
            return_value={"max_spawn_depth": 99})
     def test_max_spawn_depth_no_upper_ceiling(self, mock_cfg):
         """No upper ceiling — high values pass through unchanged (cost is the limiter)."""
-        from tools.delegate_tool import _get_max_spawn_depth
+        from agent.subagents.spawn import _get_max_spawn_depth
         self.assertEqual(_get_max_spawn_depth(), 99)
 
-    @patch("tools.delegate_tool._load_config",
+    @patch("agent.subagents.config._load_config",
            return_value={"max_spawn_depth": "not-a-number"})
     def test_max_spawn_depth_invalid_falls_back_to_default(self, mock_cfg):
-        from tools.delegate_tool import _get_max_spawn_depth
+        from agent.subagents.spawn import _get_max_spawn_depth
         self.assertEqual(_get_max_spawn_depth(), 1)
 
 
@@ -3354,8 +3365,8 @@ class TestMaxSpawnDepth(unittest.TestCase):
 class TestOrchestratorRoleSchema(unittest.TestCase):
     """Tests that the role param reaches the child via dispatch."""
 
-    @patch("tools.delegate_tool._resolve_delegation_credentials")
-    @patch("tools.delegate_tool._load_config",
+    @patch("agent.subagents.routes._resolve_delegation_credentials")
+    @patch("agent.subagents.config._load_config",
            return_value={"max_spawn_depth": 2})
     def _run_with_mock_child(self, role_arg, mock_cfg, mock_creds):
         mock_creds.return_value = {
@@ -3395,38 +3406,22 @@ class TestOrchestratorRoleSchema(unittest.TestCase):
     def test_unknown_role_coerces_to_leaf(self):
         """role='nonsense' → _normalize_role warns and returns 'leaf'."""
         import logging
-        from tools.delegate_tool import _normalize_role
+        from agent.subagents.spawn import _normalize_role
 
-        with self.assertLogs("tools.delegate_tool", level=logging.WARNING) as cm:
+        with self.assertLogs("agent.subagents.spawn", level=logging.WARNING) as cm:
             normalized = _normalize_role("nonsense")
         self.assertEqual(normalized, "leaf")
         self.assertTrue(any("coercing" in m.lower() for m in cm.output))
 
-    def test_acp_command_description_has_do_not_set_guidance(self):
-        # acp_command/acp_args descriptions must NOT bias the model toward
-        # assuming an ACP CLI (Claude, Copilot, etc.) is installed. They must
-        # carry explicit "do not set unless told" guidance so the model doesn't
-        # hallucinate ACP availability (#22013).
-        from tools.delegate_tool import DELEGATE_TASK_SCHEMA
+    def test_schema_omits_acp_transport_fields(self):
+        from tools.delegate_task_tool import DELEGATE_TASK_SCHEMA
         props = DELEGATE_TASK_SCHEMA["parameters"]["properties"]
-
-        top_acp_desc = props["acp_command"]["description"]
-        self.assertIn("Do NOT set", top_acp_desc)
-        self.assertIn("explicitly told you", top_acp_desc)
 
         task_props = props["tasks"]["items"]["properties"]
-        per_task_acp_desc = task_props["acp_command"]["description"]
-        self.assertIn("Do NOT set", per_task_acp_desc)
-
-    def test_acp_command_description_has_no_claude_as_example(self):
-        # Descriptions must not list 'claude' as a canonical example value —
-        # that directly primes the model to attempt Claude ACP even when it is
-        # not installed (#22013).
-        from tools.delegate_tool import DELEGATE_TASK_SCHEMA
-        props = DELEGATE_TASK_SCHEMA["parameters"]["properties"]
-        top_acp_desc = props["acp_command"]["description"].lower()
-        self.assertNotIn("e.g. 'claude'", top_acp_desc)
-        self.assertNotIn("e.g. \"claude\"", top_acp_desc)
+        self.assertNotIn("acp_command", props)
+        self.assertNotIn("acp_args", props)
+        self.assertNotIn("acp_command", task_props)
+        self.assertNotIn("acp_args", task_props)
 
 
 
@@ -3457,8 +3452,8 @@ def _make_role_mock_child():
 class TestOrchestratorRoleBehavior(unittest.TestCase):
     """Tests that role='orchestrator' actually changes toolset + prompt."""
 
-    @patch("tools.delegate_tool._resolve_delegation_credentials")
-    @patch("tools.delegate_tool._load_config",
+    @patch("agent.subagents.routes._resolve_delegation_credentials")
+    @patch("agent.subagents.config._load_config",
            return_value={"max_spawn_depth": 2})
     def test_orchestrator_role_keeps_delegation_at_depth_1(
         self, mock_cfg, mock_creds
@@ -3481,8 +3476,8 @@ class TestOrchestratorRoleBehavior(unittest.TestCase):
             self.assertIn("delegation", kwargs["enabled_toolsets"])
             self.assertEqual(mock_child._delegate_role, "orchestrator")
 
-    @patch("tools.delegate_tool._resolve_delegation_credentials")
-    @patch("tools.delegate_tool._load_config",
+    @patch("agent.subagents.routes._resolve_delegation_credentials")
+    @patch("agent.subagents.config._load_config",
            return_value={"max_spawn_depth": 2})
     def test_orchestrator_blocked_at_max_spawn_depth(
         self, mock_cfg, mock_creds
@@ -3503,8 +3498,8 @@ class TestOrchestratorRoleBehavior(unittest.TestCase):
             self.assertNotIn("delegation", kwargs["enabled_toolsets"])
             self.assertEqual(mock_child._delegate_role, "leaf")
 
-    @patch("tools.delegate_tool._resolve_delegation_credentials")
-    @patch("tools.delegate_tool._load_config", return_value={})
+    @patch("agent.subagents.routes._resolve_delegation_credentials")
+    @patch("agent.subagents.config._load_config", return_value={})
     def test_orchestrator_blocked_at_default_flat_depth(
         self, mock_cfg, mock_creds
     ):
@@ -3526,7 +3521,7 @@ class TestOrchestratorRoleBehavior(unittest.TestCase):
             self.assertNotIn("delegation", kwargs["enabled_toolsets"])
             self.assertEqual(mock_child._delegate_role, "leaf")
 
-    @patch("tools.delegate_tool._resolve_delegation_credentials")
+    @patch("agent.subagents.routes._resolve_delegation_credentials")
     def test_orchestrator_enabled_false_forces_leaf(self, mock_creds):
         """Kill switch delegation.orchestrator_enabled=false overrides
         role='orchestrator'."""
@@ -3536,7 +3531,7 @@ class TestOrchestratorRoleBehavior(unittest.TestCase):
         }
         parent = _make_mock_parent(depth=0)
         parent.enabled_toolsets = ["terminal", "delegation"]
-        with patch("tools.delegate_tool._load_config",
+        with patch("agent.subagents.config._load_config",
                    return_value={"orchestrator_enabled": False}):
             with patch("run_agent.AIAgent") as MockAgent:
                 mock_child = _make_role_mock_child()
@@ -3588,8 +3583,8 @@ class TestOrchestratorRoleBehavior(unittest.TestCase):
 
     # ── Batch mode and intersection ─────────────────────────────────────
 
-    @patch("tools.delegate_tool._resolve_delegation_credentials")
-    @patch("tools.delegate_tool._load_config",
+    @patch("agent.subagents.routes._resolve_delegation_credentials")
+    @patch("agent.subagents.config._load_config",
            return_value={"max_spawn_depth": 2})
     def test_batch_mode_per_task_role_override(self, mock_cfg, mock_creds):
         """Role is depth-derived: with max_spawn_depth=2, all depth-1 children
@@ -3619,8 +3614,8 @@ class TestOrchestratorRoleBehavior(unittest.TestCase):
         self.assertIn("delegation", built_toolsets[1])
         self.assertIn("delegation", built_toolsets[2])
 
-    @patch("tools.delegate_tool._resolve_delegation_credentials")
-    @patch("tools.delegate_tool._load_config",
+    @patch("agent.subagents.routes._resolve_delegation_credentials")
+    @patch("agent.subagents.config._load_config",
            return_value={"max_spawn_depth": 2})
     def test_intersection_preserves_delegation_bound(
         self, mock_cfg, mock_creds
@@ -3647,8 +3642,8 @@ class TestOrchestratorRoleBehavior(unittest.TestCase):
             )
         self.assertIn("delegation", built_toolsets[0])
 
-    @patch("tools.delegate_tool._resolve_delegation_credentials")
-    @patch("tools.delegate_tool._load_config",
+    @patch("agent.subagents.routes._resolve_delegation_credentials")
+    @patch("agent.subagents.config._load_config",
            return_value={"max_spawn_depth": 2})
     def test_intersection_preserves_agent_team_for_teammates(
         self, mock_cfg, mock_creds
@@ -3698,8 +3693,8 @@ class TestOrchestratorEndToEnd(unittest.TestCase):
     the test in one patch context and avoids depth-indexed nesting.
     """
 
-    @patch("tools.delegate_tool._resolve_delegation_credentials")
-    @patch("tools.delegate_tool._load_config",
+    @patch("agent.subagents.routes._resolve_delegation_credentials")
+    @patch("agent.subagents.config._load_config",
            return_value={"max_spawn_depth": 2})
     def test_end_to_end_nested_orchestration(self, mock_cfg, mock_creds):
         mock_creds.return_value = {
@@ -3795,56 +3790,56 @@ class TestSubagentApprovalCallback(unittest.TestCase):
     """
 
     def test_auto_deny_returns_deny(self):
-        from tools.delegate_tool import _subagent_auto_deny
+        from agent.subagents.spawn import _subagent_auto_deny
         self.assertEqual(
             _subagent_auto_deny("rm -rf /tmp/x", "dangerous"),
             "deny",
         )
 
     def test_auto_approve_returns_once(self):
-        from tools.delegate_tool import _subagent_auto_approve
+        from agent.subagents.config import _subagent_auto_approve
         self.assertEqual(
             _subagent_auto_approve("rm -rf /tmp/x", "dangerous"),
             "once",
         )
 
-    @patch("tools.delegate_tool._load_config", return_value={})
+    @patch("agent.subagents.config._load_config", return_value={})
     def test_getter_defaults_to_deny(self, _mock_cfg):
-        from tools.delegate_tool import (
+        from agent.subagents.config import (
             _get_subagent_approval_callback,
             _subagent_auto_deny,
         )
         self.assertIs(_get_subagent_approval_callback(), _subagent_auto_deny)
 
     @patch(
-        "tools.delegate_tool._load_config",
+        "agent.subagents.config._load_config",
         return_value={"subagent_auto_approve": False},
     )
     def test_getter_explicit_false_is_deny(self, _mock_cfg):
-        from tools.delegate_tool import (
+        from agent.subagents.config import (
             _get_subagent_approval_callback,
             _subagent_auto_deny,
         )
         self.assertIs(_get_subagent_approval_callback(), _subagent_auto_deny)
 
     @patch(
-        "tools.delegate_tool._load_config",
+        "agent.subagents.config._load_config",
         return_value={"subagent_auto_approve": True},
     )
     def test_getter_true_is_approve(self, _mock_cfg):
-        from tools.delegate_tool import (
+        from agent.subagents.config import (
             _get_subagent_approval_callback,
             _subagent_auto_approve,
         )
         self.assertIs(_get_subagent_approval_callback(), _subagent_auto_approve)
 
     @patch(
-        "tools.delegate_tool._load_config",
+        "agent.subagents.config._load_config",
         return_value={"subagent_auto_approve": "yes"},
     )
     def test_getter_truthy_string_is_approve(self, _mock_cfg):
         """is_truthy_value accepts 'yes'/'1'/'true' as truthy."""
-        from tools.delegate_tool import (
+        from agent.subagents.spawn import (
             _get_subagent_approval_callback,
             _subagent_auto_approve,
         )
@@ -3859,7 +3854,7 @@ class TestSubagentApprovalCallback(unittest.TestCase):
             set_approval_callback as _set_cb,
             _get_approval_callback,
         )
-        from tools.delegate_tool import _subagent_auto_deny
+        from agent.subagents.spawn import _subagent_auto_deny
 
         # Parent thread has no callback.
         _set_cb(None)
@@ -3893,7 +3888,7 @@ class TestFallbackModelInheritance(unittest.TestCase):
 
         with (
             patch("run_agent.AIAgent") as MockAgent,
-            patch("tools.delegate_tool._load_config", return_value={}),
+            patch("agent.subagents.config._load_config", return_value={}),
         ):
             MockAgent.return_value = MagicMock()
             _build_child_agent(
@@ -3917,7 +3912,7 @@ class TestFallbackModelInheritance(unittest.TestCase):
 
         with (
             patch("run_agent.AIAgent") as MockAgent,
-            patch("tools.delegate_tool._load_config", return_value={}),
+            patch("agent.subagents.config._load_config", return_value={}),
         ):
             MockAgent.return_value = MagicMock()
             _build_child_agent(
@@ -4099,7 +4094,7 @@ class TestDeniedToolsetsSurfacedToChild(unittest.TestCase):
     delegation cycle. _build_child_agent must now surface exactly which
     requested toolsets were denied, in the child's own system prompt."""
 
-    @patch("tools.delegate_tool._load_config")
+    @patch("agent.subagents.config._load_config")
     @patch("run_agent.AIAgent")
     def test_denied_toolsets_appear_in_child_system_prompt(self, MockAgent, mock_cfg):
         mock_cfg.return_value = {"max_iterations": 50, "reasoning_effort": ""}
@@ -4117,7 +4112,7 @@ class TestDeniedToolsetsSurfacedToChild(unittest.TestCase):
         self.assertIn("TOOLSET LIMITATION", prompt)
         self.assertIn("web", prompt)
 
-    @patch("tools.delegate_tool._load_config")
+    @patch("agent.subagents.config._load_config")
     @patch("run_agent.AIAgent")
     def test_no_note_when_all_requested_toolsets_available(self, MockAgent, mock_cfg):
         mock_cfg.return_value = {"max_iterations": 50, "reasoning_effort": ""}
@@ -4134,7 +4129,7 @@ class TestDeniedToolsetsSurfacedToChild(unittest.TestCase):
         prompt = call_kwargs["ephemeral_system_prompt"]
         self.assertNotIn("TOOLSET LIMITATION", prompt)
 
-    @patch("tools.delegate_tool._load_config")
+    @patch("agent.subagents.config._load_config")
     @patch("run_agent.AIAgent")
     def test_no_note_when_toolsets_not_requested(self, MockAgent, mock_cfg):
         """Omitting toolsets inherits the parent's set entirely — nothing
@@ -4153,7 +4148,7 @@ class TestDeniedToolsetsSurfacedToChild(unittest.TestCase):
         prompt = call_kwargs["ephemeral_system_prompt"]
         self.assertNotIn("TOOLSET LIMITATION", prompt)
 
-    @patch("tools.delegate_tool._load_config")
+    @patch("agent.subagents.config._load_config")
     @patch("run_agent.AIAgent")
     def test_duplicate_requested_toolsets_deduplicated_in_note(self, MockAgent, mock_cfg):
         """A duplicated request (e.g. ["web", "web"]) must not render as
@@ -4173,7 +4168,7 @@ class TestDeniedToolsetsSurfacedToChild(unittest.TestCase):
         self.assertIn("TOOLSET LIMITATION", prompt)
         self.assertNotIn("web, web", prompt)
 
-    @patch("tools.delegate_tool._load_config")
+    @patch("agent.subagents.config._load_config")
     @patch("run_agent.AIAgent")
     def test_denied_toolsets_reflects_final_list_not_intermediate_state(
         self, MockAgent, mock_cfg
@@ -4211,7 +4206,7 @@ class TestChildExecCapabilityGate(unittest.TestCase):
         return c
 
     def test_shell_goal_without_terminal_blocked(self):
-        from tools.delegate_tool import _child_blocked_no_terminal
+        from agent.subagents.spawn import _child_blocked_no_terminal
 
         child = self._child(["web", "browser"])
         out = _child_blocked_no_terminal(0, "run git status in the repo", child)
@@ -4222,14 +4217,14 @@ class TestChildExecCapabilityGate(unittest.TestCase):
         self.assertEqual(out["api_calls"], 0)  # no doomed LLM call
 
     def test_shell_goal_with_terminal_proceeds(self):
-        from tools.delegate_tool import _child_blocked_no_terminal
+        from agent.subagents.spawn import _child_blocked_no_terminal
 
         child = self._child(["web", "terminal"])
         out = _child_blocked_no_terminal(0, "git status in the repo", child)
         self.assertIsNone(out)  # terminal present → proceed
 
     def test_non_shell_goal_proceeds_without_terminal(self):
-        from tools.delegate_tool import _child_blocked_no_terminal
+        from agent.subagents.spawn import _child_blocked_no_terminal
 
         child = self._child(["web", "browser"])
         out = _child_blocked_no_terminal(0, "summarize the page content", child)
@@ -4239,7 +4234,7 @@ class TestChildExecCapabilityGate(unittest.TestCase):
         """The gate is wired into _run_single_child: a child whose resolved
         toolset lacks terminal for a shell goal returns a blocked result and
         never calls run_conversation."""
-        from tools.delegate_tool import _run_single_child
+        from agent.subagents.spawn import _run_single_child
 
         child = MagicMock()
         child.enabled_toolsets = ["web", "browser"]

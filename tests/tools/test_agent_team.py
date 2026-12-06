@@ -281,7 +281,7 @@ def test_team_tools_hidden_without_identity(monkeypatch, tmp_path):
 
     import tools.agent_team_tools
     from tools.registry import invalidate_check_fn_cache, registry
-    from toolsets import resolve_toolset
+    from tools.toolsets import resolve_toolset
 
     invalidate_check_fn_cache()
     schema = registry.get_definitions(set(resolve_toolset("hermes-cli")), quiet=True)
@@ -296,7 +296,7 @@ def test_team_tools_visible_with_env(monkeypatch, tmp_path):
 
     import tools.agent_team_tools
     from tools.registry import invalidate_check_fn_cache, registry
-    from toolsets import resolve_toolset
+    from tools.toolsets import resolve_toolset
 
     invalidate_check_fn_cache()
     schema = registry.get_definitions(set(resolve_toolset("hermes-cli")), quiet=True)
@@ -439,7 +439,7 @@ def test_team_message_unknown_action(monkeypatch, tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_resolve_team_identity():
-    from tools.delegate_tool import _resolve_team_identity
+    from agent.subagents.spawn import _resolve_team_identity
 
     assert _resolve_team_identity({"goal": "x"}, 0) is None
     assert _resolve_team_identity(
@@ -455,7 +455,7 @@ def test_resolve_team_identity():
 
 
 def test_ensure_team_toolset_adds_agent_team():
-    from tools.delegate_tool import _ensure_team_toolset
+    from agent.subagents.spawn import _ensure_team_toolset
 
     assert "agent_team" in _ensure_team_toolset(["terminal", "file"], None)
     # already present => not duplicated
@@ -464,7 +464,7 @@ def test_ensure_team_toolset_adds_agent_team():
 
 
 def test_team_identity_scope_binds_and_clears():
-    from tools.delegate_tool import _team_identity_scope
+    from agent.subagents.spawn import _team_identity_scope
 
     with _team_identity_scope(("t1", "alice")):
         assert current_team_id() == "t1"
@@ -474,7 +474,7 @@ def test_team_identity_scope_binds_and_clears():
 
 
 def test_team_identity_scope_noop_for_none():
-    from tools.delegate_tool import _team_identity_scope
+    from agent.subagents.spawn import _team_identity_scope
 
     with _team_identity_scope(None):
         assert current_team_id() is None
@@ -542,9 +542,9 @@ def test_delegate_task_with_team_grants_agent_team_toolset(monkeypatch, tmp_path
         child.session_estimated_cost_usd = 0.0
         return child
 
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
 
-    with patch("tools.delegate_tool._build_child_agent", side_effect=_fake_build):
+    with patch("agent.subagents.spawn._build_child_agent", side_effect=_fake_build):
         result = json.loads(
             delegate_task(
                 parent_agent=parent,

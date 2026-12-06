@@ -72,7 +72,7 @@ def _tick(job, tmp_path, current_provider, deliveries):
          patch("cron.scheduler._resolve_origin", return_value=None), \
          patch("hermes_cli.env_loader.load_hermes_dotenv"), \
          patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-         patch("tools.mcp_tool.discover_mcp_tools", return_value=[]), \
+         patch("tools.mcp.discovery.discover_mcp_tools", return_value=[]), \
          patch("hermes_cli.runtime_provider.resolve_runtime_provider",
                return_value={
                    "api_key": "test-key",
@@ -89,17 +89,17 @@ def _tick(job, tmp_path, current_provider, deliveries):
         mock_agent_cls.return_value = mock_agent
         from cron import delivery_queue, executions
         from gateway import session_cron
-        from hermes_state_registry import acquire, release_or_close
+        from persistence_assembly import open_persistence, profile_scope
 
         # v0.23.1 executes an agent fire in the gateway owner unless this context
         # is the admitted one, and the owner's store must be the canonical one,
         # so the test holds a real store and owns the fire like the ticker does.
-        db = acquire(tmp_path / "state.db")
+        store = open_persistence(profile_scope(home=tmp_path))
         execution = executions.create_execution(job["id"], source="test")
         job = dict(job, execution_id=execution["id"])
         prior = os.environ.get("_HERMES_CRON_EXTERNAL_WORKER")
         os.environ["_HERMES_CRON_EXTERNAL_WORKER"] = execution["id"]
-        owner = SimpleNamespace(db=db)
+        owner = SimpleNamespace(persistence=store)
         token = session_cron._execution.set(
             (owner, "drift-test-session", job["id"], execution["id"]))
         prior_queue = delivery_queue.DELIVERY_DB
@@ -112,7 +112,7 @@ def _tick(job, tmp_path, current_provider, deliveries):
         finally:
             delivery_queue.DELIVERY_DB = prior_queue
             session_cron._execution.reset(token)
-            release_or_close(db)
+            store.close()
             if prior is None:
                 os.environ.pop("_HERMES_CRON_EXTERNAL_WORKER", None)
             else:

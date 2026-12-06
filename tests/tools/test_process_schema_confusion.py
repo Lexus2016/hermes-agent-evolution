@@ -9,7 +9,8 @@ and omit ``session_id`` when only one process exists.  The fix adds:
 import json
 import pytest
 from unittest.mock import patch, MagicMock
-from tools.process_registry import _suggest_process_action, _handle_process
+from terminal_backends.process_registry_results import suggest_process_action as _suggest_process_action
+from tools.process_manage_tool import _handle_process
 
 
 class TestSuggestProcessAction:
@@ -82,8 +83,9 @@ class TestHandleProcessInvalidAction:
 
     def test_stop_action_maps_to_kill(self):
         """'stop' is now a valid alias for 'kill' (issue #3221)."""
-        with patch("tools.process_registry.process_registry") as mock_reg:
-            mock_reg.get.return_value = MagicMock(id="proc_abc")
+        with patch("tools.process_manage_tool.process_registry") as mock_reg, \
+             patch("terminal_backends.process_registry.process_registry", new=mock_reg):
+            mock_reg.get.return_value = MagicMock(id="proc_abc", owner_task_id="test")
             mock_reg.kill_process.return_value = {"status": "ok", "session_id": "proc_abc"}
             result = _handle_process(
                 {"action": "stop", "session_id": "proc_abc"},
@@ -106,7 +108,8 @@ class TestHandleProcessInvalidAction:
 
     def test_valid_list_action_works(self):
         """The list action still works normally."""
-        with patch("tools.process_registry.process_registry") as mock_reg:
+        with patch("tools.process_manage_tool.process_registry") as mock_reg, \
+             patch("terminal_backends.process_registry.process_registry", new=mock_reg):
             mock_reg.list_sessions.return_value = []
             result = _handle_process({"action": "list"}, task_id="test")
             data = json.loads(result)
@@ -119,9 +122,11 @@ class TestHandleProcessSessionIdAutoFill:
     def test_auto_fill_when_one_active_process(self):
         """When exactly one active process exists, session_id is auto-filled."""
         mock_procs = [{"session_id": "proc_abc", "status": "running"}]
-        with patch("tools.process_registry.process_registry") as mock_reg, \
-             patch("tools.approval.get_current_session_key") as mock_key:
+        with patch("tools.process_manage_tool.process_registry") as mock_reg, \
+             patch("terminal_backends.process_registry.process_registry", new=mock_reg), \
+             patch("approval.context.get_current_session_key") as mock_key:
             mock_reg.list_sessions.return_value = mock_procs
+            mock_reg.get.return_value = MagicMock(id="proc_abc", owner_task_id="test")
             mock_key.return_value = ""
             mock_reg.poll.return_value = {"status": "ok", "output": "test"}
             result = _handle_process(
@@ -138,8 +143,9 @@ class TestHandleProcessSessionIdAutoFill:
             {"session_id": "proc_abc", "status": "running"},
             {"session_id": "proc_def", "status": "running"},
         ]
-        with patch("tools.process_registry.process_registry") as mock_reg, \
-             patch("tools.approval.get_current_session_key") as mock_key:
+        with patch("tools.process_manage_tool.process_registry") as mock_reg, \
+             patch("terminal_backends.process_registry.process_registry", new=mock_reg), \
+             patch("approval.context.get_current_session_key") as mock_key:
             mock_reg.list_sessions.return_value = mock_procs
             mock_key.return_value = ""
             result = _handle_process(
@@ -154,8 +160,9 @@ class TestHandleProcessSessionIdAutoFill:
 
     def test_error_when_no_processes_and_no_session_id(self):
         """When no processes exist, error tells the model to use list first."""
-        with patch("tools.process_registry.process_registry") as mock_reg, \
-             patch("tools.approval.get_current_session_key") as mock_key:
+        with patch("tools.process_manage_tool.process_registry") as mock_reg, \
+             patch("terminal_backends.process_registry.process_registry", new=mock_reg), \
+             patch("approval.context.get_current_session_key") as mock_key:
             mock_reg.list_sessions.return_value = []
             mock_key.return_value = ""
             result = _handle_process(
@@ -172,9 +179,11 @@ class TestHandleProcessSessionIdAutoFill:
             {"session_id": "proc_old", "status": "exited"},
             {"session_id": "proc_new", "status": "running"},
         ]
-        with patch("tools.process_registry.process_registry") as mock_reg, \
-             patch("tools.approval.get_current_session_key") as mock_key:
+        with patch("tools.process_manage_tool.process_registry") as mock_reg, \
+             patch("terminal_backends.process_registry.process_registry", new=mock_reg), \
+             patch("approval.context.get_current_session_key") as mock_key:
             mock_reg.list_sessions.return_value = mock_procs
+            mock_reg.get.return_value = MagicMock(id="proc_new", owner_task_id="test")
             mock_key.return_value = ""
             mock_reg.poll.return_value = {"status": "ok", "output": "test"}
             result = _handle_process(
@@ -188,18 +197,17 @@ class TestHandleProcessSessionIdAutoFill:
 
 
 class TestInvalidSessionIdRecovery:
-    """#1014 — when session_id doesn't match any process, the error should
-    include available process IDs so the model can self-correct in one
-    round-trip instead of retrying the same stale ID."""
+    """Unknown/foreign session_id returns generic not_found without leaking active IDs (§2.6)."""
 
-    def test_invalid_session_id_lists_available(self):
-        """When session_id is stale, error includes available IDs."""
+    def test_invalid_session_id_does_not_leak_available(self):
+        """When session_id is stale, error does not expose other process IDs."""
         mock_procs = [
             {"session_id": "proc_a", "status": "running"},
             {"session_id": "proc_b", "status": "running"},
         ]
-        with patch("tools.process_registry.process_registry") as mock_reg, \
-             patch("tools.approval.get_current_session_key") as mock_key:
+        with patch("tools.process_manage_tool.process_registry") as mock_reg, \
+             patch("terminal_backends.process_registry.process_registry", new=mock_reg), \
+             patch("approval.context.get_current_session_key") as mock_key:
             mock_reg.get.return_value = None  # session_id not found
             mock_reg.list_sessions.return_value = mock_procs
             mock_key.return_value = ""
@@ -208,15 +216,16 @@ class TestInvalidSessionIdRecovery:
                 task_id="test",
             )
             data = json.loads(result)
-            assert "error" in data
-            assert "stale_id" in data["error"]
-            assert "proc_a" in data["error"]
-            assert "proc_b" in data["error"]
+            assert data.get("status") == "not_found"
+            assert "stale_id" in data.get("error", "")
+            assert "proc_a" not in json.dumps(data)
+            assert "proc_b" not in json.dumps(data)
 
     def test_invalid_session_id_no_processes(self):
-        """When session_id is stale and no processes exist, error says so."""
-        with patch("tools.process_registry.process_registry") as mock_reg, \
-             patch("tools.approval.get_current_session_key") as mock_key:
+        """When session_id is stale and no processes exist, returns not_found."""
+        with patch("tools.process_manage_tool.process_registry") as mock_reg, \
+             patch("terminal_backends.process_registry.process_registry", new=mock_reg), \
+             patch("approval.context.get_current_session_key") as mock_key:
             mock_reg.get.return_value = None
             mock_reg.list_sessions.return_value = []
             mock_key.return_value = ""
@@ -225,16 +234,17 @@ class TestInvalidSessionIdRecovery:
                 task_id="test",
             )
             data = json.loads(result)
-            assert "error" in data
-            assert "stale_id" in data["error"]
-            assert "No processes" in data["error"]
+            assert data.get("status") == "not_found"
+            assert "stale_id" in data.get("error", "")
 
     def test_valid_session_id_proceeds_normally(self):
         """When session_id is valid, the validation gate passes through."""
         mock_session = MagicMock()
         mock_session.id = "proc_valid"
-        with patch("tools.process_registry.process_registry") as mock_reg, \
-             patch("tools.approval.get_current_session_key") as mock_key:
+        mock_session.owner_task_id = "test"
+        with patch("tools.process_manage_tool.process_registry") as mock_reg, \
+             patch("terminal_backends.process_registry.process_registry", new=mock_reg), \
+             patch("approval.context.get_current_session_key") as mock_key:
             mock_reg.get.return_value = mock_session
             mock_reg.poll.return_value = {"status": "ok", "output": "test"}
             mock_key.return_value = ""

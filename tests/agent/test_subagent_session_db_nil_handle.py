@@ -5,6 +5,7 @@ from pathlib import Path
 
 from run_agent import AIAgent
 from hermes_state import SessionDB
+from persistence_assembly import Persistence
 
 
 def _make_subagent():
@@ -42,16 +43,16 @@ class TestSubagentSessionDBNilHandle(unittest.TestCase):
         agent = _make_subagent()
         self.assertIsNone(agent._session_db)
         agent._ensure_db_session()
-        self.assertIsInstance(agent._session_db, SessionDB)
+        self.assertIsInstance(agent._session_db, Persistence)
         self.assertTrue(agent._session_db_created)
 
         # Row exists and is tagged as a subagent child of the parent session.
         agent._flush_messages_to_session_db(
             [{"role": "user", "content": "hello"}], conversation_history=[]
         )
-        row = agent._session_db.get_session(agent.session_id)
+        row = agent._session_db.sessions.get(agent.session_id)
         self.assertIsNotNone(row)
-        self.assertEqual(row["source"], "subagent")
+        self.assertEqual(row.source, "subagent")
 
     def test_nil_handle_with_persist_disabled_does_not_open(self):
         """Background-review forks must not open canonical state.db."""

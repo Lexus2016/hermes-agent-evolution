@@ -212,7 +212,7 @@ class TestDeliverResultVerbosityIntegration:
         with patch("gateway.config.load_gateway_config", return_value=_telegram_gateway_cfg()), \
              patch("cron.scheduler.load_config", return_value=user_cfg), \
              patch(
-                 "tools.send_message_tool._send_to_platform",
+                 "gateway.outbound.send._send_to_platform",
                  new=AsyncMock(return_value={"success": True}),
              ) as send_mock:
             result = _deliver_result(job, content, success=success)

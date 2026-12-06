@@ -8,8 +8,8 @@ import unittest
 from unittest.mock import MagicMock
 
 from agent.runtime_harness import HarnessPolicy
-from tools import delegate_tool
-from tools.delegate_tool import _run_single_child
+from agent.subagents import spawn as delegate_tool
+from agent.subagents.spawn import _run_single_child
 
 
 def _child(sid, policy=None):

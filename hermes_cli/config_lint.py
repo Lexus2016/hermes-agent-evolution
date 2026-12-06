@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Sequence, Set, Tuple
 
-from tools.threat_patterns import scan_for_threats
+from approval.threat_patterns import scan_for_threats
 
 # Instruction files conventionally placed at a project root.
 INSTRUCTION_FILE_NAMES: tuple[str, ...] = (

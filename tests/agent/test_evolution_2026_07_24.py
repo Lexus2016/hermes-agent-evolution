@@ -98,7 +98,7 @@ class TestIdenticalEditSuccess:
 
     def test_identical_not_classified_as_failure(self):
         """file_mutation_result_landed should return True for identical-edit result."""
-        from agent.tool_result_classification import file_mutation_result_landed
+        from tools.results import file_mutation_result_landed
         result = json.dumps({"success": True, "_diagnostic": "no changes needed"})
         assert file_mutation_result_landed("patch", result) is True
 

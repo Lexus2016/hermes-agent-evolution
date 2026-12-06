@@ -16,7 +16,7 @@ non-deferrable guard is untouched (describe-side fix only).
 import json
 from unittest.mock import patch
 
-from tools.tool_search import (
+from tools.deferral import (
     ToolSearchConfig,
     clear_describe_cache,
     dispatch_tool_describe,
@@ -96,7 +96,7 @@ class TestDescribeDirectTool:
         gets suggestions (the #107 lookup is exact-match only)."""
         defs = [_td("mcp_search_web")]
         with patch(
-            "tools.tool_search.is_deferrable_tool_name",
+            "tools.deferral.is_deferrable_tool_name",
             side_effect=lambda name, *a, **kw: name == "mcp_search_web",
         ):
             result = json.loads(
@@ -138,7 +138,7 @@ class TestDescribeDirectTool:
         evidence row for mcp__tqmemory__semantic_search."""
         defs = [_td("mcp__tqmemory__semantic_search", "Semantic search")]
         with patch(
-            "tools.tool_search.is_deferrable_tool_name",
+            "tools.deferral.is_deferrable_tool_name",
             return_value=False,
         ):
             result = json.loads(

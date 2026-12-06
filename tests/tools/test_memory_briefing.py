@@ -23,8 +23,8 @@ These tests pin four contracts:
 
 import pytest
 
-import tools.delegate_tool as dt
-from tools.delegate_tool import (
+from tools import delegate_task_tool
+from agent.subagents.spawn import (
     _MEMORY_BRIEFING_HEADER,
     _MEMORY_BRIEFING_MAX_CHARS,
     _MEMORY_BRIEFING_MAX_QUERY_CHARS,
@@ -184,10 +184,10 @@ def test_default_flag_keeps_delegate_path_byte_identical():
     # The gate lives in delegate_task: the helper must never run when the flag
     # is unset/falsy. Pin that the schema exposes the opt-in and the helper is
     # only reachable via an explicit truthy flag (no default-on path exists).
-    assert "memory_briefing" in dt.DELEGATE_TASK_SCHEMA["parameters"]["properties"]
+    assert "memory_briefing" in delegate_task_tool.DELEGATE_TASK_SCHEMA["parameters"]["properties"]
     assert (
-        dt.DELEGATE_TASK_SCHEMA["parameters"]["properties"]["memory_briefing"]["type"]
+        delegate_task_tool.DELEGATE_TASK_SCHEMA["parameters"]["properties"]["memory_briefing"]["type"]
         == "boolean"
     )
     # And the handler wires it from args (the registry call site):
-    assert 'memory_briefing=args.get("memory_briefing")' in open(dt.__file__).read()
+    assert 'memory_briefing=args.get("memory_briefing")' in open(delegate_task_tool.__file__).read()

@@ -79,6 +79,9 @@ _PERMISSION_DENIED_PATTERNS = (
     re.compile(r"access denied", re.IGNORECASE),
     re.compile(r"read-only file system", re.IGNORECASE),
     re.compile(r"cannot open.*permission", re.IGNORECASE),
+    re.compile(r"authentication failed", re.IGNORECASE),
+    re.compile(r"sorry,\s*try again", re.IGNORECASE),
+    re.compile(r"incorrect password attempts?", re.IGNORECASE),
 )
 
 _TIMEOUT_PATTERNS = (

@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 import pytest
 
-from tools.environments.local import LocalEnvironment
+from terminal_backends.local import LocalEnvironment
 from tools.file_operations import ExecuteResult, ShellFileOperations
 
 pytestmark = pytest.mark.platforms("posix")  # POSIX shell probes
@@ -341,7 +341,11 @@ class TestNativeRead:
         # file recovery's directory listing; the tilde probe is a fixed
         # ``echo $HOME`` that never embeds the path. Nothing else runs.
         for c in calls:
-            assert c == "echo $HOME" or c.startswith(("ls -1 '", "test -e '", "test -d '")), c
+            assert (
+                c == "echo $HOME"
+                or c == "test -d '.'"
+                or c.startswith(("ls -1 -- '~; echo PWNED", "test -d '~; echo PWNED"))
+            ), c
 
     def test_fifo_refused_without_a_shell_and_without_blocking(self, native, tmp_path):
         if not hasattr(os, "mkfifo"):

@@ -50,7 +50,9 @@ for an unexpected top-level failure (the cron scheduler surfaces it).
 
 from __future__ import annotations
 
+import contextlib
 import json
+import sqlite3
 import sys
 import time
 from collections import Counter
@@ -211,8 +213,27 @@ def _default_db_path() -> Path:
     return get_hermes_home() / "state.db"
 
 
+def _open_readonly_conn(db_path: Path) -> sqlite3.Connection:
+    """Open *db_path* in read-only URI mode for harvest SQL queries."""
+    conn = sqlite3.connect(
+        f"file:{Path(db_path).resolve()}?mode=ro", uri=True, timeout=5.0
+    )
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _read_session_messages(reader: Any, session_id: str) -> list[dict[str, Any]]:
+    """Read raw wire-format transcript rows for *session_id* via persistence."""
+    from persistence.conversation.messages import TranscriptRead
+
+    return [
+        row.as_wire_row()
+        for row in reader.messages.read_transcript(session_id, TranscriptRead())
+    ]
+
+
 def _iter_session_rows(
-    db: Any,
+    conn_or_path: Any,
     cursor_ts: float = 0.0,
     last_message_id: int = 0,
     *,
@@ -242,12 +263,15 @@ def _iter_session_rows(
         sql += "HAVING s.ended_at > ? OR source_last_message_id > ? "
         params = (cursor_ts - _CURSOR_OVERLAP_S, last_message_id)
     sql += "ORDER BY s.ended_at ASC, s.id ASC"
-    with db._lock:
-        rows = db._conn.execute(sql, params).fetchall()
+    if isinstance(conn_or_path, (str, Path)):
+        with contextlib.closing(_open_readonly_conn(Path(conn_or_path))) as conn:
+            rows = conn.execute(sql, params).fetchall()
+    else:
+        rows = conn_or_path.execute(sql, params).fetchall()
     return [dict(r) for r in rows]
 
 
-def _session_snapshot(db: Any, session_id: str) -> Optional[tuple[float, int]]:
+def _session_snapshot(conn: sqlite3.Connection, session_id: str) -> Optional[tuple[float, int]]:
     """Return the current completed-session snapshot, or None if reopened.
 
     Повертає поточний знімок завершеної сесії або ``None``, якщо її відкрили.
@@ -259,8 +283,7 @@ def _session_snapshot(db: Any, session_id: str) -> Optional[tuple[float, int]]:
         "FROM sessions s LEFT JOIN messages m ON m.session_id = s.id "
         "WHERE s.id = ? GROUP BY s.id"
     )
-    with db._lock:
-        row = db._conn.execute(sql, (session_id,)).fetchone()
+    row = conn.execute(sql, (session_id,)).fetchone()
     if row is None or row["ended_at"] is None:
         return None
     return float(row["ended_at"]), int(row["source_last_message_id"])
@@ -501,7 +524,7 @@ def run_harvest(
     Import-safe and unit-testable: *db_path* / *now* inject the seams;
     distillation is invoked inline whenever the bank contains entries.
     """
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence_reader
 
     now = time.time() if now is None else float(now)
     db_path = db_path or _default_db_path()
@@ -556,14 +579,15 @@ def run_harvest(
     # write when their session and ended_at match. / Старі записи без номера
     # повідомлення дедуплікуються за сесією та часом завершення.
 
-    db = SessionDB(db_path=db_path, read_only=True)
-    try:
+    with open_persistence_reader(db_path) as reader, contextlib.closing(
+        _open_readonly_conn(db_path)
+    ) as conn:
         # Legacy state cannot identify which completion a bare seen_id covered.
         # Scan all ended rows once, then mark the revision migration complete.
         # Старий seen_id не визначає конкретне завершення, тому один раз
         # переглядаємо всі завершені рядки й лише потім завершуємо міграцію.
         rows = _iter_session_rows(
-            db,
+            conn,
             cursor_ts,
             last_message_id,
             full_scan=migration_needed,
@@ -604,12 +628,12 @@ def run_harvest(
                 new_seen_ids.append(session_id)
                 continue
 
-            messages = db.get_messages(session_id)
+            messages = _read_session_messages(reader, session_id)
             verdict = analyze_session(messages, ended=True)
             # Reopen/append race guard: never mark a snapshot that changed
             # while messages were being read. / Не позначати знімок, який
             # змінився під час читання повідомлень.
-            if _session_snapshot(db, session_id) != (
+            if _session_snapshot(conn, session_id) != (
                 ended_at,
                 source_last_message_id,
             ):
@@ -683,11 +707,6 @@ def run_harvest(
             if not migration_needed or migration_pass_complete:
                 next_state["revision_state_version"] = _REVISION_STATE_VERSION
             summary["state_saved"] = set_harvest_state(next_state)
-    finally:
-        try:
-            db.close()
-        except Exception:
-            pass
 
     if existing_entries or summary["entries_appended"] > 0:
         summary["distill"] = _maybe_distill()

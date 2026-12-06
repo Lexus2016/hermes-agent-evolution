@@ -20,15 +20,17 @@ def _compressor() -> ContextCompressor:
 
 def test_fresh_summary_prompt_names_the_permission_rule():
     prompt = _compressor()._build_summary_prompt("A turn", 500, None, "", True)
-    assert _RULE in prompt
-    assert _ORIGIN in prompt
-    assert "PREVIOUS SUMMARY:" not in prompt
+    prompt_text = "\n".join(m["content"] for m in prompt) if isinstance(prompt, list) else prompt
+    assert _RULE in prompt_text
+    assert _ORIGIN in prompt_text
+    assert "PREVIOUS SUMMARY:" not in prompt_text
 
 
 def test_iterative_summary_prompt_keeps_the_permission_rule():
     compressor = _compressor()
     compressor._previous_summary = "## Goal\nEarlier work"
     prompt = compressor._build_summary_prompt("A new turn", 500, None, "", True)
-    assert "PREVIOUS SUMMARY:" in prompt
-    assert _RULE in prompt
-    assert _ORIGIN in prompt
+    prompt_text = "\n".join(m["content"] for m in prompt) if isinstance(prompt, list) else prompt
+    assert "PREVIOUS SUMMARY:" in prompt_text
+    assert _RULE in prompt_text
+    assert _ORIGIN in prompt_text

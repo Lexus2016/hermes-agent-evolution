@@ -21,8 +21,9 @@ import types
 
 import pytest
 
-import tools.delegate_tool as dt
-from tools.delegate_tool import (
+import agent.subagents.spawn as dt
+from tools.delegate_task_tool import DELEGATE_TASK_SCHEMA
+from agent.subagents.spawn import (
     HANDOFF_MODE_COLLAPSED_SUMMARY,
     _HANDOFF_COLLAPSE_HEADER,
     _apply_handoff_collapse,
@@ -288,7 +289,7 @@ def test_delegate_task_signature_accepts_handoff_mode():
 
 
 def test_schema_exposes_handoff_mode_enum():
-    props = dt.DELEGATE_TASK_SCHEMA["parameters"]["properties"]
+    props = DELEGATE_TASK_SCHEMA["parameters"]["properties"]
     assert "handoff_mode" in props
     assert "collapsed_summary" in props["handoff_mode"]["enum"]
 

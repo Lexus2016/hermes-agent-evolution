@@ -8,7 +8,7 @@ Verifies that:
    fallback now resolve with ``web`` present.
 """
 
-from tools.delegate_tool import _goal_needs_web, _strip_blocked_tools
+from agent.subagents.spawn import _goal_needs_web, _strip_blocked_tools
 
 
 class TestGoalNeedsWeb:
@@ -51,7 +51,7 @@ class TestAutoAddWebLogic:
 
     def test_auto_add_when_parent_has_web(self):
         """Goal needs web, child lacks it, parent has it → add."""
-        from tools.delegate_tool import _expand_parent_toolsets
+        from agent.subagents.spawn import _expand_parent_toolsets
 
         parent_toolsets = {"terminal", "file", "web"}
         child_toolsets = _strip_blocked_tools(["terminal", "file"])
@@ -62,7 +62,7 @@ class TestAutoAddWebLogic:
 
     def test_no_auto_add_when_parent_lacks_web(self):
         """Goal needs web, parent also lacks web → no widening."""
-        from tools.delegate_tool import _expand_parent_toolsets
+        from agent.subagents.spawn import _expand_parent_toolsets
 
         parent_toolsets = {"terminal", "file"}
         _strip_blocked_tools(["terminal", "file"])

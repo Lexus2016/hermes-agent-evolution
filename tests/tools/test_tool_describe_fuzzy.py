@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import pytest
 
-from tools.tool_search import dispatch_tool_describe, _fuzzy_tool_names
+from tools.deferral import dispatch_tool_describe, _fuzzy_tool_names
 
 
 # ── _fuzzy_tool_names unit tests ─────────────────────────────────────────
@@ -62,7 +62,7 @@ def _make_tool_def(name: str, description: str = "test tool") -> dict:
 class TestDispatchToolDescribeFuzzy:
     """Integration: dispatch_tool_describe returns suggestions on miss."""
 
-    @patch("tools.tool_search.is_deferrable_tool_name", return_value=True)
+    @patch("tools.deferral.is_deferrable_tool_name", return_value=True)
     def test_exact_match_returns_description(self, _mock):
         defs = [_make_tool_def("my_tool")]
         result = json.loads(
@@ -75,7 +75,7 @@ class TestDispatchToolDescribeFuzzy:
         assert result.get("name") == "my_tool"
         assert "description" in result
 
-    @patch("tools.tool_search.is_deferrable_tool_name", return_value=True)
+    @patch("tools.deferral.is_deferrable_tool_name", return_value=True)
     def test_typo_returns_suggestions(self, _mock):
         defs = [
             _make_tool_def("github_create_issue"),
@@ -97,7 +97,7 @@ class TestDispatchToolDescribeFuzzy:
         is close, suggest it (#978 non-deferrable branch)."""
         defs = [_make_tool_def("mcp_search_web")]
         with patch(
-            "tools.tool_search.is_deferrable_tool_name",
+            "tools.deferral.is_deferrable_tool_name",
             side_effect=lambda name, *args, **kwargs: name == "mcp_search_web",
         ):
             result = json.loads(
@@ -140,7 +140,7 @@ class TestDispatchToolDescribeStructuredReasons:
     recovery directive so the agent gets a concrete path instead of an
     opaque error (mirrors the tool_call #2245 / patch #2244 treatment)."""
 
-    @patch("tools.tool_search.is_deferrable_tool_name", return_value=True)
+    @patch("tools.deferral.is_deferrable_tool_name", return_value=True)
     def test_typo_error_has_reason_and_recovery(self, _mock):
         defs = [_make_tool_def("github_create_issue")]
         result = json.loads(
@@ -157,7 +157,7 @@ class TestDispatchToolDescribeStructuredReasons:
     def test_non_deferrable_error_has_reason_and_recovery(self):
         defs = [_make_tool_def("mcp_search_web")]
         with patch(
-            "tools.tool_search.is_deferrable_tool_name",
+            "tools.deferral.is_deferrable_tool_name",
             side_effect=lambda name, *args, **kwargs: name == "mcp_search_web",
         ):
             result = json.loads(
@@ -185,7 +185,7 @@ class TestDispatchToolDescribeStructuredReasons:
         assert "recovery" in result
         assert "tool_search" in result["recovery"].lower()
 
-    @patch("tools.tool_search.is_deferrable_tool_name", return_value=True)
+    @patch("tools.deferral.is_deferrable_tool_name", return_value=True)
     def test_deferrable_but_not_registered_has_reason_and_recovery(self, _mock):
         """When the name IS deferrable but not in the tool list and no fuzzy
         matches exist, it routes to not_available with no suggestions."""
@@ -202,7 +202,7 @@ class TestDispatchToolDescribeStructuredReasons:
 
     def test_success_has_no_reason_or_recovery(self):
         """A successful describe must NOT carry error-only fields."""
-        with patch("tools.tool_search.is_deferrable_tool_name", return_value=True):
+        with patch("tools.deferral.is_deferrable_tool_name", return_value=True):
             result = json.loads(
                 dispatch_tool_describe(
                     {"name": "my_tool"},

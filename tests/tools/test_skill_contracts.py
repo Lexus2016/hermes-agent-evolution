@@ -66,7 +66,7 @@ def test_edit_rejections_preserve_original(tmp_path, mutation):
     skill.mkdir()
     target = skill / "SKILL.md"
     target.write_text(original, encoding="utf-8")
-    with patch("tools.skill_manager_tool.SKILLS_DIR", tmp_path), patch("agent.skill_utils.get_all_skills_dirs", return_value=[tmp_path]):
+    with patch("tools.skills_tool.SKILLS_DIR", tmp_path), patch("agent.skill_utils.get_all_skills_dirs", return_value=[tmp_path]):
         result = _edit_skill("research", proposed)
     assert result["success"] is False
     assert target.read_text(encoding="utf-8") == original
@@ -78,7 +78,7 @@ def test_contract_delete_rejected_and_legacy_edits_allowed(tmp_path):
     target = skill / "SKILL.md"
     original = content(contract())
     target.write_text(original, encoding="utf-8")
-    with patch("tools.skill_manager_tool.SKILLS_DIR", tmp_path), patch("agent.skill_utils.get_all_skills_dirs", return_value=[tmp_path]):
+    with patch("tools.skills_tool.SKILLS_DIR", tmp_path), patch("agent.skill_utils.get_all_skills_dirs", return_value=[tmp_path]):
         assert _delete_skill("research")["success"] is False
         assert _remove_file("research", "SKILL.md")["success"] is False
     assert target.read_text(encoding="utf-8") == original

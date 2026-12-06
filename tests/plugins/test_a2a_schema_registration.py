@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 
 from plugins.platforms.a2a import tools as a2a_tools
-from tools import tool_search
+from tools import deferral as tool_search
 from tools.registry import ToolRegistry
 
 

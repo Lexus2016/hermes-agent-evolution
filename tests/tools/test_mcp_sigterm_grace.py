@@ -10,8 +10,8 @@ import signal
 
 import pytest
 
-from tools import mcp_tool_lifecycle as lifecycle
-from tools.mcp_tool import _lock
+from tools.mcp import lifecycle
+from tools.mcp.client import _lock
 
 RECORDED = 1_700_000_000
 
@@ -66,7 +66,7 @@ def test_prompt_exit_skips_the_force_kill(monkeypatch, caplog):
     monkeypatch.setattr("gateway.status._pid_exists", lambda pid: False)
     monkeypatch.setattr(lifecycle, "_group_alive", lambda pgid, my_pgid: False)
 
-    with caplog.at_level("DEBUG", logger="tools.mcp_tool"):
+    with caplog.at_level("DEBUG", logger="tools.mcp.lifecycle"):
         lifecycle._kill_orphaned_mcp_children()
 
     assert signals == [(fake_pid, signal.SIGTERM)]
@@ -83,7 +83,7 @@ def test_stubborn_child_gets_the_whole_window_then_sigkill(monkeypatch, caplog):
     monkeypatch.setattr("gateway.status._pid_exists", lambda pid: True)
     monkeypatch.setattr(lifecycle, "_group_alive", lambda pgid, my_pgid: False)
 
-    with caplog.at_level("WARNING", logger="tools.mcp_tool"):
+    with caplog.at_level("WARNING", logger="tools.mcp.lifecycle"):
         lifecycle._kill_orphaned_mcp_children()
 
     expected_polls = round(lifecycle._SIGTERM_GRACE_SECONDS / lifecycle._TERM_POLL_INTERVAL)

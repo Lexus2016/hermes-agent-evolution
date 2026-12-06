@@ -1,6 +1,7 @@
 """Tests for scripts/evolution_experience_harvest.py — deterministic harvest."""
 
 import json
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -12,7 +13,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import evolution_experience_harvest as eh
 from agent import experience_bank as eb
 from agent.experience_bank import get_harvest_state, iter_entries
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_messages, seed_session
 
 # Fixed clock: sessions are aged 1h behind "now" so they clear the 30-minute
 # possibly-active grace window with room to spare.
@@ -22,9 +24,46 @@ OLD = NOW - 3600.0
 UNIQUE_USER_STRING = "zqxjvk-unique-user-string-9f8e7d"
 
 
+_UNSET = object()
+
+
+class _StoreHandle:
+    """Thin test handle pairing a profile home with persistence + timestamp backdating."""
+
+    def __init__(self, db_path: Path):
+        self.db_path = db_path
+        # Eagerly initialize schema so empty-DB tests see the tables immediately.
+        with open_persistence(profile_scope(home=db_path.parent), eager=True):
+            pass
+
+    def close(self) -> None:
+        return None
+
+
+def _update_session_times(
+    db_path: Path,
+    sid: str,
+    *,
+    started_at: object = _UNSET,
+    ended_at: object = _UNSET,
+) -> None:
+    clauses: list[str] = []
+    params: list[object] = []
+    if started_at is not _UNSET:
+        clauses.append("started_at=?")
+        params.append(started_at)
+    if ended_at is not _UNSET:
+        clauses.append("ended_at=?")
+        params.append(ended_at)
+    params.append(sid)
+    with sqlite3.connect(db_path, timeout=5.0) as conn:
+        conn.execute(f"UPDATE sessions SET {', '.join(clauses)} WHERE id=?", params)
+        conn.commit()
+
+
 def _make_db(tmp_path):
     db_path = tmp_path / "state.db"
-    return SessionDB(db_path=db_path), db_path
+    return _StoreHandle(db_path), db_path
 
 
 def _add_session(
@@ -39,24 +78,21 @@ def _add_session(
 ):
     """Insert a session with messages, aged to *ts* (epoch seconds).
 
-    ``create_session``/``end_session`` stamp real wall-clock time, so the row
-    is back-dated with a direct UPDATE afterwards — the same approach
-    existing SessionDB tests use for compression-chain fixtures.
+    ``seed_session`` stamps real wall-clock time, so the row is back-dated
+    with a direct UPDATE afterwards after releasing the writer handle.
     """
-    db.create_session(sid, source, model=model)
-    for m in messages:
-        db.append_message(
+    db_path = db.db_path
+    with open_persistence(profile_scope(home=db_path.parent), eager=True) as store:
+        seed_session(
+            store,
             sid,
-            m["role"],
-            content=m.get("content"),
-            tool_name=m.get("tool_name"),
-            timestamp=m.get("ts", ts),
+            source,
+            model=model,
+            end_reason="cli_close" if ended else None,
         )
-    if ended:
-        db.end_session(sid, "cli_close")
-    db._conn.execute(
-        "UPDATE sessions SET started_at=?, ended_at=? WHERE id=?",
-        (ts, ts if ended else None, sid),
+        seed_messages(store, sid, *messages)
+    _update_session_times(
+        db_path, sid, started_at=ts, ended_at=ts if ended else None
     )
 
 
@@ -126,23 +162,18 @@ class TestSessionSelection:
         first = _harvest(db, db_path)
         assert first["entries_appended"] == 1
 
-        resumed = SessionDB(db_path=db_path)
-        resumed._conn.execute(
-            "UPDATE sessions SET ended_at=NULL WHERE id=?", ("s-reopened",)
-        )
-        resumed.append_message(
-            "s-reopened", "user", content="Continue.", timestamp=OLD + 10
-        )
-        resumed.append_message(
-            "s-reopened", "assistant", content="Second end.", timestamp=OLD + 20
-        )
-        resumed.end_session("s-reopened", "cli_close")
-        resumed._conn.execute(
-            "UPDATE sessions SET ended_at=? WHERE id=?",
-            (OLD + 30, "s-reopened"),
-        )
+        with open_persistence(profile_scope(home=db_path.parent), eager=True) as store:
+            store.sessions.reopen("s-reopened")
+            seed_messages(
+                store,
+                "s-reopened",
+                {"role": "user", "content": "Continue.", "timestamp": OLD + 10},
+                {"role": "assistant", "content": "Second end.", "timestamp": OLD + 20},
+            )
+            store.sessions.end("s-reopened", "cli_close")
+        _update_session_times(db_path, "s-reopened", ended_at=OLD + 30)
 
-        second = _harvest(resumed, db_path)
+        second = _harvest(db, db_path)
         assert second["entries_appended"] == 1
         revisions = _entries()
         assert [entry.session_id for entry in revisions] == [
@@ -167,14 +198,13 @@ class TestSessionSelection:
         _add_session(db, "s-current", [_user(), _assistant()], ts=OLD)
         assert _harvest(db, db_path)["entries_appended"] == 1
 
-        imported = SessionDB(db_path=db_path)
         _add_session(
-            imported,
+            db,
             "s-imported",
             [_user("historical"), _assistant("imported")],
             ts=OLD - 3600,
         )
-        second = _harvest(imported, db_path)
+        second = _harvest(db, db_path)
 
         assert second["entries_appended"] == 1
         assert {entry.session_id for entry in _entries()} == {
@@ -211,14 +241,13 @@ class TestSessionSelection:
         assert len(state["seen_revisions"]) == 1
         assert state["revision_state_version"] == 1
 
-        imported = SessionDB(db_path=db_path)
         _add_session(
-            imported,
+            db,
             "s-after-upgrade",
             [_user(), _assistant()],
             ts=OLD - 3600,
         )
-        assert _harvest(imported, db_path)["entries_appended"] == 1
+        assert _harvest(db, db_path)["entries_appended"] == 1
         assert [entry.session_id for entry in _entries()] == [
             "s-legacy",
             "s-after-upgrade",
@@ -281,26 +310,23 @@ class TestSessionSelection:
             }
         )
 
-        resumed = SessionDB(db_path=db_path)
-        resumed._conn.execute(
-            "UPDATE sessions SET ended_at=NULL WHERE id=?",
-            ("s-reopened-before-upgrade",),
-        )
-        resumed.append_message(
-            "s-reopened-before-upgrade", "user", content="Continue.", timestamp=OLD + 10
-        )
-        resumed.append_message(
-            "s-reopened-before-upgrade",
-            "assistant",
-            content="Completed again.",
-            timestamp=OLD + 20,
-        )
-        resumed._conn.execute(
-            "UPDATE sessions SET ended_at=? WHERE id=?",
-            (OLD + 30, "s-reopened-before-upgrade"),
+        with open_persistence(profile_scope(home=db_path.parent), eager=True) as store:
+            store.sessions.reopen("s-reopened-before-upgrade")
+            seed_messages(
+                store,
+                "s-reopened-before-upgrade",
+                {"role": "user", "content": "Continue.", "timestamp": OLD + 10},
+                {
+                    "role": "assistant",
+                    "content": "Completed again.",
+                    "timestamp": OLD + 20,
+                },
+            )
+        _update_session_times(
+            db_path, "s-reopened-before-upgrade", ended_at=OLD + 30
         )
 
-        migrated = _harvest(resumed, db_path)
+        migrated = _harvest(db, db_path)
 
         assert migrated["entries_appended"] == 1
         assert [entry.ts for entry in _entries()] == [OLD, OLD + 30]
@@ -315,35 +341,31 @@ class TestSessionSelection:
         _add_session(db, "s-race", [_user(), _assistant()])
         db.close()
 
-        original = SessionDB.get_messages
+        original = eh._read_session_messages
         changed = False
 
-        def reopening_get_messages(self, session_id, *args, **kwargs):
+        def reopening_get_messages(reader, session_id, *args, **kwargs):
             nonlocal changed
-            messages = original(self, session_id, *args, **kwargs)
+            messages = original(reader, session_id, *args, **kwargs)
             if not changed:
                 changed = True
-                writer = SessionDB(db_path=db_path)
-                writer._conn.execute(
-                    "UPDATE sessions SET ended_at=NULL WHERE id=?", (session_id,)
-                )
-                writer.close()
+                _update_session_times(db_path, session_id, ended_at=None)
             return messages
 
-        monkeypatch.setattr(SessionDB, "get_messages", reopening_get_messages)
+        monkeypatch.setattr(eh, "_read_session_messages", reopening_get_messages)
         first = eh.run_harvest(db_path=db_path, now=NOW)
         assert first["entries_appended"] == 0
         assert get_harvest_state().get("seen_revisions", []) == []
 
-        monkeypatch.setattr(SessionDB, "get_messages", original)
-        writer = SessionDB(db_path=db_path)
-        writer.append_message(
-            "s-race", "assistant", content="Ended later.", timestamp=OLD + 1
-        )
-        writer._conn.execute(
-            "UPDATE sessions SET ended_at=? WHERE id=?", (OLD + 2, "s-race")
-        )
-        second = _harvest(writer, db_path)
+        monkeypatch.setattr(eh, "_read_session_messages", original)
+        with open_persistence(profile_scope(home=db_path.parent), eager=True) as store:
+            seed_messages(
+                store,
+                "s-race",
+                {"role": "assistant", "content": "Ended later.", "timestamp": OLD + 1},
+            )
+        _update_session_times(db_path, "s-race", ended_at=OLD + 2)
+        second = _harvest(db, db_path)
         assert second["entries_appended"] == 1
 
     def test_unfinished_session_is_not_seen_then_harvests_after_end(self, tmp_path):
@@ -357,29 +379,25 @@ class TestSessionSelection:
         assert first["entries_appended"] == 0
         assert "s-resume" not in get_harvest_state().get("seen_ids", [])
 
-        resumed = SessionDB(db_path=db_path)
-        resumed.append_message(
-            "s-resume", "assistant", content="Completed later.", timestamp=OLD
-        )
-        resumed.end_session("s-resume", "cli_close")
-        resumed._conn.execute(
-            "UPDATE sessions SET ended_at=? WHERE id=?", (OLD, "s-resume")
-        )
-        second = _harvest(resumed, db_path)
+        with open_persistence(profile_scope(home=db_path.parent), eager=True) as store:
+            seed_messages(
+                store,
+                "s-resume",
+                {"role": "assistant", "content": "Completed later.", "timestamp": OLD},
+            )
+            store.sessions.end("s-resume", "cli_close")
+        _update_session_times(db_path, "s-resume", ended_at=OLD)
+        second = _harvest(db, db_path)
         assert second["entries_appended"] == 1
         assert "s-resume" in get_harvest_state()["seen_ids"]
 
     def test_rows_are_ordered_by_completion_time(self, tmp_path):
-        db, _db_path = _make_db(tmp_path)
+        db, db_path = _make_db(tmp_path)
         _add_session(db, "long", [_user(), _assistant()], ts=100.0)
         _add_session(db, "short", [_user(), _assistant()], ts=200.0)
-        db._conn.execute(
-            "UPDATE sessions SET ended_at=? WHERE id=?", (300.0, "long")
-        )
-        db._conn.execute(
-            "UPDATE sessions SET ended_at=? WHERE id=?", (250.0, "short")
-        )
-        assert [row["id"] for row in eh._iter_session_rows(db)] == [
+        _update_session_times(db_path, "long", ended_at=300.0)
+        _update_session_times(db_path, "short", ended_at=250.0)
+        assert [row["id"] for row in eh._iter_session_rows(db_path)] == [
             "short",
             "long",
         ]

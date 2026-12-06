@@ -45,6 +45,7 @@ CODE_PATHS = [
     "agent/",
     "cron/",
     "tools/",
+    "terminal_backends/",
     "hermes_cli/",
     "gateway/",
     "plugins/",

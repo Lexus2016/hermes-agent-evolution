@@ -27,7 +27,7 @@ import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
-from tools.delegate_tool import (
+from agent.subagents.spawn import (
     _SHALLOW_RETRY_BUDGET_MAX,
     _get_shallow_retry_budget,
     delegate_task,
@@ -99,33 +99,33 @@ def _tool_using_result(text="Found 3 results.", tool="web_search"):
 
 class TestShallowRetryBudgetConfig(unittest.TestCase):
     def test_default_budget_is_one(self):
-        with patch("tools.delegate_tool._load_config", return_value={}):
+        with patch("agent.subagents.config._load_config", return_value={}):
             self.assertEqual(_get_shallow_retry_budget(), 1)
 
     def test_budget_clamped_to_ceiling(self):
         with patch(
-            "tools.delegate_tool._load_config",
+            "agent.subagents.config._load_config",
             return_value={"shallow_retry_max": 99},
         ):
             self.assertEqual(_get_shallow_retry_budget(), _SHALLOW_RETRY_BUDGET_MAX)
 
     def test_budget_zero_disables(self):
         with patch(
-            "tools.delegate_tool._load_config",
+            "agent.subagents.config._load_config",
             return_value={"shallow_retry_max": 0},
         ):
             self.assertEqual(_get_shallow_retry_budget(), 0)
 
     def test_negative_clamped_to_zero(self):
         with patch(
-            "tools.delegate_tool._load_config",
+            "agent.subagents.config._load_config",
             return_value={"shallow_retry_max": -5},
         ):
             self.assertEqual(_get_shallow_retry_budget(), 0)
 
     def test_garbage_falls_back_to_default(self):
         with patch(
-            "tools.delegate_tool._load_config",
+            "agent.subagents.config._load_config",
             return_value={"shallow_retry_max": "not-a-number"},
         ):
             self.assertEqual(_get_shallow_retry_budget(), 1)
@@ -139,7 +139,7 @@ class TestShallowRetryBehaviour(unittest.TestCase):
         """shallow -> one retry that calls a tool -> retry result wins."""
         parent = _make_mock_parent(depth=0)
         with patch("run_agent.AIAgent") as MockAgent, patch(
-            "tools.delegate_tool._get_shallow_retry_budget", return_value=1
+            "agent.subagents.spawn._get_shallow_retry_budget", return_value=1
         ):
             mock_child = MagicMock()
             mock_child.model = "claude-sonnet-4-6"
@@ -178,7 +178,7 @@ class TestShallowRetryBehaviour(unittest.TestCase):
             return _shallow_result() if len(seen_goals) == 1 else _tool_using_result()
 
         with patch("run_agent.AIAgent") as MockAgent, patch(
-            "tools.delegate_tool._get_shallow_retry_budget", return_value=1
+            "agent.subagents.spawn._get_shallow_retry_budget", return_value=1
         ):
             mock_child = MagicMock()
             mock_child.session_prompt_tokens = 0
@@ -208,7 +208,7 @@ class TestShallowRetryBehaviour(unittest.TestCase):
         """shallow -> retry still shallow -> stop at budget, keep the flag."""
         parent = _make_mock_parent(depth=0)
         with patch("run_agent.AIAgent") as MockAgent, patch(
-            "tools.delegate_tool._get_shallow_retry_budget", return_value=1
+            "agent.subagents.spawn._get_shallow_retry_budget", return_value=1
         ):
             mock_child = MagicMock()
             mock_child.session_prompt_tokens = 0
@@ -236,7 +236,7 @@ class TestShallowRetryBehaviour(unittest.TestCase):
         """A first attempt that calls tools must NOT trigger any retry."""
         parent = _make_mock_parent(depth=0)
         with patch("run_agent.AIAgent") as MockAgent, patch(
-            "tools.delegate_tool._get_shallow_retry_budget", return_value=1
+            "agent.subagents.spawn._get_shallow_retry_budget", return_value=1
         ):
             mock_child = MagicMock()
             mock_child.session_prompt_tokens = 0
@@ -258,7 +258,7 @@ class TestShallowRetryBehaviour(unittest.TestCase):
         """Even with budget at the ceiling, the run count is bounded (1 + budget)."""
         parent = _make_mock_parent(depth=0)
         with patch("run_agent.AIAgent") as MockAgent, patch(
-            "tools.delegate_tool._get_shallow_retry_budget",
+            "agent.subagents.spawn._get_shallow_retry_budget",
             return_value=_SHALLOW_RETRY_BUDGET_MAX,
         ):
             mock_child = MagicMock()
@@ -287,7 +287,7 @@ class TestShallowRetryBehaviour(unittest.TestCase):
         """budget=0 -> advise-only legacy behaviour, no extra run."""
         parent = _make_mock_parent(depth=0)
         with patch("run_agent.AIAgent") as MockAgent, patch(
-            "tools.delegate_tool._get_shallow_retry_budget", return_value=0
+            "agent.subagents.spawn._get_shallow_retry_budget", return_value=0
         ):
             mock_child = MagicMock()
             mock_child.session_prompt_tokens = 0
@@ -315,9 +315,9 @@ class TestShallowRetryBehaviour(unittest.TestCase):
         # max_spawn_depth>=2 so role="orchestrator" survives _build_child_agent
         # (otherwise it degrades to leaf and _delegate_role is overwritten).
         with patch("run_agent.AIAgent") as MockAgent, patch(
-            "tools.delegate_tool._get_shallow_retry_budget", return_value=2
+            "agent.subagents.spawn._get_shallow_retry_budget", return_value=2
         ), patch(
-            "tools.delegate_tool._load_config",
+            "agent.subagents.config._load_config",
             return_value={"max_spawn_depth": 2},
         ):
             mock_child = MagicMock()
@@ -350,7 +350,7 @@ class TestShallowRetryBehaviour(unittest.TestCase):
         """budget 2: shallow -> shallow -> tool-using succeeds; flag cleared."""
         parent = _make_mock_parent(depth=0)
         with patch("run_agent.AIAgent") as MockAgent, patch(
-            "tools.delegate_tool._get_shallow_retry_budget",
+            "agent.subagents.spawn._get_shallow_retry_budget",
             return_value=2,
         ):
             mock_child = MagicMock()
@@ -381,7 +381,7 @@ class TestShallowRetryBehaviour(unittest.TestCase):
         """
         parent = _make_mock_parent(depth=0)
         with patch("run_agent.AIAgent") as MockAgent, patch(
-            "tools.delegate_tool._get_shallow_retry_budget", return_value=1
+            "agent.subagents.spawn._get_shallow_retry_budget", return_value=1
         ):
             mock_child = MagicMock()
             mock_child.session_prompt_tokens = 0

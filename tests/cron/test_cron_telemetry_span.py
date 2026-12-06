@@ -6,7 +6,7 @@ identity + success/error — without running the heavy _run_job_impl (stubbed).
 
 import pytest
 
-pytest.importorskip("opentelemetry")
+pytest.importorskip("opentelemetry.sdk.trace.export")
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 
 from cron import scheduler

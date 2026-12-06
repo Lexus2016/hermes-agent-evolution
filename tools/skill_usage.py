@@ -395,15 +395,23 @@ def _report_row(name: str, raw: Any, **extra: Any) -> dict[str, Any]:
     return row
 
 
+def _load_usage_strict() -> dict[str, dict[str, Any]]:
+    """The map, raising on an UNREADABLE sidecar (a missing file is still {}); non-dict values dropped.
+    A top-level value that is not an object is damage too, not "no records"."""
+    path = _usage_file()
+    data = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} holds a JSON {type(data).__name__}, not an object")
+    return {str(k): v for k, v in data.items() if isinstance(v, dict)}
+
+
 def load_usage() -> dict[str, dict[str, Any]]:
     """The whole .usage.json map (non-dict values dropped); {} on missing/corrupt."""
-    path = _usage_file()
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
-    except (OSError, json.JSONDecodeError) as e:
-        logger.debug("Failed to read %s: %s", path, e)
+        return _load_usage_strict()
+    except (OSError, ValueError) as e:  # json.JSONDecodeError subclasses ValueError
+        logger.debug("Failed to read %s: %s", _usage_file(), e)
         return {}
-    return {str(k): v for k, v in data.items() if isinstance(v, dict)} if isinstance(data, dict) else {}
 
 
 def save_usage(data: dict[str, dict[str, Any]]) -> bool:
@@ -425,12 +433,13 @@ def get_record(skill_name: str) -> dict[str, Any]:
 def _locked_update(skill_name: str, op: Callable[[dict[str, dict[str, Any]]], tuple[Any, bool]], fail_log: str,
                    guard: Optional[Callable[[], bool]] = None) -> Any:
     """*op(data) -> (result, dirty)* under the file lock, saving only when dirty; *guard* runs before locking.
-    None when the guard failed, the save did not land, or anything raised (DEBUG-logged via *fail_log*)."""
+    None when the guard failed, the save did not land, or anything raised (DEBUG-logged via *fail_log*).
+    The read is strict: saving over a damaged record would erase the user's locks with it (#147986)."""
     try:
         if guard is not None and not guard():
             return None
         with _usage_file_lock():
-            data = load_usage()
+            data = _load_usage_strict()
             result, dirty = op(data)
             return None if dirty and not save_usage(data) else result
     except Exception as e:
@@ -441,7 +450,7 @@ def _locked_update(skill_name: str, op: Callable[[dict[str, dict[str, Any]]], tu
 def seed_record_if_missing(skill_name: str) -> None:
     """Baseline record for a curation-eligible skill so its inactivity clock starts at first sight, not epoch."""
     if skill_name and is_curation_eligible(skill_name):
-        # load_usage() already dropped non-dict values, so "missing" == key absent; dirty only when inserted.
+        # The load already dropped non-dict values, so "missing" == key absent; dirty only when inserted.
         def _seed(data):
             return None, skill_name not in data and data.setdefault(skill_name, {**_empty_record(), "first_seen_at": _now_iso()}) is not None
         _locked_update(skill_name, _seed, "skill_usage.seed_record_if_missing(%s) failed: %s")
@@ -625,17 +634,15 @@ def is_locked(skill_name: str) -> bool:
     """``locked`` flag of *skill_name*. Strict on purpose: a corrupt or unreadable sidecar RAISES
     instead of reading as "unlocked" (``load_usage`` returns {} there), so the write guard can fail
     closed rather than silently relax a lock the user set."""
-    path = _usage_file()
-    if not path.exists():
-        return False
-    data = json.loads(path.read_text(encoding="utf-8-sig"))
-    rec = data.get(skill_name) if isinstance(data, dict) else None
-    return bool(rec.get("locked")) if isinstance(rec, dict) else False
+    return bool(_load_usage_strict().get(skill_name, {}).get("locked"))
 
 
-def locked_skill_names() -> list[str]:
-    """Names carrying ``locked: true`` (best-effort listing; empty on a corrupt sidecar)."""
-    return sorted(name for name, rec in load_usage().items() if rec.get("locked"))
+def locked_skill_names(strict: bool = False) -> list[str]:
+    """Names carrying ``locked: true``. Best-effort by default (a corrupt sidecar reads as []), because
+    listings and curator rows must not break; *strict* re-raises instead, for the write guards, which
+    cannot read an unknown lock set as "nothing is locked" (#147986)."""
+    data = _load_usage_strict() if strict else load_usage()
+    return sorted(name for name, rec in data.items() if rec.get("locked"))
 
 
 def forget(skill_name: str) -> None:
@@ -801,12 +808,19 @@ def provenance(skill_name: str) -> str:
 
 
 def usage_report() -> list[dict[str, Any]]:
-    """Usage rows for EVERY skill on disk (built-ins and hub included); ``curated_report()`` is the managed subset."""
-    if not (base := _skills_dir()).exists():
-        return []
+    """Usage rows for EVERY skill on disk (built-ins and hub included) plus the enabled plugins' skills;
+    ``curated_report()`` is the managed subset."""
     data = load_usage()
-    return [_report_row(n, data.get(n), provenance=provenance(n), _persisted=n in data)
-            for n in sorted({name for name, _md in _iter_skill_mds(base, local_only=False)})]
+    names = ({name for name, _md in _iter_skill_mds(base, local_only=False)}
+             if (base := _skills_dir()).exists() else set())
+    rows = [_report_row(n, data.get(n), provenance=provenance(n), _persisted=n in data) for n in names]
+    # Plugin skills live in the plugin's own directory and are counted under their qualified name
+    # ("meshy:meshy-3d"), so a walk of the skills directory never sees them.
+    from hermes_cli.plugins import discover_plugins, get_plugin_manager
+    discover_plugins()
+    rows += [_report_row(n, data.get(n), provenance="plugin", _persisted=n in data)
+             for n in (meta["name"] for meta in get_plugin_manager().list_plugin_skill_metadata()) if n not in names]
+    return sorted(rows, key=lambda r: r["name"])
 
 
 # --- Instruction provenance — structured rationale (#2629) ---
@@ -818,14 +832,7 @@ def set_rationale(
     hypothesis: str = "",
     outcome: str = "",
 ) -> None:
-    """Persist a structured rationale block for a skill (#2629).
-
-    The block records the *why* behind a skill/instruction so it can be
-    evaluated for decay later. ``rationale`` is the freeform narrative;
-    the structured ``failure``/``hypothesis``/``outcome`` fields let callers
-    encode the paper's three-part model explicitly. Called from the
-    skill_manage create path. Best-effort: never breaks the tool call.
-    """
+    """Persist a structured rationale block for a skill (#2629)."""
     narrative = (rationale or "").strip()[:1000]
     block = {
         "failure": (failure or "").strip()[:1000],
@@ -842,14 +849,7 @@ def set_rationale(
 
 
 def rationale_decayed(record: dict[str, Any], *, generations_gap: int = 1) -> bool:
-    """Whether a skill's rationale is missing or has decayed (#2629).
-
-    Decay model (arXiv:2608.11095 "catastrophic remembering"): a rationale
-    captured at generation G is *stale* once the skill has been patched
-    ``generations_gap`` or more times since. A missing rationale is decayed
-    by definition — an instruction with no recorded *why* is the failure mode
-    the paper identifies as the source of unbounded prompt growth.
-    """
+    """Whether a skill's rationale is missing or has decayed (#2629)."""
     if not isinstance(record, dict):
         return True
     if not record.get("rationale"):
@@ -861,12 +861,7 @@ def rationale_decayed(record: dict[str, Any], *, generations_gap: int = 1) -> bo
 
 # --- Provenance & Trust Lifecycle (#2190, #2192, #2256) ---
 def set_source_run_id(skill_name: str, run_id: str) -> None:
-    """Record the source run that produced this skill (#2190).
-
-    Called at admission time (skill_manage create in background-review
-    context) to tag the skill with the originating review-run identifier.
-    Best-effort; telemetry failures never break the tool.
-    """
+    """Record the source run that produced this skill (#2190)."""
     if not run_id:
         return
     def _apply(rec: dict[str, Any]) -> None:
@@ -880,17 +875,7 @@ DEFAULT_TRUST_DEMOTION_FAILURE_RATE = 0.5
 
 
 def record_skill_outcome(skill_name: str, success: bool) -> None:
-    """Update invocation_count and recent_failure_rate from an execution outcome (#2190).
-
-    Called after each skill execution to track whether the skill helped or
-    hindered the task. The failure rate is a sliding window over the last
-    ``_FAILURE_WINDOW`` invocations. Best-effort; telemetry failures never
-    break the tool.
-
-    Also drives the provisional→trusted lifecycle (#2256): successes bump
-    ``consecutive_successes`` and promote at the configured threshold; a
-    failure resets the counter and may demote.
-    """
+    """Update invocation_count and recent_failure_rate from an execution outcome (#2190, #2256)."""
     def _apply(rec: dict[str, Any]) -> None:
         rec["use_count"] = int(rec.get("use_count") or 0) + 1
         rec["last_used_at"] = _now_iso()
@@ -925,13 +910,7 @@ def _apply_trust_transition(rec: dict[str, Any], success: bool) -> None:
 
 
 def get_trust_state(skill_name: str) -> str:
-    """Return the trust state of a skill: ``provisional`` or ``trusted``.
-
-    Defaults to ``trusted`` for pre-existing skills that predate the lifecycle
-    field (#2256) or have no usage record — they are assumed trusted so the
-    upgrade does not mass-demote the library. Only skills that were created
-    AFTER this field shipped carry ``provisional`` from their empty record.
-    """
+    """Return the trust state of a skill: ``provisional`` or ``trusted``."""
     try:
         data = load_usage()
         rec = data.get(skill_name)
@@ -970,13 +949,7 @@ def _default_invalidation_reason(state: str) -> str:
 
 
 def _apply_validity_transition(rec: dict[str, Any], new_state: str, reason: str) -> None:
-    """Close/reopen the record's validity window (#2700).
-
-    Entering stale/archived closes the current window (invalidate, not
-    delete); returning to active moves the closed window into
-    ``validity_history`` and opens a fresh one, so the skill lifecycle
-    keeps a queryable temporal history.
-    """
+    """Close/reopen the record's validity window (#2700)."""
     now = _now_iso()
     if new_state in (STATE_STALE, STATE_ARCHIVED):
         if rec.get("valid_to") is None:
@@ -1008,23 +981,13 @@ def _apply_validity_transition(rec: dict[str, Any], new_state: str, reason: str)
 
 
 def _stored_record(skill_name: str) -> Optional[dict[str, Any]]:
-    """The persisted sidecar record, or None when the skill has none.
-
-    Unlike ``get_record`` this does NOT fabricate a fresh record for
-    unknown skills — temporal queries must distinguish "never tracked"
-    from "tracked with an empty history" (#2700).
-    """
+    """The persisted sidecar record, or None when the skill has none."""
     rec = load_usage().get(skill_name)
     return rec if isinstance(rec, dict) else None
 
 
 def skill_validity(skill_name: str) -> dict[str, Any]:
-    """Current validity window for a skill (#2700).
-
-    Legacy records created before validity tracking backfill
-    ``valid_from`` from ``created_at`` so every skill has a window.
-    Returns {} when no sidecar record exists.
-    """
+    """Current validity window for a skill (#2700)."""
     rec = _stored_record(skill_name)
     if rec is None:
         return {}
@@ -1038,11 +1001,7 @@ def skill_validity(skill_name: str) -> dict[str, Any]:
 
 
 def skill_validity_history(skill_name: str) -> list[dict[str, Any]]:
-    """Prior (closed) validity windows for a skill, oldest first (#2700).
-
-    Answers "what did this skill look like before it was demoted or
-    consolidated?" without resurrecting filesystem state.
-    """
+    """Prior (closed) validity windows for a skill, oldest first (#2700)."""
     rec = _stored_record(skill_name)
     if rec is None:
         return []
@@ -1053,13 +1012,7 @@ def skill_validity_history(skill_name: str) -> list[dict[str, Any]]:
 
 
 def skill_state_at(skill_name: str, at_iso: str) -> str:
-    """Point-in-time validity query (#2700).
-
-    Returns ``"valid"`` when an open-or-closed window covers ``at_iso``,
-    ``"invalid"`` when the record exists but no window covers the instant,
-    and ``"unknown"`` when there is no record or the timestamps are
-    unparseable.
-    """
+    """Point-in-time validity query (#2700)."""
     rec = _stored_record(skill_name)
     if rec is None:
         return "unknown"
@@ -1085,11 +1038,6 @@ def skill_state_at(skill_name: str, at_iso: str) -> str:
 
 
 # ---- BEGIN PLUGIN-COMPAT (revert-scheduled; see COMPAT_MANIFEST.md) ----
-# Names external plugins imported from this module before the Sep 2026 decomposition.
-# Internal code MUST NOT use these (scripts/check_compat_pointers.py fails CI if it does).
-# The whole block is removed by reverting the commit that added it.
-import tempfile
-import os
 import os
 import tempfile
 
@@ -1128,13 +1076,7 @@ def add_suppressed_name(skill_name: str) -> None:
 
 
 def agent_created_report() -> list[dict[str, Any]]:
-    """DEPRECATED — use :func:`curated_report` instead.
-
-    Used to return everything :func:`curated_report` returns (including bundled
-    skills when ``curator.prune_builtins`` is enabled), which made the
-    "agent-created" name misleading. Kept as a compatibility alias for
-    external callers; new code should call ``curated_report()``.
-    """
+    """DEPRECATED — use :func:`curated_report` instead."""
     return curated_report()
 
 def remove_suppressed_name(skill_name: str) -> None:

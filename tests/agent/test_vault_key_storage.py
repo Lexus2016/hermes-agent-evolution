@@ -16,9 +16,10 @@ import stat
 import sys
 from pathlib import Path
 
-import keyring
-from cryptography.fernet import Fernet
 import pytest
+from cryptography.fernet import Fernet
+
+keyring = pytest.importorskip("keyring")
 from keyring.backend import KeyringBackend
 from keyring.backends import fail
 from keyring.errors import PasswordDeleteError
@@ -262,7 +263,7 @@ def test_a_clone_failing_before_custody_never_deletes_the_source_entry(home, key
     item = _add(VaultStore())
     moved = tmp_path / "moved-vault"
 
-    def fail_mid_copy(profile_dir):
+    def fail_mid_copy(profile_dir, **_kwargs):
         (source / "vault").rename(moved)
         raise RuntimeError("dummy failure while the copy still names the source's entry")
 

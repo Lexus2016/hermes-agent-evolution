@@ -27,7 +27,7 @@ from tools.skill_provenance import (
 def _skill_dir(tmp_path):
     """Patch SKILLS_DIR + get_all_skills_dirs so _find_skill uses tmp_path."""
     with (
-        patch("tools.skill_manager_tool.SKILLS_DIR", tmp_path),
+        patch("tools.skills_tool.SKILLS_DIR", tmp_path),
         patch("agent.skill_utils.get_all_skills_dirs", return_value=[tmp_path]),
     ):
         yield

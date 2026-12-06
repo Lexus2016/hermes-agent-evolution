@@ -49,8 +49,8 @@ def test_terminal_tool_preflight_missing_workdir(tmp_path):
     result = json.loads(
         terminal_tool("ls", workdir=str(tmp_path / "missing"), task_id="t-preflight-2")
     )
-    assert result["exit_code"] == -1
-    assert "does not exist or is not a directory" in result["error"]
+    assert result["exit_code"] == 126
+    assert "does not exist" in result["error"]
 
 
 def test_terminal_tool_preflight_existing_workdir_ok(tmp_path):

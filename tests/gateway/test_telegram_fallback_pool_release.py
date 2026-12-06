@@ -137,13 +137,11 @@ async def test_failed_primary_pool_is_discarded_and_closed(monkeypatch):
     try:
         response = await transport.handle_async_request(_telegram_request())
         assert response.status_code == 200
-        # Hostname-first: api.telegram.org fails, primary pool is discarded
-        # and closed, new primary is created, and fallback .220 is opened.
-        # Instances: primary (discarded/closed) + new primary + fallback (.220).
-        assert len(instances) == 3
+        # Hostname-first (#3148): api.telegram.org fails, primary pool is retired
+        # and closed (replaced lazily), and fallback .220 is opened.
+        assert len(instances) == 2
         assert instances[0].closed
         assert not instances[1].closed
-        assert not instances[2].closed
         assert transport._sticky_ip == "149.154.167.220"
     finally:
         await transport.aclose()

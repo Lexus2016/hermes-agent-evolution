@@ -2,10 +2,10 @@
   "cli-code.claude": {
     "prompt_tokens": {
       "context": 134,
-      "stable": 2654,
+      "stable": 2660,
       "volatile": 1595
     },
-    "tool_tokens": 12716,
+    "tool_tokens": 10922,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -13,7 +13,6 @@
       "clarify",
       "delegate_task",
       "execute_code",
-      "manage_connections",
       "memory",
       "patch",
       "read_file",
@@ -25,7 +24,6 @@
       "team_message",
       "team_task",
       "terminal",
-      "text_to_speech",
       "tool_call",
       "tool_describe",
       "tool_search",
@@ -41,7 +39,7 @@
       "stable": 2049,
       "volatile": 1595
     },
-    "tool_tokens": 12716,
+    "tool_tokens": 10922,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -49,7 +47,6 @@
       "clarify",
       "delegate_task",
       "execute_code",
-      "manage_connections",
       "memory",
       "patch",
       "read_file",
@@ -61,7 +58,6 @@
       "team_message",
       "team_task",
       "terminal",
-      "text_to_speech",
       "tool_call",
       "tool_describe",
       "tool_search",
@@ -77,7 +73,7 @@
       "stable": 2471,
       "volatile": 1594
     },
-    "tool_tokens": 12716,
+    "tool_tokens": 10922,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -85,7 +81,6 @@
       "clarify",
       "delegate_task",
       "execute_code",
-      "manage_connections",
       "memory",
       "patch",
       "read_file",
@@ -97,7 +92,6 @@
       "team_message",
       "team_task",
       "terminal",
-      "text_to_speech",
       "tool_call",
       "tool_describe",
       "tool_search",
@@ -113,7 +107,7 @@
       "stable": 3244,
       "volatile": 1592
     },
-    "tool_tokens": 12872,
+    "tool_tokens": 11002,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -121,7 +115,6 @@
       "clarify",
       "delegate_task",
       "execute_code",
-      "manage_connections",
       "memory",
       "patch",
       "read_file",
@@ -133,7 +126,6 @@
       "team_message",
       "team_task",
       "terminal",
-      "text_to_speech",
       "tool_call",
       "tool_describe",
       "tool_search",
@@ -149,7 +141,7 @@
       "stable": 2049,
       "volatile": 1595
     },
-    "tool_tokens": 12716,
+    "tool_tokens": 10922,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -157,7 +149,6 @@
       "clarify",
       "delegate_task",
       "execute_code",
-      "manage_connections",
       "memory",
       "patch",
       "read_file",
@@ -169,7 +160,6 @@
       "team_message",
       "team_task",
       "terminal",
-      "text_to_speech",
       "tool_call",
       "tool_describe",
       "tool_search",
@@ -182,10 +172,10 @@
   "cron.claude": {
     "prompt_tokens": {
       "context": 0,
-      "stable": 2269,
+      "stable": 2076,
       "volatile": 1596
     },
-    "tool_tokens": 12716,
+    "tool_tokens": 10922,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -193,7 +183,6 @@
       "clarify",
       "delegate_task",
       "execute_code",
-      "manage_connections",
       "memory",
       "patch",
       "read_file",
@@ -205,7 +194,6 @@
       "team_message",
       "team_task",
       "terminal",
-      "text_to_speech",
       "tool_call",
       "tool_describe",
       "tool_search",
@@ -218,10 +206,10 @@
   "desktop.claude": {
     "prompt_tokens": {
       "context": 0,
-      "stable": 2298,
+      "stable": 2319,
       "volatile": 1596
     },
-    "tool_tokens": 13372,
+    "tool_tokens": 11577,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -229,7 +217,6 @@
       "clarify",
       "delegate_task",
       "execute_code",
-      "manage_connections",
       "memory",
       "patch",
       "react_to_message",
@@ -242,7 +229,6 @@
       "team_message",
       "team_task",
       "terminal",
-      "text_to_speech",
       "tool_call",
       "tool_describe",
       "tool_search",
@@ -258,7 +244,7 @@
       "stable": 2068,
       "volatile": 1596
     },
-    "tool_tokens": 12716,
+    "tool_tokens": 10922,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -266,7 +252,6 @@
       "clarify",
       "delegate_task",
       "execute_code",
-      "manage_connections",
       "memory",
       "patch",
       "read_file",
@@ -278,7 +263,6 @@
       "team_message",
       "team_task",
       "terminal",
-      "text_to_speech",
       "tool_call",
       "tool_describe",
       "tool_search",
@@ -294,7 +278,7 @@
       "stable": 2155,
       "volatile": 1597
     },
-    "tool_tokens": 12716,
+    "tool_tokens": 10922,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -302,7 +286,6 @@
       "clarify",
       "delegate_task",
       "execute_code",
-      "manage_connections",
       "memory",
       "patch",
       "read_file",
@@ -314,7 +297,6 @@
       "team_message",
       "team_task",
       "terminal",
-      "text_to_speech",
       "tool_call",
       "tool_describe",
       "tool_search",

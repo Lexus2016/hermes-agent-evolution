@@ -95,7 +95,7 @@ def test_inspection_agent_uses_resolved_platform_toolsets(monkeypatch):
     )
     monkeypatch.setattr("hermes_cli.config.load_config", lambda: cfg)
     monkeypatch.setattr(
-        "hermes_cli.tools_config._get_platform_tools",
+        "tools.toolsets._get_platform_tools",
         lambda passed_cfg, platform: {"terminal", "file"},
     )
 

@@ -1,8 +1,8 @@
-"""Unit tests for tools.environments.openai_sandbox_adapter (#3242)."""
+"""Unit tests for terminal_backends.openai_sandbox_adapter (#3242)."""
 
 import json
 import pytest
-from tools.environments.openai_sandbox_adapter import (
+from terminal_backends.openai_sandbox_adapter import (
     SANDBOX_REGISTRY,
     SandboxStateRegistry,
     openai_manifest_to_hermes_config,

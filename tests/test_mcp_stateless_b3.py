@@ -17,7 +17,7 @@ import os
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from tools.mcp_tool import MCPServerTask
+from tools.mcp.client import MCPServerTask
 
 
 class MockStatelessServer:

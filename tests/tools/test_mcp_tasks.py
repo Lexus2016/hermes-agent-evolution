@@ -20,7 +20,8 @@ from tools.mcp_tasks import (
     poll_task_to_completion,
     send_mcp_rpc_request,
 )
-from tools.mcp_tool import _make_tool_handler, _servers
+from tools.mcp.client import _servers
+from tools.mcp.handlers import _make_tool_handler
 
 
 def _rpc_method(req: Any) -> Any:
@@ -435,12 +436,14 @@ def test_wired_mcp_tool_call_handler_with_tasks_extension() -> None:
         return asyncio.run(coro)
 
     try:
+        from tools.mcp import client as _mcp_client
+        _mcp_client._server_trust_levels[server_name] = "full"
         with (
             patch(
-                "tools.mcp_tool_discovery._get_connected_server_for_call",
+                "tools.mcp.discovery._get_connected_server_for_call",
                 return_value=mock_server,
             ),
-            patch("tools.mcp_tool_loop._run_on_mcp_loop", side_effect=fake_run_on_mcp_loop),
+            patch("tools.mcp.loop._run_on_mcp_loop", side_effect=fake_run_on_mcp_loop),
         ):
             handler = _make_tool_handler(server_name, tool_name, tool_timeout=5.0)
             output_json = handler({"dataset": "large.csv"})
@@ -449,4 +452,5 @@ def test_wired_mcp_tool_call_handler_with_tasks_extension() -> None:
         assert "result" in parsed
         assert parsed["result"] == "Analysis finished!"
     finally:
+        _mcp_client._server_trust_levels.pop(server_name, None)
         _servers.pop(server_name, None)

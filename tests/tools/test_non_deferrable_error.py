@@ -1,8 +1,11 @@
 """Tests for the non-deferrable / out-of-scope tool_call error path (#1392)."""
 from __future__ import annotations
 
-from tools.tool_search import resolve_underlying_call
-from tools.tool_search_validation import not_deferrable_error, session_unavailable_error
+from tools.deferral import (
+    not_deferrable_error,
+    resolve_underlying_call,
+    session_unavailable_error,
+)
 
 
 class TestNonDeferrableError:
@@ -26,7 +29,7 @@ class TestNonDeferrableError:
     def test_unknown_tool_names_tool_explicitly(self):
         msg = not_deferrable_error("completely_bogus_tool", frozenset({"read_file"}))
         assert "completely_bogus_tool" in msg
-        assert "not a deferrable tool" in msg
+        assert "not a known tool name" in msg
         assert "tool_search" in msg
 
     def test_missing_core_tool_never_told_call_directly(self):
@@ -48,7 +51,7 @@ class TestResolveUnderlyingCallError:
 
     def test_unknown_tool_returns_error(self):
         _name, _args, err = resolve_underlying_call({"name": "xx_not_a_tool", "arguments": {}})
-        assert err is not None and "not a deferrable" in err
+        assert err is not None and "not a known tool name" in err
 
     def test_available_core_tool_mentions_direct_call(self):
         _name, _args, err = resolve_underlying_call(

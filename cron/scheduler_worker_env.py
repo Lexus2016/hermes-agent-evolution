@@ -93,7 +93,19 @@ def resolve_worker_tree(repo_root: Path | None = None) -> Path:
         tmp_dir.mkdir(parents=True, exist_ok=True)
 
         archive_proc = _PRISTINE_POPEN(
-            ["git", "archive", "--format=tar", head_sha],
+            [
+                "git",
+                "archive",
+                "--format=tar",
+                head_sha,
+                "--",
+                ".",
+                ":(exclude)tests",
+                ":(exclude)apps",
+                ":(exclude)website",
+                ":(exclude)docs",
+                ":(exclude)ui-tui",
+            ],
             cwd=str(repo_root),
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -167,7 +179,8 @@ def pin_hermes_tree_on_pythonpath(worker_env: dict, repo_root: Path) -> dict:
     Order (checkout, generation, sanitizer-kept) mirrors ``activate_dependencies``' own
     ``sys.path``. For the cron worker, its boot (``cron/worker_bootstrap.py``) then re-selects
     and leases the committed generation before any third-party import, and exits the worker
-    if it cannot.
+    if it cannot (a generation built for another Python is
+    dropped from the path: a venv worker keeps its own packages, PM's store Python refuses).
     """
     root = str(repo_root)
     if _installed_purelib() == Path(root).resolve():

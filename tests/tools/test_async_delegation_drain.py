@@ -16,7 +16,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-import tools.async_delegation as ad
+import agent.subagents.background as ad
 
 
 @pytest.fixture(autouse=True)
@@ -110,7 +110,7 @@ class TestWaitForSessionDelegations:
         self._seed_record("d1")
         self._seed_record("d2")
 
-        with patch("tools.async_delegation.interrupt_for_session") as mock_int:
+        with patch("agent.subagents.background.interrupt_for_session") as mock_int:
             mock_int.return_value = 2
             start = time.monotonic()
             result = ad.wait_for_session_delegations(
@@ -150,7 +150,7 @@ class TestWaitForSessionDelegations:
         self._seed_record("d1", status="completed")
         self._seed_record("d2", status="running")
 
-        with patch("tools.async_delegation.interrupt_for_session") as mock_int:
+        with patch("agent.subagents.background.interrupt_for_session") as mock_int:
             mock_int.return_value = 1
             result = ad.wait_for_session_delegations(
                 parent_session_id="cron_job1_20260721_120000",
@@ -168,7 +168,7 @@ class TestWaitForSessionDelegations:
         self._seed_record("d1")
         callback = MagicMock()
 
-        with patch("tools.async_delegation.interrupt_for_session") as mock_int:
+        with patch("agent.subagents.background.interrupt_for_session") as mock_int:
             mock_int.return_value = 1
             ad.wait_for_session_delegations(
                 parent_session_id="cron_job1_20260721_120000",
@@ -184,7 +184,7 @@ class TestWaitForSessionDelegations:
         self._seed_record("d1")
         callback = MagicMock(side_effect=RuntimeError("boom"))
 
-        with patch("tools.async_delegation.interrupt_for_session") as mock_int:
+        with patch("agent.subagents.background.interrupt_for_session") as mock_int:
             mock_int.return_value = 1
             # Must not raise.
             result = ad.wait_for_session_delegations(
@@ -205,7 +205,7 @@ class TestWaitForSessionDelegations:
         # d1 completes quickly; d2 never does.
         self._complete_after("d1", delay=0.2, lock=lock)
 
-        with patch("tools.async_delegation.interrupt_for_session") as mock_int:
+        with patch("agent.subagents.background.interrupt_for_session") as mock_int:
             mock_int.return_value = 1
             result = ad.wait_for_session_delegations(
                 parent_session_id="cron_job1_20260721_120000",

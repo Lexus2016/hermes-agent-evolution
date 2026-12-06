@@ -11,7 +11,7 @@ import logging
 
 import pytest
 
-from tools.mcp_tool import MCPServerTask
+from tools.mcp.client import MCPServerTask
 
 
 class _ProbeTask(MCPServerTask):
@@ -68,7 +68,7 @@ def _task(failures: int) -> _ProbeTask:
 def test_one_failed_keepalive_is_retried_and_keeps_the_session(caplog):
     task = _task(failures=1)
 
-    with caplog.at_level(logging.INFO, logger="tools.mcp_tool"):
+    with caplog.at_level(logging.INFO, logger="tools.mcp.client"):
         reason = _drive(task, timeout_cycles=1)
 
     assert reason == "shutdown", "one transient failure must not trigger a reconnect"
@@ -84,7 +84,7 @@ def test_one_failed_keepalive_is_retried_and_keeps_the_session(caplog):
 def test_two_consecutive_failures_still_degrade_the_session(caplog):
     task = _task(failures=2)
 
-    with caplog.at_level(logging.WARNING, logger="tools.mcp_tool"):
+    with caplog.at_level(logging.WARNING, logger="tools.mcp.client"):
         reason = _drive(task, timeout_cycles=1)
 
     assert reason == "reconnect"
@@ -96,7 +96,7 @@ def test_two_consecutive_failures_still_degrade_the_session(caplog):
 
 def test_retry_delay_stays_inside_the_keepalive_cadence():
     """The retry must not push the next probe past the server's keepalive interval."""
-    from tools import mcp_tool
+    from tools.mcp import client as mcp_tool
 
     assert 0 < mcp_tool._KEEPALIVE_RETRY_DELAY <= mcp_tool._DEFAULT_KEEPALIVE_INTERVAL
     task = _task(failures=1)

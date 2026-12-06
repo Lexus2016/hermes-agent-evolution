@@ -41,7 +41,7 @@ def _register(name, toolset="mcp-test", desc="Deferred capability."):
 
 @pytest.fixture(autouse=True)
 def _clean_cache():
-    from tools.tool_search import clear_search_catalog_cache
+    from tools.deferral import clear_search_catalog_cache
 
     clear_search_catalog_cache()
     yield
@@ -58,7 +58,7 @@ def defs():
 
 class TestSearchCatalogCache:
     def test_catalog_built_once_per_signature(self, defs, monkeypatch):
-        from tools.tool_search import ToolSearchConfig, build_catalog, dispatch_tool_search
+        from tools.deferral import ToolSearchConfig, build_catalog, dispatch_tool_search
 
         calls = {"n": 0}
         real_build = build_catalog
@@ -67,7 +67,7 @@ class TestSearchCatalogCache:
             calls["n"] += 1
             return real_build(tool_defs)
 
-        monkeypatch.setattr("tools.tool_search.build_catalog", counting)
+        monkeypatch.setattr("tools.deferral.build_catalog", counting)
         cfg = ToolSearchConfig.from_raw({})
         for _ in range(5):
             dispatch_tool_search(
@@ -76,7 +76,7 @@ class TestSearchCatalogCache:
         assert calls["n"] == 1
 
     def test_invalidates_on_toolset_change(self, defs, monkeypatch):
-        from tools.tool_search import ToolSearchConfig, build_catalog, dispatch_tool_search
+        from tools.deferral import ToolSearchConfig, build_catalog, dispatch_tool_search
 
         calls = {"n": 0}
         real_build = build_catalog
@@ -85,7 +85,7 @@ class TestSearchCatalogCache:
             calls["n"] += 1
             return real_build(tool_defs)
 
-        monkeypatch.setattr("tools.tool_search.build_catalog", counting)
+        monkeypatch.setattr("tools.deferral.build_catalog", counting)
         cfg = ToolSearchConfig.from_raw({})
         dispatch_tool_search(
             {"queries": ["issue"]}, current_tool_defs=defs, config=cfg
@@ -100,7 +100,7 @@ class TestSearchCatalogCache:
         assert calls["n"] == 2
 
     def test_invalidates_on_config_change(self, defs, monkeypatch):
-        from tools.tool_search import ToolSearchConfig, build_catalog, dispatch_tool_search
+        from tools.deferral import ToolSearchConfig, build_catalog, dispatch_tool_search
 
         calls = {"n": 0}
         real_build = build_catalog
@@ -109,7 +109,7 @@ class TestSearchCatalogCache:
             calls["n"] += 1
             return real_build(tool_defs)
 
-        monkeypatch.setattr("tools.tool_search.build_catalog", counting)
+        monkeypatch.setattr("tools.deferral.build_catalog", counting)
         cfg_a = ToolSearchConfig.from_raw({})
         cfg_b = ToolSearchConfig.from_raw({"defer_core_toolsets": ["mcp-test"]})
         dispatch_tool_search(
@@ -121,7 +121,7 @@ class TestSearchCatalogCache:
         assert calls["n"] == 2
 
     def test_cache_hit_preserves_results(self, defs):
-        from tools.tool_search import ToolSearchConfig, dispatch_tool_search
+        from tools.deferral import ToolSearchConfig, dispatch_tool_search
 
         cfg = ToolSearchConfig.from_raw({})
         first = json.loads(
@@ -138,7 +138,7 @@ class TestSearchCatalogCache:
         assert "create_issue" in first["results"][0]["matches"]
 
     def test_clear_search_catalog_cache(self, defs, monkeypatch):
-        from tools.tool_search import (
+        from tools.deferral import (
             ToolSearchConfig,
             build_catalog,
             clear_search_catalog_cache,
@@ -152,7 +152,7 @@ class TestSearchCatalogCache:
             calls["n"] += 1
             return real_build(tool_defs)
 
-        monkeypatch.setattr("tools.tool_search.build_catalog", counting)
+        monkeypatch.setattr("tools.deferral.build_catalog", counting)
         cfg = ToolSearchConfig.from_raw({})
         dispatch_tool_search(
             {"queries": ["issue"]}, current_tool_defs=defs, config=cfg
@@ -166,12 +166,12 @@ class TestSearchCatalogCache:
 
 class TestDegradedDiscovery:
     def test_build_failure_surfaces_tool_list(self, defs, monkeypatch):
-        from tools.tool_search import ToolSearchConfig, build_catalog, dispatch_tool_search
+        from tools.deferral import ToolSearchConfig, build_catalog, dispatch_tool_search
 
         def boom(tool_defs):
             raise RuntimeError("index corrupt")
 
-        monkeypatch.setattr("tools.tool_search.build_catalog", boom)
+        monkeypatch.setattr("tools.deferral.build_catalog", boom)
         resp = json.loads(
             dispatch_tool_search(
                 {"queries": ["issue"]},
@@ -188,12 +188,12 @@ class TestDegradedDiscovery:
         assert "tool_call" not in resp["results"][0]["matches"]
 
     def test_build_failure_multiquery(self, defs, monkeypatch):
-        from tools.tool_search import ToolSearchConfig, build_catalog, dispatch_tool_search
+        from tools.deferral import ToolSearchConfig, build_catalog, dispatch_tool_search
 
         def boom(tool_defs):
             raise ValueError("schema parse failed")
 
-        monkeypatch.setattr("tools.tool_search.build_catalog", boom)
+        monkeypatch.setattr("tools.deferral.build_catalog", boom)
         resp = json.loads(
             dispatch_tool_search(
                 {"queries": ["issue", "slack"]},

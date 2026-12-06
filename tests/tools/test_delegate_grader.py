@@ -4,7 +4,7 @@ from unittest.mock import MagicMock, patch
 
 
 def test_grader_in_schema():
-    from tools.delegate_tool import DELEGATE_TASK_SCHEMA
+    from tools.delegate_task_tool import DELEGATE_TASK_SCHEMA
 
     g = DELEGATE_TASK_SCHEMA["parameters"]["properties"]["grader"]
     assert g["type"] == "object"
@@ -15,7 +15,7 @@ def test_grader_in_schema():
 
 
 def test_delegate_task_accepts_grader():
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
 
     result = delegate_task(goal="test", grader={"rubric": "r"})
     assert isinstance(result, str)  # error string (no parent), not TypeError
@@ -29,10 +29,10 @@ def _mock_grader_child(response_text):
 
 
 def test_grader_parse_pass():
-    from tools.delegate_tool import _run_grader_subagent
+    from agent.subagents.spawn import _run_grader_subagent
 
     with patch(
-        "tools.delegate_tool._build_child_preserving_parent_tools",
+        "agent.subagents.spawn._build_child_preserving_parent_tools",
         return_value=_mock_grader_child(
             '{"score": 8.5, "verdict": "pass", "feedback": "ok"}'
         ),
@@ -42,10 +42,10 @@ def test_grader_parse_pass():
 
 
 def test_grader_parse_fail():
-    from tools.delegate_tool import _run_grader_subagent
+    from agent.subagents.spawn import _run_grader_subagent
 
     with patch(
-        "tools.delegate_tool._build_child_preserving_parent_tools",
+        "agent.subagents.spawn._build_child_preserving_parent_tools",
         return_value=_mock_grader_child(
             '{"score": 3.0, "verdict": "fail", "feedback": "bad"}'
         ),
@@ -55,10 +55,10 @@ def test_grader_parse_fail():
 
 
 def test_grader_unparseable_defaults_pass():
-    from tools.delegate_tool import _run_grader_subagent
+    from agent.subagents.spawn import _run_grader_subagent
 
     with patch(
-        "tools.delegate_tool._build_child_preserving_parent_tools",
+        "agent.subagents.spawn._build_child_preserving_parent_tools",
         return_value=_mock_grader_child("no json here"),
     ):
         r = _run_grader_subagent("r", "s", "g", MagicMock())
@@ -66,10 +66,10 @@ def test_grader_unparseable_defaults_pass():
 
 
 def test_grader_exception_defaults_pass():
-    from tools.delegate_tool import _run_grader_subagent
+    from agent.subagents.spawn import _run_grader_subagent
 
     with patch(
-        "tools.delegate_tool._build_child_preserving_parent_tools",
+        "agent.subagents.spawn._build_child_preserving_parent_tools",
         side_effect=Exception("boom"),
     ):
         r = _run_grader_subagent("r", "s", "g", MagicMock())
@@ -77,7 +77,7 @@ def test_grader_exception_defaults_pass():
 
 
 def test_revisions_noop_without_grader():
-    from tools.delegate_tool import _apply_grader_revisions
+    from agent.subagents.spawn import _apply_grader_revisions
 
     results = [{"task_index": 0, "status": "completed", "summary": "ok"}]
     _apply_grader_revisions(results, [{"goal": "t"}], [], MagicMock(), None)
@@ -85,7 +85,7 @@ def test_revisions_noop_without_grader():
 
 
 def test_revisions_noop_without_rubric():
-    from tools.delegate_tool import _apply_grader_revisions
+    from agent.subagents.spawn import _apply_grader_revisions
 
     results = [{"task_index": 0, "status": "completed", "summary": "ok"}]
     _apply_grader_revisions(results, [{"goal": "t"}], [], MagicMock(), {"min_score": 5})
@@ -93,7 +93,7 @@ def test_revisions_noop_without_rubric():
 
 
 def test_revisions_skip_errored():
-    from tools.delegate_tool import _apply_grader_revisions
+    from agent.subagents.spawn import _apply_grader_revisions
 
     results = [{"task_index": 0, "status": "error", "summary": None}]
     _apply_grader_revisions(results, [{"goal": "t"}], [], MagicMock(), {"rubric": "r"})
@@ -101,12 +101,12 @@ def test_revisions_skip_errored():
 
 
 def test_revisions_pass_first_try():
-    from tools.delegate_tool import _apply_grader_revisions
+    from agent.subagents.spawn import _apply_grader_revisions
 
     results = [{"task_index": 0, "status": "completed", "summary": "good"}]
     mc = MagicMock()
     with patch(
-        "tools.delegate_tool._run_grader_subagent",
+        "agent.subagents.spawn._run_grader_subagent",
         return_value={"score": 9.0, "verdict": "pass", "feedback": ""},
     ):
         _apply_grader_revisions(
@@ -122,7 +122,7 @@ def test_revisions_pass_first_try():
 
 
 def test_revisions_triggers_revision():
-    from tools.delegate_tool import _apply_grader_revisions
+    from agent.subagents.spawn import _apply_grader_revisions
 
     results = [{"task_index": 0, "status": "completed", "summary": "bad"}]
     mc = MagicMock()
@@ -132,7 +132,7 @@ def test_revisions_triggers_revision():
         {"score": 3.0, "verdict": "fail", "feedback": "vague"},
         {"score": 8.0, "verdict": "pass", "feedback": "good"},
     ]
-    with patch("tools.delegate_tool._run_grader_subagent", side_effect=grades):
+    with patch("agent.subagents.spawn._run_grader_subagent", side_effect=grades):
         _apply_grader_revisions(
             results,
             [{"goal": "build"}],
@@ -147,14 +147,14 @@ def test_revisions_triggers_revision():
 
 
 def test_revisions_exhausts_budget():
-    from tools.delegate_tool import _apply_grader_revisions
+    from agent.subagents.spawn import _apply_grader_revisions
 
     results = [{"task_index": 0, "status": "completed", "summary": "bad"}]
     mc = MagicMock()
     mc._last_final_response = "still bad"
     mc.session_id = "c1"
     fail = {"score": 2.0, "verdict": "fail", "feedback": "wrong"}
-    with patch("tools.delegate_tool._run_grader_subagent", return_value=fail):
+    with patch("agent.subagents.spawn._run_grader_subagent", return_value=fail):
         _apply_grader_revisions(
             results,
             [{"goal": "build"}],

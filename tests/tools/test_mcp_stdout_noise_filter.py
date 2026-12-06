@@ -14,7 +14,7 @@ import logging
 
 import pytest
 
-from tools import mcp_tool
+from tools.mcp import client as mcp_tool
 
 _MCP_STDIO_LOGGER = "mcp.client.stdio"
 _MCP_JSONRPC_PARSE_MSG = "Failed to parse JSONRPC message from server"

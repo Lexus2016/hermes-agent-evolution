@@ -16,7 +16,8 @@ import pytest
 from gateway.config import PlatformConfig
 from gateway.delivery_ledger import flood_wait_seconds, is_flood_error
 from gateway.platforms.base import SendResult
-from plugins.platforms.telegram.adapter import _SEND_COOLDOWN_CAP_SECONDS, TelegramAdapter
+from plugins.platforms.telegram.adapter import TelegramAdapter
+from plugins.platforms.telegram.telegram_flood_cooldown import _MAX_WINDOW_SECONDS
 
 
 def _flood_error(wait: float = 41.0) -> RuntimeError:
@@ -79,18 +80,20 @@ async def test_expired_cooldown_lets_the_next_send_through(adapter):
     assert "-100777" not in adapter._telegram_send_cooldown_until
 
 
-def test_absurd_retry_after_is_capped(adapter):
+@pytest.mark.asyncio
+async def test_absurd_retry_after_is_capped(adapter):
     """A bogus or huge wait must not park a chat for hours; the ledger row's deadline governs."""
-    adapter._record_send_cooldown("-100999", 99_999.0)
+    adapter._record_send_flood_cooldown("-100999", 99_999.0)
 
-    assert adapter._send_cooldown_remaining("-100999") <= _SEND_COOLDOWN_CAP_SECONDS
+    assert (adapter._send_flood_cooldown_remaining("-100999") or 0.0) <= _MAX_WINDOW_SECONDS
 
 
-def test_unparsable_wait_does_not_arm_the_gate(adapter):
+@pytest.mark.asyncio
+async def test_unparsable_wait_does_not_arm_the_gate(adapter):
     """Garbage in, no gate — never silence a chat on a value we could not read."""
-    adapter._record_send_cooldown("-100999", "not-a-number")
+    adapter._record_send_flood_cooldown("-100999", "not-a-number")
 
-    assert adapter._send_cooldown_remaining("-100999") == 0.0
+    assert (adapter._send_flood_cooldown_remaining("-100999") or 0.0) == 0.0
 
 
 @pytest.mark.asyncio
@@ -111,4 +114,4 @@ async def test_rich_flood_refusal_arms_the_gate_too(adapter, monkeypatch):
     first = await adapter.send("-100777", "| a | b |\n|---|---|\n| 1 | 2 |")
 
     assert first.success is False
-    assert adapter._send_cooldown_remaining("-100777") > 0, "a rich refusal must arm the cooldown"
+    assert (adapter._send_flood_cooldown_remaining("-100777") or 0.0) > 0, "a rich refusal must arm the cooldown"

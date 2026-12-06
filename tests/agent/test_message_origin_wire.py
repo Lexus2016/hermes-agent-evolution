@@ -84,12 +84,10 @@ class TestApiCloneStripsOrigin:
         """The compressor's model-facing carrier projection is a provider
         boundary; the display projection in compaction_display is not, and
         returns non-summary messages untouched by design."""
-        import inspect
+        from session_rules.turns import split_user_originated_turn
 
-        from agent import context_compressor
-
-        source = inspect.getsource(context_compressor)
-        assert 'candidate.pop("origin", None)' in source
+        _handoff, live_view = split_user_originated_turn({"role": "user", "content": "hi", "origin": "human"})
+        assert live_view is not None and "origin" not in live_view
 
 
 class TestSummaryPathStripsOrigin:

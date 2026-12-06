@@ -37,7 +37,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional, Tuple
 
-from tools.threat_patterns import scan_for_threats, scan_for_threat_spans
+from approval.threat_patterns import scan_for_threats, scan_for_threat_spans
 
 # Valid guard actions. "allow" is the no-op outcome for clean content; the
 # three enforcement actions mirror the issue's block/warn/strip vocabulary.

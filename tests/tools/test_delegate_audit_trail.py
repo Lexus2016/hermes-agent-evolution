@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from agent import audit_trail
-from tools.delegate_tool import delegate_task
+from agent.subagents.spawn import delegate_task
 
 
 @pytest.fixture(autouse=True)
@@ -53,7 +53,7 @@ def test_delegate_task_records_audit_event():
         "live_transcript": "/tmp/test.log",
     }
 
-    with patch("tools.delegate_tool._run_single_child", return_value=mock_child_result):
+    with patch("agent.subagents.spawn._run_single_child", return_value=mock_child_result):
         res_str = delegate_task(
             goal="Generate a comprehensive test report",
             parent_agent=parent,

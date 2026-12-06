@@ -9,7 +9,7 @@ cap pathological lengths.
 """
 from __future__ import annotations
 
-from model_tools import _sanitize_tool_error, _TOOL_ERROR_MAX_LEN
+from tools.results import _sanitize_tool_error, _TOOL_ERROR_MAX_LEN
 
 
 class TestRoleTagStripping:
@@ -85,7 +85,7 @@ class TestHandleFunctionCallIntegration:
 
     def test_exception_path_error_is_sanitized(self):
         import json
-        from model_tools import handle_function_call
+        from tools.calls import handle_function_call
         from tools.registry import registry as _registry
 
         # Force a known tool to raise with a payload containing role tags.
@@ -100,7 +100,9 @@ class TestHandleFunctionCallIntegration:
         # under test — never runs. all_tools[0] used to satisfy this by luck;
         # it is bfl_flux3_get_result today, which requires 'id'.
         def _takes_no_required_args(name: str) -> bool:
-            entry = _registry._tools[name]
+            entry = _registry._tools.get(name)
+            if entry is None:
+                return False
             schema = getattr(entry, "schema", None) or {}
             params = (schema.get("function") or schema).get("parameters") or {}
             return not params.get("required")

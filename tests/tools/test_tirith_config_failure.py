@@ -7,7 +7,8 @@ import pytest
 
 from hermes_cli import config
 from hermes_cli.config_read_errors import FailedConfigRead
-from tools import approval, tirith_security
+from approval import gate as approval
+from tools import tirith_security
 
 
 @pytest.fixture

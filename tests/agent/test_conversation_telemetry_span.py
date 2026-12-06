@@ -9,7 +9,7 @@ result verbatim — so a future refactor can't silently drop the span.
 
 import pytest
 
-pytest.importorskip("opentelemetry")
+pytest.importorskip("opentelemetry.sdk.trace.export")
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 
 import agent.conversation_loop as cl
