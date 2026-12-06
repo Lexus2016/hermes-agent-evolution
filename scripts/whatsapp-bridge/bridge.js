@@ -42,7 +42,6 @@ import {
   createCloseBackoff,
   createReconnectScheduler,
   createVersionSelector,
-  createCloseBackoff,
   createExponentialBackoff,
   installConsoleStamps,
   pairCloseFailure,

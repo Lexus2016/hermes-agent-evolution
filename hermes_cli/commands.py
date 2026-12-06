@@ -171,7 +171,7 @@ COMMAND_REGISTRY: list[CommandDef] = [
     CommandDef("context", "Show detailed context window view with usage gauge, category breakdown, compression stats, and throughput", "Session",
                aliases=("ctx",), args_hint="[all]", subcommands=("all",), busy_policy="dispatch"),
     CommandDef("verify", "Run adversarial verification on the last agent response",
-               "Tools & Skills", cli_only=True, aliases=("vrf",)),
+               "Tools & Skills", cli_only=True, aliases=("vrf",), desktop="terminal"),
     CommandDef("whoami", "Show your slash command access (admin / user)", "Info"),
     CommandDef("profile", "Show active profile name and home directory", "Info",
                busy_policy="dispatch", execute="profile"),

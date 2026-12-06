@@ -1,0 +1,54 @@
+name: Tree guards
+
+# The /tmp-literal, Bash-shebang and AGENTS.md-size guards read files of every
+# lane: catalog YAML, docs, TypeScript and frontend AGENTS.md files as well as
+# Python. Gated on detect's `python` lane they were skipped by a catalog-only or
+# TypeScript-only diff, and a push to main was the first run to report the
+# finding (#152338 put a literal /tmp in plugin-catalog/memtomem.yaml that way).
+#
+# Runs unconditionally after detect, like the other cheap always-on checks, so
+# every pull request runs each guard exactly once. Each step is a plain stdlib
+# script; the AGENTS.md cap reads the chain limits from the source it guards.
+
+on:
+  workflow_call:
+    inputs:
+      commit:
+        description: Commit to test and build. Empty keeps the triggering commit.
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  tree-guards:
+    name: Tree guards (/tmp literals, shebangs, AGENTS.md size)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
+
+      # /tmp is not portable (Termux has none, native Windows has none, macOS aliases it to
+      # /private/tmp, Linux mounts it as a small tmpfs). Production code resolves scratch space
+      # through the scratch-dir helper; skills, docs and prompts must not teach the model a
+      # literal /tmp either. `no-tmp: ok — <why>` marks a deliberate line; _BASELINE in the
+      # script is the burn-down list of pre-existing hits. Local: `python scripts/check --only no-tmp`.
+      - name: Forbid literal /tmp paths outside the baseline
+        if: ${{ !cancelled() }}
+        run: python3 scripts/check_no_tmp_literals.py
+
+      # Nix and other non-FHS hosts need not provide Bash at a fixed bin path.
+      # Local: `python scripts/check --only shebangs`.
+      - name: Require portable Bash shebangs
+        if: ${{ !cancelled() }}
+        run: python3 scripts/check_bash_shebangs.py
+
+      # Every AGENTS.md from the git root down to the working directory loads as one
+      # project-context block (30,720 chars on a 128k window); chains are capped at 30k.
+      # Local: `python scripts/check --only agents-md`.
+      - name: Keep every AGENTS.md under its truncation cap
+        if: ${{ !cancelled() }}
+        run: python3 scripts/ci/check_agents_md_size.py
