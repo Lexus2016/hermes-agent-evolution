@@ -98,6 +98,14 @@ jobs:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           ref: ${{ inputs.commit }}
+          # Only what the classifier and its composite action read: a full tree here
+          # would hide an import that the runner's sparse checkout cannot satisfy.
+          sparse-checkout: |
+            .github/actions/detect-changes
+            scripts/ci/classify_changes.py
+            hermes_agent/__init__.py
+            hermes_agent/compat/
+          sparse-checkout-cone-mode: false
       - name: Detect affected areas
         id: classify
         uses: ./.github/actions/detect-changes
@@ -356,6 +364,13 @@ jobs:
     name: No production imports of the tools.lazy_deps stub
     needs: detect
     uses: ./.github/workflows/lazy-deps-guard.yml
+    with:
+      commit: ${{ inputs.commit }}
+
+  tree-guards:
+    name: Tree guards
+    needs: detect
+    uses: ./.github/workflows/tree-guards-check.yml
     with:
       commit: ${{ inputs.commit }}
 
