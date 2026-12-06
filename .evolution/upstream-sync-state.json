@@ -10,11 +10,11 @@
     "mode": "release-track",
     "integrated_tag": "v0.23.6",
     "integrated_version": "0.23.6",
-    "branch": "sync/upstream-release-v0.23.6",
+    "branch": "main",
     "pr": null,
-    "merge_commit": "pending-pr-merge",
-    "merged_at": null,
-    "verified": "git merge-base --is-ancestor v0.23.6 sync/upstream-release-v0.23.6 -> true; git rev-list --count HEAD..v0.23.6 = 0",
+    "merge_commit": "24a8f57c5b9ef69fe05b6acbaf83ea8b2ce8fda1",
+    "merged_at": "2026-12-06T08:55:18Z",
+    "verified": "git merge-base --is-ancestor v0.23.6 main -> true; git rev-list --count main..v0.23.6 = 0",
     "checked_at": "2026-12-06",
     "_note": "Release-track merges (upstream RELEASE TAGS merged into a sync/upstream-release-* branch + PR, owner-gated) are recorded HERE, not in synced_through_commit: the incremental 25-commit cursor is not advanced by release merges. Stale catchup_in_progress block removed 2026-10-01 (its PR #1641 merged 2026-08-04 and branch sync/upstream-catchup no longer exists on origin)."
   }
