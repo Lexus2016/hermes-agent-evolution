@@ -105,7 +105,7 @@ jobs:
         if: failure() || cancelled()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: desktop-core-e2e-${{ github.sha }}
+          name: desktop-core-e2e-${{ inputs.commit || github.sha }}
           path: |
             apps/desktop/test-results/core
             apps/desktop/playwright-report/core
