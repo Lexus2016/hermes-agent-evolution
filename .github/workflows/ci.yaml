@@ -459,6 +459,7 @@ jobs:
       - case-collision-check
       - blob-size-check
       - lazy-deps-guard
+      - tree-guards
       - lockfile-diff
       - prompt-surface-diff
       - docker-lint
