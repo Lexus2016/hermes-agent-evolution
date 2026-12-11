@@ -17,7 +17,10 @@ import pytest
 from markdown_it import MarkdownIt
 
 from plugins.platforms.telegram.adapter import TelegramAdapter
-from plugins.platforms.telegram.rich_markdown import _rich_separate_ordered_lists
+from plugins.platforms.telegram.rich_markdown import (
+    _rich_separate_ordered_lists,
+    rich_normalize_linebreaks,
+)
 
 
 @pytest.fixture()
@@ -123,3 +126,17 @@ class TestRichOrderedListAfterProse:
 
         assert _rich_separate_ordered_lists(once) == once
 
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "Use ```x here\nand the rest is prose",
+        "Text ```python\nlabel\n``` after the fence",
+    ],
+)
+def test_midline_backtick_run_does_not_open_a_protected_fence(content):
+    """A fence opens only at a line start, the way the literal-region scan reads it, so a mid-line
+    run is an inline code span and the newlines around it stay soft breaks (Telegram hard breaks).
+    Reading a mid-line run as a fence also cost a rescan per backtick run: 0.44 s on the 32 KB
+    draft of test_rich_payload_is_linear_in_unclosed_backtick_runs."""
+    assert rich_normalize_linebreaks(content) == content.replace("\n", "  \n")
