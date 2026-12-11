@@ -228,7 +228,11 @@ def escape_literal_hash_prefixes(text: str) -> str:
 # Rich-message regions whose internal newlines must stay bare (Telegram renders them natively):
 # fenced code blocks OR GFM pipe-table blocks (header row, delimiter row, data rows).
 _RICH_PROTECTED_REGION_RE = re.compile(
-    r'(?:```[^\n]*\n[\s\S]*?```)'                       # fenced code block
+    # A fence opens only at a line start, the way the literal-region scan above reads it. Without
+    # the anchor this alternative is retried at every backtick run of a long line and scans the
+    # rest of that line each time: 0.44 s on the 32 KB distinct-length draft of
+    # test_rich_payload_is_linear_in_unclosed_backtick_runs, 0.004 s with the anchor.
+    r'(?:^' + _BLOCK_PREFIX + r'```[^\n]*\n[\s\S]*?```)'  # fenced code block
     r'|(?:^[^\n]*\|[^\n]*\n'                            # table header row (has a pipe)
     r'[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)+\|?[ \t]*'  # delimiter
     r'(?:\n[^\n]*\|[^\n]*)*)',                          # data rows (newline-led, trailing \n left for prose)
