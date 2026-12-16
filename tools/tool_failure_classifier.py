@@ -412,6 +412,14 @@ _TERMINAL_CATEGORY_MAP: dict[_TerminalCategory, ToolFailureCategory] = {
     # — the call cannot succeed unchanged (issue #1091).
     _TerminalCategory.timeout_deterministic: ToolFailureCategory.persistent_error,
     _TerminalCategory.timeout: ToolFailureCategory.timeout,
+    # Deterministic terminal failures (#2243, #2721): the command, its output
+    # encoding, the host resources or the environment must change, so the same
+    # call cannot succeed. They share the deterministic bucket above; the
+    # terminal classifier's specific hint travels with the classification.
+    _TerminalCategory.shell_syntax_error: ToolFailureCategory.persistent_error,
+    _TerminalCategory.output_encoding: ToolFailureCategory.persistent_error,
+    _TerminalCategory.resource_limit: ToolFailureCategory.persistent_error,
+    _TerminalCategory.env_not_found: ToolFailureCategory.persistent_error,
     _TerminalCategory.unknown: ToolFailureCategory.unknown,
 }
 
@@ -547,8 +555,14 @@ def classify_tool_failure(
             stderr=stderr or error,
             consecutive_count=consecutive_count,
         )
+        # Total lookup on purpose: a terminal category added after this map was
+        # written must not raise here. The always-on non-retryable diagnostic in
+        # run_agent calls this unguarded, and the exception would replace the
+        # tool's real output with a synthetic "Error during API call" result.
         return ToolFailureClassification(
-            category=_TERMINAL_CATEGORY_MAP[terminal.category],
+            category=_TERMINAL_CATEGORY_MAP.get(
+                terminal.category, ToolFailureCategory.persistent_error
+            ),
             tool_type=ToolType.terminal,
             hint=terminal.hint,
             should_retry=terminal.should_retry,

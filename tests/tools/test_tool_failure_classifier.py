@@ -472,3 +472,84 @@ class TestUnhandledDrilldown:
             "fingerprint": "RuntimeError",
             "count": 1,
         }
+
+
+# ---------------------------------------------------------------------------
+# Terminal category -> shared category map
+# ---------------------------------------------------------------------------
+
+
+class TestTerminalCategoryMap:
+    """The terminal classifier owns a richer category enum than the shared map.
+
+    Regression: ``shell_syntax_error`` (#2243), ``output_encoding``,
+    ``resource_limit`` and ``env_not_found`` (#2721) were added to
+    ``FailureCategory`` after the shared map was written. A failed terminal call
+    that hit one of them raised KeyError inside ``classify_tool_failure``. The
+    always-on non-retryable diagnostic in run_agent calls it unguarded, so the
+    exception replaced the tool's real output with a synthetic
+    "Error executing tool: Error during API call #N" result and the agent had to
+    spend another round on a failure that was deterministic to begin with.
+    """
+
+    @pytest.mark.parametrize("category", list(tfc._TerminalCategory))
+    def test_every_terminal_category_is_mapped(self, category):
+        assert category in tfc._TERMINAL_CATEGORY_MAP
+
+    @pytest.mark.parametrize(
+        ("exit_code", "stderr", "terminal_category"),
+        [
+            (
+                2,
+                "bash: -c: line 3: unexpected EOF while looking for matching `''\n"
+                "bash: syntax error: unexpected end of file\n",
+                "shell_syntax_error",
+            ),
+            (
+                1,
+                "UnicodeDecodeError: 'utf-8' codec can't decode byte 0xff in position 0: "
+                "invalid start byte\n",
+                "output_encoding",
+            ),
+            (1, "OSError: [Errno 28] No space left on device\n", "resource_limit"),
+            (1, "line 4: FOO: unbound variable\n", "env_not_found"),
+        ],
+    )
+    def test_deterministic_terminal_failure_classifies_without_raising(
+        self, exit_code, stderr, terminal_category
+    ):
+        terminal = tfc.classify_terminal_failure(
+            command="", exit_code=exit_code, stdout="", stderr=stderr
+        )
+        # The input really reaches the terminal category under test.
+        assert terminal.category.value == terminal_category
+
+        result = tfc.classify_tool_failure(
+            "terminal", stderr, exit_code=exit_code, stderr=stderr
+        )
+
+        assert result.tool_type is tfc.ToolType.terminal
+        assert result.category is tfc.ToolFailureCategory.persistent_error
+        assert result.should_retry is False
+        assert result.hint == terminal.hint  # the specific terminal hint survives
+
+    def test_a_terminal_category_missing_from_the_map_falls_back_instead_of_raising(
+        self,
+    ):
+        stderr = "bash: syntax error near unexpected token `fi'\n"
+        terminal = tfc.classify_terminal_failure(
+            command="", exit_code=2, stdout="", stderr=stderr
+        )
+        # Simulate a FailureCategory member the shared map has not learned yet.
+        missing = terminal.category
+        saved = tfc._TERMINAL_CATEGORY_MAP.pop(missing)
+        try:
+            result = tfc.classify_tool_failure(
+                "terminal", stderr, exit_code=2, stderr=stderr
+            )
+        finally:
+            tfc._TERMINAL_CATEGORY_MAP[missing] = saved
+
+        assert result.category is tfc.ToolFailureCategory.persistent_error
+        assert result.should_retry is False
+        assert result.hint == terminal.hint
