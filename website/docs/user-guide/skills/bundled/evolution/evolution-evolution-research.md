@@ -57,7 +57,6 @@ earns its place only if it moves us ahead of the field on one of the three goals
 - https://github.com/anthropics/anthropic-sdk-python
 - https://github.com/Significant-Gravitas/AutoGPT
 - https://github.com/TransformerOptimus/SuperAGI
-- https://github.com/e2b-dev/agent-evaluations
 
 ### arXiv
 Categories: cs.AI, cs.LG, cs.CL
@@ -86,7 +85,7 @@ Keywords: "agent", "autonomous", "LLM tool use", "multi-agent"
      volume won't help. Keep output lean (and keep this to yourself).
    - `signal OK` → proceed normally.
 
-1. **Scan sources** using `web_search`
+1. **Scan sources** using `web_search`. First confirm each listed GitHub source still resolves (the repository endpoint returns success, not 404) and name any that do not in the report.
 2. **Offload bulky reads to subagents.** The `delegation` toolset is enabled for
    this job. Any web dump, large diff, or long log expected to exceed ~2k tokens
    should be delegated via `delegate_task` to a throwaway subagent that returns a
