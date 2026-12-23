@@ -41,6 +41,7 @@ Scorecard schema (both graders produce the same shape):
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import math
@@ -802,6 +803,7 @@ class StrictRubricJudgeGrader:
         return {
             "cycle_date": date,
             "grader": "strict",
+            "rubric_version": rubric_version(active_rubric),
             "dimensions": dimensions,
             "total_score": total_score,
             "total_max": total_max,
@@ -1384,12 +1386,48 @@ def append_scorecard(
     scorecard_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def rubric_version(active_rubric: Optional[dict[str, Any]]) -> str:
+    """Stable short id of the grader behind a score (#3626).
+
+    The grader is part of the measurement: the active rubric text (whitespace-normalised, so a
+    reflow is not a new grader) plus its dimension-max overrides. ``None`` means the shipped
+    rubric, identified by the shipped dimension maxima. A grader change yields a new version.
+    """
+    if not active_rubric:
+        material: dict[str, Any] = {"rubric": "shipped", "max": {k: v["max"] for k, v in RUBRIC_DIMENSIONS.items()}}
+    else:
+        material = {
+            "rubric": " ".join(str(active_rubric.get("rubric", "")).split()),
+            "max_overrides": sorted((active_rubric.get("max_overrides") or {}).items()),
+        }
+    return hashlib.sha256(json.dumps(material, sort_keys=True).encode("utf-8")).hexdigest()[:8]
+
+
 def summarize_scorecards(
     records: list[dict[str, Any]], last: int = 7
 ) -> dict[str, Any]:
-    """Aggregate the last ``last`` strict scorecards into a quality trend summary."""
+    """Aggregate the last ``last`` strict scorecards into a quality trend summary.
+
+    The trend is computed only over cards that share one ``rubric_version``. A window that
+    spans several versions reports ``new-measurement`` and the cycle where the version
+    changed: a grader change can move the numbers on its own.
+    """
     strict_records = [r for r in records if r.get("grader") == "strict"]
     recent = strict_records[-last:] if last and last > 0 else list(strict_records)
+
+    versions = [r.get("rubric_version") for r in recent]
+    current = versions[-1] if versions else None
+    same_version = []
+    for r, v in zip(reversed(recent), reversed(versions)):
+        if v != current:
+            break
+        same_version.append(r)
+    same_version.reverse()
+    # Older cards without a version are an unknown grader: never merged with a stamped one.
+    version_changed_at = None
+    if any(v != current for v in versions):
+        version_changed_at = same_version[0].get("cycle_date") if same_version else None
+    trend_cards = same_version
 
     pcts = [
         r.get("overall_percentage", 0)
@@ -1398,12 +1436,15 @@ def summarize_scorecards(
     ]
     avg_pct = sum(pcts) / len(pcts) if pcts else 0.0
 
-    # Trend: improving / flat / declining
-    trend = "n/a"
-    if len(pcts) >= 4:
-        midpoint = len(pcts) // 2
-        first_half = sum(pcts[:midpoint]) / midpoint
-        second_half = sum(pcts[midpoint:]) / (len(pcts) - midpoint)
+    vals = [float(r["overall_percentage"]) for r in trend_cards if r.get("overall_percentage") is not None]
+
+    # Trend: improving / flat / declining; a window spanning several grader versions is a new
+    # measurement, never an improvement or a decline.
+    trend = "new-measurement" if version_changed_at is not None else "n/a"
+    if len(vals) >= 4 and version_changed_at is None:
+        midpoint = len(vals) // 2
+        first_half = sum(vals[:midpoint]) / midpoint
+        second_half = sum(vals[midpoint:]) / (len(vals) - midpoint)
         if second_half > first_half * 1.10:
             trend = "improving"
         elif second_half < first_half * 0.90:
@@ -1423,6 +1464,8 @@ def summarize_scorecards(
         "max_pct": round(max(pcts), 1) if pcts else 0.0,
         "trend": trend,
         "persistent_flags": list(set(all_flags)),
+        "rubric_versions": list(dict.fromkeys(versions)),
+        "version_changed_at": version_changed_at,
     }
 
 
@@ -1817,7 +1860,7 @@ def main(argv: list[str]) -> int:
     )
     print(
         f"[rubric-judge] {date}: {pct}% ({scorecard['total_score']}/"
-        f"{scorecard['total_max']}) | {flags} | {reliability}"
+        f"{scorecard['total_max']}) | {flags} | {reliability} rubric={scorecard.get('rubric_version', 'n/a')}"
     )
     return 0
 
