@@ -7,6 +7,10 @@ Resolution order:
    for packaged builds.
 2. Live git — for unstamped source/dev installs with a ``.git`` directory.
 3. Unknown — no stamp and no git. The provenance is unknown.
+
+A tree carrying ``evolution/UPSTREAM_RELEASE`` never reports an older release than the one it
+names, from git or from a source stamp: clients of the fork have no upstream semver tags. Set
+that file to the merged upstream tag (without ``v``) on every upstream merge.
 """
 
 from __future__ import annotations
@@ -201,6 +205,23 @@ def _merged_release(repo_dir: Path, tags: str | None, nearest: str | None) -> tu
     return _release_with_distance(repo_dir, merged[0]) if merged else None
 
 
+def _raise_to_upstream_release(tree: Path, base_version: str, distance: int | None) -> tuple[str, int | None]:
+    """(base, distance), raised to the upstream release ``tree`` is built on when that is newer.
+
+    The distance is dropped with the base: commits counted from an older tag say nothing about
+    the floor release.
+    """
+    try:
+        floor = (tree / "evolution" / "UPSTREAM_RELEASE").read_text(encoding="utf-8-sig").strip()
+    except (OSError, UnicodeDecodeError):
+        return base_version, distance
+    if not STABLE_TAG_RE.fullmatch(f"v{floor}"):
+        return base_version, distance
+    if STABLE_TAG_RE.fullmatch(f"v{base_version}") and _release_key(base_version) >= _release_key(floor):
+        return base_version, distance
+    return floor, None
+
+
 # --- Install stamp reader ---------------------------------------------------
 
 def _resolve_stamp_file() -> Path | None:
@@ -258,6 +279,12 @@ def _stamp_version_info() -> VersionInfo | None:
     distance = data.get("distance")
     if isinstance(distance, str):
         distance = _parse_nonnegative(distance)
+    # A source stamp matching HEAD outranks git, and an older updater may have written it.
+    if stamp_source == "git":
+        raised, distance = _raise_to_upstream_release(stamp_file.parent, base_version, distance)
+        if raised != base_version:
+            base_version = raised
+            display_version = _derived_version(raised, distance, bool(data.get("dirty")))
 
     # ``source`` describes build provenance, while ``distribution`` identifies
     # the package form users installed. Keep both facts intact for support.
@@ -329,7 +356,8 @@ def _git_version_info(repo_dir: Path, *, include_untracked: bool = False) -> Ver
     commit_date_raw = head_lines[2] if len(head_lines) >= 3 else None
     commit_date: int | None = int(commit_date_raw) if commit_date_raw and commit_date_raw.isdigit() else None
 
-    base_version, distance = release or _calver_release_version(repo_dir) or ("unknown", None)
+    base_version, distance = _raise_to_upstream_release(
+        repo_dir, *(release or _calver_release_version(repo_dir) or ("unknown", None)))
     if base_version == "unknown" and short_commit:
         display_version = f"git.{short_commit}{'.dirty' if dirty else ''}"
     else:
