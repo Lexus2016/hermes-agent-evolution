@@ -4,12 +4,13 @@ import json
 import logging
 import os
 import shutil
+import sqlite3
 import stat
 import sys
 import time
 import zipfile
 import zlib
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from datetime import datetime, timezone, UTC
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -365,6 +366,24 @@ def _snapshot_db(src: Path, dst: Path) -> bool:
         return _safe_copy_db(src, dst)
     admin = open_store_admin(src)
     return not isinstance(admin, AdminUnsupported) and admin.backup_to(dst)
+
+
+def _store_used_bytes(src: Path) -> float:
+    """Bytes in the pages the store *src* actually uses (free pages excluded); 0 when unknown."""
+    admin = open_store_admin(src) if _is_store_file(src) else None
+    if admin is None or isinstance(admin, AdminUnsupported):
+        return 0
+    size, free = admin.logical_size_bytes(), admin.freelist_ratio()
+    return 0 if size is None or free is None else size * (1 - free)
+
+
+def _vacuum_copy(copy: Path) -> None:
+    """Give back the free pages of a staged snapshot copy; on failure the copy stays as it was."""
+    try:
+        with closing(sqlite3.connect(str(copy))) as conn:  # health: allow HX015 -- staged copy written by _snapshot_db
+            conn.execute("VACUUM")
+    except sqlite3.Error as exc:
+        logger.warning("Could not compact snapshot copy %s: %s", copy.name, exc)
 
 
 def _discard_failed_zip_members(zf: zipfile.ZipFile, filelist_len: int) -> None:
@@ -1160,8 +1179,9 @@ def _create_quick_snapshot_locked(
 
     Args:
         max_file_size: When set, individual files larger than this many bytes
-            are skipped (with a printed warning) instead of copied. Used by
-            the pre-update safety snapshot so a multi-GB ``state.db`` can
+            are skipped (with a printed warning) instead of copied; a database
+            is first compacted in its copy and skipped only if still over. Used by
+            the pre-update safety snapshot so multi-GB of live data can
             never stall ``hermes update`` or silently eat disk — the small
             pairing/cron/config files the snapshot exists to protect are
             always captured. ``None`` (default) copies everything, which
@@ -1174,15 +1194,9 @@ def _create_quick_snapshot_locked(
     home = hermes_home or get_hermes_home()
     root = _quick_snapshot_root(home)
 
-    def _too_large(path: Path, rel_name: str) -> bool:
-        """True (and warn) when ``path`` exceeds the max_file_size cap."""
-        if max_file_size is None:
-            return False
-        try:
-            size = path.stat().st_size
-        except OSError:
-            return False
-        if size <= max_file_size:
+    def _too_large(size: float, rel_name: str) -> bool:
+        """True (and warn) when ``size`` bytes exceed the max_file_size cap."""
+        if max_file_size is None or size <= max_file_size:
             return False
         print(
             f"  ⚠ Snapshot: skipping {rel_name} "
@@ -1220,6 +1234,46 @@ def _create_quick_snapshot_locked(
     # recoverable database.
     oversized_skipped: list[str] = []
 
+    def _capture(src: Path, rel_name: str) -> None:
+        """Copy one state file into the staging tree and record the outcome. An over-cap database is copied and the
+        copy VACUUMed, so free pages alone never cost the snapshot its database; the cap applies to that copy."""
+        dst = staging_dir / rel_name
+        is_db = src.suffix == ".db"
+        try:
+            size = src.stat().st_size
+            over = max_file_size is not None and size > max_file_size
+            # A store whose used pages alone exceed the cap is not worth copying.
+            if over and _too_large(_store_used_bytes(src) if is_db else size, rel_name):
+                if is_db:
+                    oversized_skipped.append(rel_name)
+                return
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if not is_db:
+                shutil.copy2(src, dst)
+            # SQLite DBs take the WAL-safe backup() path: the gateway may hold one open at snapshot time.
+            elif not _snapshot_db(src, dst):
+                failed_dbs.append(rel_name)
+                print(
+                    f"  ⚠ Snapshot: SQLite safe copy FAILED for {rel_name} "
+                    f"— file may be locked or corrupted"
+                )
+                if is_zeroed_sqlite_file(src):
+                    print(
+                        f"  ⚠ Snapshot: {rel_name} looks ZEROED "
+                        f"(no SQLite header; {src.stat().st_size} bytes of NULs?)"
+                    )
+                return
+            elif over:
+                _vacuum_copy(dst)
+                if _too_large(dst.stat().st_size, rel_name):
+                    for suffix in ("", "-journal", "-wal", "-shm"):
+                        Path(f"{dst}{suffix}").unlink(missing_ok=True)
+                    oversized_skipped.append(rel_name)
+                    return
+            manifest[rel_name] = dst.stat().st_size
+        except (OSError, PermissionError) as exc:
+            logger.warning("Could not snapshot %s: %s", rel_name, exc)
+
     for rel in _QUICK_STATE_FILES:
         src = home / rel
         if not src.exists():
@@ -1238,66 +1292,9 @@ def _create_quick_snapshot_locked(
                 # the board databases + their metadata to restore a board.
                 if "/workspaces/" in f"/{sub_rel}/" or "/attachments/" in f"/{sub_rel}/":
                     continue
-                if _too_large(sub, sub_rel):
-                    if sub.suffix == ".db":
-                        oversized_skipped.append(sub_rel)
-                    continue
-                dst = staging_dir / sub_rel
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                try:
-                    # Route SQLite DBs through the WAL-safe backup() path so a
-                    # board DB with an open WAL (the gateway may hold it at
-                    # snapshot time) is captured consistently.
-                    if sub.suffix == ".db":
-                        if not _snapshot_db(sub, dst):
-                            failed_dbs.append(sub_rel)
-                            print(
-                                f"  ⚠ Snapshot: SQLite safe copy FAILED for {sub_rel} "
-                                f"— file may be locked or corrupted"
-                            )
-                            if is_zeroed_sqlite_file(sub):
-                                print(
-                                    f"  ⚠ Snapshot: {sub_rel} looks ZEROED "
-                                    f"(no SQLite header; {sub.stat().st_size} bytes of NULs?)"
-                                )
-                            continue
-                    else:
-                        shutil.copy2(sub, dst)
-                    manifest[sub_rel] = dst.stat().st_size
-                except (OSError, PermissionError) as exc:
-                    logger.warning("Could not snapshot %s: %s", sub_rel, exc)
-            continue
-
-        if not src.is_file():
-            continue
-
-        if _too_large(src, rel):
-            if src.suffix == ".db":
-                oversized_skipped.append(rel)
-            continue
-
-        dst = staging_dir / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-
-        try:
-            if src.suffix == ".db":
-                if not _snapshot_db(src, dst):
-                    failed_dbs.append(rel)
-                    print(
-                        f"  ⚠ Snapshot: SQLite safe copy FAILED for {rel} "
-                        f"— file may be locked or corrupted"
-                    )
-                    if is_zeroed_sqlite_file(src):
-                        print(
-                            f"  ⚠ Snapshot: {rel} looks ZEROED "
-                            f"(no SQLite header; {src.stat().st_size} bytes)"
-                        )
-                    continue
-            else:
-                shutil.copy2(src, dst)
-            manifest[rel] = dst.stat().st_size
-        except (OSError, PermissionError) as exc:
-            logger.warning("Could not snapshot %s: %s", rel, exc)
+                _capture(sub, sub_rel)
+        elif src.is_file():
+            _capture(src, rel)
 
     if failed_dbs:
         # Critical: update path used to log-and-continue with exit 0, so a
