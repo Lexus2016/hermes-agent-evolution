@@ -150,6 +150,8 @@ IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.ico'}
 # Echoed by the size probe when the path exists but is not a regular file.
 # `wc -c` prints only digits, so this can never collide with a real size.
 NOT_REGULAR_SENTINEL = "__hermes_not_regular__"
+# Echoed for a regular file that cannot be opened: its failed reads must never pass for an empty file.
+UNREADABLE_SENTINEL = "__hermes_unreadable__"
 
 # Echoed by the compound read/write probes when the path does not exist. A
 # compound command only reports its *last* exit status, so the missing-file
@@ -805,7 +807,11 @@ class ShellFileOperations(FileOperations):
         doesn't =word-expand. ``trap ... EXIT`` removes the temp on every failure.
         The local POSIX backend does the same in-process (``tools.builtin.files.native``).
         """
+        refusal = f"{path} exists but cannot be read; refusing to overwrite it"
         if self._native_read_enabled():
+            full = self._native_path(path)
+            if os.path.isfile(full) and _native_io.probe(full, False) is None:
+                return ExecuteResult(stdout=refusal, exit_code=1)
             error = _native_io.atomic_write(self._native_path(path), content.encode("utf-8", "surrogateescape"))
             return ExecuteResult(stdout=error or "", exit_code=1 if error else 0)
         q_path = self._escape_shell_arg(path)
@@ -833,6 +839,8 @@ class ShellFileOperations(FileOperations):
             'rt="$(readlink -f "$t" 2>/dev/null || realpath "$t" 2>/dev/null || true)"; '
             '[ -n "$rt" ] && { t="$rt"; d="$(dirname "$t")"; }; '
             "fi; "
+            'if [ -f "$t" ] && ! ( : < "$t" ) 2>/dev/null; then '
+            f"echo {self._escape_shell_arg(refusal)} >&2; exit 1; fi; "
             'mkdir -p "$d"; '
             'tmp="$(mktemp -p "$d" ' + tmpl + ' 2>/dev/null '
             '|| mktemp "$d/.hermes-tmp.$$.XXXXXX" 2>/dev/null '
@@ -875,8 +883,8 @@ class ShellFileOperations(FileOperations):
     def _probe_regular_file(self, path: str) -> tuple[int, str]:
         """Byte size of a REGULAR file: ``(file_size, status)`` with status ``"ok"``,
         ``"missing"``, ``"not_regular"``, ``"bad_size"`` (unparseable ``wc``),
-        ``"env_unavailable"``, or the named working-directory error when the exec
-        wrapper itself failed (``_env_unavailable_error`` surfaces it verbatim).
+        ``"env_unavailable"``, or a ready error message: the wrapper's working-directory
+        failure or an unreadable file (``_env_unavailable_error`` surfaces it verbatim).
         ``wc -c <`` on a writer-less FIFO/socket//dev/zero blocks forever and a
         name-based blocklist can't cover a FIFO (a file TYPE at any path); ``[ -f ]``
         is a stat (symlinks followed) so it answers without touching content. A dangling
@@ -887,7 +895,8 @@ class ShellFileOperations(FileOperations):
         # not run (container still starting, removed out-of-band, transport down) — not a missing file.
         # Reporting that as "File not found" made the model trust a false negative for the whole session.
         stat_result = self._exec(
-            f"if [ -f {arg} ]; then wc -c < {arg} 2>/dev/null; "
+            f"if [ -f {arg} ] && ! ( : < {arg} ) 2>/dev/null; then echo {UNREADABLE_SENTINEL}; "
+            f"elif [ -f {arg} ]; then wc -c < {arg} 2>/dev/null; "
             f"elif [ -e {arg} ] || [ -L {arg} ]; then echo {NOT_REGULAR_SENTINEL}; "
             f"else echo {MISSING_SENTINEL}; fi")
         stat_output = _strip_terminal_fence_leaks(stat_result.stdout).strip()
@@ -895,6 +904,8 @@ class ShellFileOperations(FileOperations):
             return 0, "missing"
         if stat_output == NOT_REGULAR_SENTINEL:
             return 0, "not_regular"
+        if stat_output == UNREADABLE_SENTINEL:
+            return 0, f"Failed to read file: {path} exists but cannot be read (permission denied?)"
         if stat_result.exit_code != 0:
             return 0, stat_result.cwd_error or "env_unavailable"
         try:
@@ -1286,7 +1297,8 @@ class ShellFileOperations(FileOperations):
         arg = self._escape_shell_arg(path)
         mark = f"echo {sentinel}"
         return (
-            f"if [ -f {arg} ]; then "
+            f"if [ -f {arg} ] && ! ( : < {arg} ) 2>/dev/null; then echo {UNREADABLE_SENTINEL}; "
+            f"elif [ -f {arg} ]; then "
             f"wc -c < {arg} 2>/dev/null; {mark}; "
             f"head -c 1000 {arg} 2>/dev/null | base64 2>/dev/null; __hs=$?; {mark}; "
             f"sed -n '{offset},{end_line}p' {arg} 2>/dev/null"
