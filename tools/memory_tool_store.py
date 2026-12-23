@@ -349,11 +349,15 @@ class MemoryStore:
                                path.name, count, limit)
             self._system_prompt_snapshot[target] = self._render_block(target, [_sanitize(e, path.name) for e in entries])
 
+    # Longest wait for another process to release a memory file lock.
+    _LOCK_TIMEOUT_SECONDS = 10.0
+
     @staticmethod
     @contextmanager
     def _file_lock(path: Path):
         """Exclusive lock on a separate .lock file so the memory file itself can
-        still be atomically replaced."""
+        still be atomically replaced. Raises ``TimeoutError`` when another holder
+        keeps it for ``_LOCK_TIMEOUT_SECONDS``."""
         from tools import memory_tool as _mt  # fcntl/msvcrt live (and are patched) there
         fcntl, msvcrt = _mt.fcntl, _mt.msvcrt
         lock_path = path.with_suffix(path.suffix + ".lock")
@@ -381,14 +385,29 @@ class MemoryStore:
         with fd:
             def _flock(unlock: bool):
                 if fcntl:
-                    fcntl.flock(fd, fcntl.LOCK_UN if unlock else fcntl.LOCK_EX)
+                    fcntl.flock(fd, fcntl.LOCK_UN if unlock else fcntl.LOCK_EX | fcntl.LOCK_NB)
                 elif msvcrt is not None:
                     fd.seek(0)
                     locking = getattr(msvcrt, "locking", None)
                     if callable(locking):
-                        mode = getattr(msvcrt, "LK_UNLCK" if unlock else "LK_LOCK", 0)
+                        # No default: 0 is LK_UNLCK, so a missing constant must raise.
+                        mode = getattr(msvcrt, "LK_UNLCK" if unlock else "LK_NBLCK")
                         locking(fd.fileno(), mode, 1)
-            _flock(False)
+            timeout = MemoryStore._LOCK_TIMEOUT_SECONDS
+            deadline = time.monotonic() + timeout
+            wait = 0.05
+            while True:
+                try:
+                    _flock(False)
+                    break
+                except (BlockingIOError, PermissionError) as exc:  # held elsewhere
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            f"Could not lock {lock_path} within {timeout:g}s: another process "
+                            "holds it. Nothing was saved.") from exc
+                    time.sleep(min(wait, remaining))
+                    wait = min(wait * 2, 1.0)
             try:
                 yield
             finally:
