@@ -568,6 +568,9 @@ def _serve_plan(monkeypatch, dl_server, tmp_partials, bodies):
 
     RangeHandler.chunk = 128 * 1024
     RangeHandler.slow_per_chunk = 0.2
+    # Progress is published per downloader block. At the default 1 MiB a 1 MiB
+    # range reports nothing until it is complete, so a pause lands after "done".
+    monkeypatch.setattr("pm.downloader._CHUNK", RangeHandler.chunk)
     RangeHandler.payloads = {}
     plan = []
     for name, body in bodies.items():
