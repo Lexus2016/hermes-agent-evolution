@@ -47,3 +47,11 @@ def test_rubric_change_is_a_new_measurement_not_a_trend():
     # Headline numbers over the window and the summary prefix are unchanged.
     assert s["cycles"] == 6 and s["avg_overall_pct"] == 52.0
     assert format_summary(s).startswith("[rubric-judge] last 6 cycles: avg=52.0%") and "trend=new-measurement" in format_summary(s)
+
+
+def test_trend_guards_on_cards_that_carry_a_percentage():
+    # Four strict cards of one version, but only one carries overall_percentage: the halves must
+    # not be divided by an empty slice, and a single measurement is not a trend.
+    cards = _cards(["abc"] * 4, [50, None, None, None])
+    s = summarize_scorecards(cards)
+    assert s["trend"] == "n/a" and s["cycles"] == 4 and s["avg_overall_pct"] == 50.0

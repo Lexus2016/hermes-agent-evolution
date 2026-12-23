@@ -1427,7 +1427,7 @@ def summarize_scorecards(
     version_changed_at = None
     if any(v != current for v in versions):
         version_changed_at = same_version[0].get("cycle_date") if same_version else None
-    trend_cards = recent
+    trend_cards = same_version
 
     pcts = [
         r.get("overall_percentage", 0)
@@ -1436,11 +1436,12 @@ def summarize_scorecards(
     ]
     avg_pct = sum(pcts) / len(pcts) if pcts else 0.0
 
+    vals = [float(r["overall_percentage"]) for r in trend_cards if r.get("overall_percentage") is not None]
+
     # Trend: improving / flat / declining; a window spanning several grader versions is a new
     # measurement, never an improvement or a decline.
     trend = "new-measurement" if version_changed_at is not None else "n/a"
-    if len(trend_cards) >= 4 and version_changed_at is None:
-        vals = [float(r["overall_percentage"]) for r in trend_cards if r.get("overall_percentage") is not None]
+    if len(vals) >= 4 and version_changed_at is None:
         midpoint = len(vals) // 2
         first_half = sum(vals[:midpoint]) / midpoint
         second_half = sum(vals[midpoint:]) / (len(vals) - midpoint)
