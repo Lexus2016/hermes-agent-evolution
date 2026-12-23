@@ -145,7 +145,7 @@ def make_command_select_fn(
     """
 
     def _select(items: list[Any]) -> list[Any]:
-        proc = subprocess.run(
+        proc = subprocess.run(  # noqa: S602 -- --select-cmd is an operator-supplied shell command, never model input
             command,
             shell=True,
             input=json.dumps(items).encode(),

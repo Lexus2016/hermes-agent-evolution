@@ -62,13 +62,18 @@ if False:  # TYPE_CHECKING
     from scripts.evolution_trajectory_logger import TrajectoryLog
 
 
-def _trajectory_log_cls():
-    """Lazily load ``TrajectoryLog`` from ``scripts/evolution_trajectory_logger.py``."""
+def _ensure_scripts_on_path() -> None:
+    """Make the bare-named modules under ``scripts/`` importable."""
     from hermes_cli._startup_fast import project_root_str
 
     scripts_dir = str(Path(project_root_str()) / "scripts")
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
+
+
+def _trajectory_log_cls():
+    """Lazily load ``TrajectoryLog`` from ``scripts/evolution_trajectory_logger.py``."""
+    _ensure_scripts_on_path()
     from evolution_trajectory_logger import TrajectoryLog
 
     return TrajectoryLog
@@ -222,6 +227,7 @@ def _result_status(content: Any) -> str:
     disagreeing classifiers is how a metric drifts from what it claims.
     """
     try:
+        _ensure_scripts_on_path()
         from introspection_extract import _tool_result_failed
 
         return "failure" if _tool_result_failed(content) else "success"

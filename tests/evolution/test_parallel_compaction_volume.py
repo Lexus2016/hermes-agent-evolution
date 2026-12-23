@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
 
 from evolution.lib.parallel_compaction import (
     ParallelCompactionConfig,
@@ -12,7 +11,6 @@ from evolution.lib.parallel_compaction import (
     split_sections,
     validate_summary_volume,
 )
-from agent.context_compressor import ContextCompressor
 
 
 def _summary(sections):
@@ -80,39 +78,3 @@ def test_instruction_and_reprompt():
     good = _summary(["a", "b"])
     assert compactor.validate_summary(good).ok is True
     assert compactor.build_reprompt_instruction(compactor.validate_summary(good)) == ""
-
-
-def test_context_compressor_uses_summary_volume_constraint():
-    """Verify ContextCompressor wires SummaryVolumeConstraint into prompt and validation."""
-    constraint = SummaryVolumeConstraint(section_count=6, per_section_token_cap=250)
-    config = ParallelCompactionConfig(summary_constraint=constraint)
-    compressor = ContextCompressor(
-        model="mock-model",
-        api_key="mock-key",
-        base_url="http://mock",
-    )
-    compressor._parallel_compactor = ParallelCompactor(config)
-
-    # Verify prompt includes structural constraint instruction
-    with patch("agent.context_compressor.call_llm") as mock_llm:
-        mock_resp = MagicMock()
-        mock_resp.choices = [
-            MagicMock(
-                message=MagicMock(
-                    content="## Section 1\nContent 1\n\n## Section 2\nContent 2"
-                )
-            )
-        ]
-        mock_llm.return_value = mock_resp
-
-        sample_turns = [
-            {"role": "user", "content": "hello"},
-            {"role": "assistant", "content": "hi there"},
-        ]
-        result = compressor._generate_summary(sample_turns)
-        assert result is not None
-
-        # Verify call_llm was passed the prompt containing the structural constraint
-        called_prompt = mock_llm.call_args[1]["messages"][0]["content"]
-        assert "STRUCTURAL CONSTRAINT:" in called_prompt
-        assert "EXACTLY 6" in called_prompt

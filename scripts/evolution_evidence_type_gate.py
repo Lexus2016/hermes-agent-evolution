@@ -24,6 +24,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import re
 import sys
@@ -145,36 +146,70 @@ def evaluate_claim(
     }
 
 
+def _self_calls(func: ast.FunctionDef, name: str) -> list[int]:
+    """Line numbers of the ``self.<name>(...)`` calls inside *func*."""
+    return [
+        node.lineno
+        for node in ast.walk(func)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "self"
+        and node.func.attr == name
+    ]
+
+
 def audit_destructive_paths(repo_root: Path) -> dict[str, Any]:
     """Audit safety gates for multi-path destructive file operations (#3507).
 
     DefuzeX documents a critical defect class where one path (e.g. terminal rm)
-    is gated, but alternative paths (e.g. file-op delete or write) bypass the gate.
-    This audit verifies that all file operations (delete, move, write) in tools
-    use get_write_denied_error.
+    is gated, but alternative paths (e.g. file-op delete or move) bypass the gate.
+    This audit verifies that the concrete delete and move operations call
+    ``entry_write_denied`` before they touch the backend, and that
+    ``entry_write_denied`` consults ``get_write_denied_error``. It reads the
+    concrete class: the abstract ``FileOperations`` declarations prove nothing.
     """
-    file_ops_path = repo_root / "tools" / "file_operations.py"
+    relative = "tools/builtin/files/operations.py"
+    file_ops_path = repo_root / relative
     if not file_ops_path.exists():
-        return {"audited": False, "error": "tools/file_operations.py not found"}
+        return {"audited": False, "error": f"{relative} not found"}
 
-    content = file_ops_path.read_text(encoding="utf-8-sig")
+    tree = ast.parse(file_ops_path.read_text(encoding="utf-8-sig"))
+    methods = {
+        item.name: item
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "ShellFileOperations"
+        for item in node.body
+        if isinstance(item, ast.FunctionDef)
+    }
 
-    required_checks = [
-        ("delete_file", "get_write_denied_error"),
-        ("move_file", "get_write_denied_error"),
-    ]
+    helper = methods.get("entry_write_denied")
+    helper_guarded = helper is not None and any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "get_write_denied_error"
+        for node in ast.walk(helper)
+    )
 
+    checked = ["delete_file", "move_file"]
     missing: list[str] = []
-    for method, guard in required_checks:
-        pattern = rf"def {method}\s*\([^)]*\)\s*(?:->[^:]+)?:[\s\S]*?{guard}"
-        if not re.search(pattern, content):
-            missing.append(f"{method} is missing {guard}")
+    for name in checked:
+        method = methods.get(name)
+        guards = _self_calls(method, "entry_write_denied") if method else []
+        backend = (
+            _self_calls(method, "_exec") + _self_calls(method, "_exec_python_snippet")
+            if method
+            else []
+        )
+        ordered = bool(guards) and (not backend or min(guards) < min(backend))
+        if not (helper_guarded and ordered):
+            missing.append(f"{name} is missing get_write_denied_error")
 
     return {
         "audited": True,
         "multi_path_safe": len(missing) == 0,
         "missing_guards": missing,
-        "methods_checked": [m for m, _ in required_checks],
+        "methods_checked": checked,
     }
 
 

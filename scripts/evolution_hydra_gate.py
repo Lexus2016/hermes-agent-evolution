@@ -429,7 +429,6 @@ def _has_work(evo_dir: Path) -> tuple[bool, str]:
     time_triggers = {
         "research": 24,  # daily scan of AI agent landscape
         "introspection": 24,  # daily session analysis
-        "upstream-sync": 28,  # daily fork sync (slightly wider window)
     }
     for stage, max_interval_h in time_triggers.items():
         # Suffix / mtime resilience (#3380): if today's output exists on disk
@@ -472,7 +471,6 @@ def _has_work(evo_dir: Path) -> tuple[bool, str]:
         "analysis",
         "implementation",
         "integration",
-        "upstream-sync",
     ]
     if any(any(p.exists() and p.is_file() for p in _today_paths(evo_dir, s)) for s in stages):
         # At least one stage has produced output today — not stuck.
