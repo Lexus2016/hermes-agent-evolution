@@ -1,0 +1,7 @@
+name: audit_trail
+version: 1.0.0
+description: "Tamper-evident, hash-chained log of tool calls and subagent delegations, with `hermes audit` to verify, list, show and prune it. Opt-in: add audit_trail to plugins.enabled."
+author: "Ported from the fork's agent/audit_trail.py (issues #1719, #3065)"
+provides_hooks:
+  - post_tool_call
+  - subagent_stop
