@@ -27,6 +27,7 @@ explicit paths / clocks / runners.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import subprocess
@@ -34,6 +35,8 @@ import sys
 from datetime import datetime, timedelta, UTC
 from pathlib import Path
 from typing import Callable, Dict, List, Tuple
+
+logger = logging.getLogger(__name__)
 
 # stage name -> (daily slot hour, report file extension)
 # Slots and extensions mirror cron/evolution/*.yaml (schedule + output.file).
@@ -447,6 +450,7 @@ def check_gh(
         if rc != 0:
             alerts.append("gh auth status FAILED — every pipeline stage depends on gh")
     except Exception as exc:
+        logger.debug("check_gh: using the fallback after an error", exc_info=True)
         return [f"gh unavailable: {exc}"]
 
     try:
@@ -462,6 +466,7 @@ def check_gh(
         else:
             alerts.append("gh api rate_limit failed — cannot verify API budget")
     except Exception as exc:
+        logger.debug("check_gh: using the fallback after an error", exc_info=True)
         alerts.append(f"gh rate-limit check failed: {exc}")
     return alerts
 
@@ -535,6 +540,7 @@ def check_upstream_lag(
 
         return _release_lag_alerts(runner, repo, clock)
     except Exception:
+        logger.debug("check_upstream_lag: using the fallback after an error", exc_info=True)
         return []
 
 
@@ -566,6 +572,7 @@ def _release_lag_alerts(
             "HEAD",
         ])
     except Exception:
+        logger.debug("_release_lag_alerts: using the fallback after an error", exc_info=True)
         return []
     if rc == 0:
         return []  # latest release contained → fully current under release-tracking
@@ -602,6 +609,7 @@ def _upstream_slug(
     try:
         rc, out = runner(["git", "-C", str(repo), "remote", "get-url", "upstream"])
     except Exception:
+        logger.debug("_upstream_slug: using the fallback after an error", exc_info=True)
         return None
     if rc != 0:
         return None
@@ -630,6 +638,7 @@ def _latest_upstream_release(
             "tagName,publishedAt",
         ])
     except Exception:
+        logger.debug("_latest_upstream_release: using the fallback after an error", exc_info=True)
         return None
     if rc != 0 or not out.strip():
         return None
@@ -690,6 +699,7 @@ def _rev_list_count(
     try:
         rc, out = runner(["git", "-C", str(repo), "rev-list", "--count", rng])
     except Exception:
+        logger.debug("_rev_list_count: using the fallback after an error", exc_info=True)
         return 0
     if rc != 0:
         return 0
@@ -740,6 +750,7 @@ def ensure_upstream_issue(
             "number,title",
         ])
     except Exception:
+        logger.debug("ensure_upstream_issue: using the fallback after an error", exc_info=True)
         return None
     if rc != 0:
         # Search failed: do NOT blind-create (would risk duplicates/spam).
@@ -770,6 +781,7 @@ def ensure_upstream_issue(
     try:
         rc, _out = runner(["gh", "issue", "create", "--title", title, "--body", body])
     except Exception:
+        logger.debug("ensure_upstream_issue: using the fallback after an error", exc_info=True)
         return None
     if rc != 0:
         return None
@@ -803,6 +815,7 @@ def _upstream_lag_unmeasurable(
         if rc == 0 and out.strip() == "true":
             return True
     except Exception:
+        logger.debug("_upstream_lag_unmeasurable: using the fallback after an error", exc_info=True)
         return False
 
     try:
@@ -815,6 +828,7 @@ def _upstream_lag_unmeasurable(
             "upstream/main",
         ])
     except Exception:
+        logger.debug("_upstream_lag_unmeasurable: using the fallback after an error", exc_info=True)
         return False
     # No common ancestor: git exits non-zero with NOTHING on stdout. A non-zero
     # exit WITH output (e.g. "fatal: bad revision 'upstream/main'" when the remote
@@ -873,6 +887,7 @@ def check_runtime_divergence(
             "origin/main",
         ])
     except Exception:
+        logger.debug("check_runtime_divergence: using the fallback after an error", exc_info=True)
         return []
     # rc 0 == HEAD IS an ancestor of origin/main → ff-able → not frozen.
     # rc 1 == not an ancestor → potential divergence. Any other rc (e.g. 128 for
@@ -892,6 +907,7 @@ def check_runtime_divergence(
             "origin/main..HEAD",
         ])
     except Exception:
+        logger.debug("check_runtime_divergence: using the fallback after an error", exc_info=True)
         return []
     if rc_ahead != 0:
         return []
@@ -915,6 +931,7 @@ def check_runtime_divergence(
         if rc_behind == 0:
             behind = int(out_behind.strip().split()[0])
     except (Exception, ValueError, IndexError):
+        logger.debug("check_runtime_divergence: using the fallback after an error", exc_info=True)
         behind = 0
 
     plural = "s" if local_commits != 1 else ""
@@ -1052,6 +1069,7 @@ def _resolve_repo_slug() -> str | None:
         m = re.search(r"github\.com[:/]+([^/]+/[^/]+?)(?:\.git)?/?$", url)
         return m.group(1) if m else None
     except Exception:
+        logger.debug("_resolve_repo_slug: using the fallback after an error", exc_info=True)
         return None
 
 
@@ -1090,6 +1108,9 @@ def recent_merged_evolution_issue_count(
             return None
         prs = json.loads(out)
     except Exception:
+        logger.debug(
+            "recent_merged_evolution_issue_count: using the fallback after an error", exc_info=True
+        )
         return None
     if not isinstance(prs, list):
         return None

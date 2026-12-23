@@ -16,11 +16,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, TypeVar
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "CachePolicy",
@@ -52,7 +55,7 @@ class CachePolicy:
     def for_stage(cls, stage_name: str, **overrides: Any) -> CachePolicy:
         """Create a policy configured for a known stage name with defaults."""
         ttl = DEFAULT_STAGE_TTLS.get(stage_name.lower(), DEFAULT_STAGE_TTLS["default"])
-        kwargs = {"ttl_seconds": ttl, "enabled": True, **overrides}
+        kwargs: dict[str, Any] = {"ttl_seconds": ttl, "enabled": True, **overrides}
         return cls(**kwargs)
 
 
@@ -162,6 +165,7 @@ class StageCache:
                     entry = CacheEntry.from_dict(data)
                     self._memory_store[key] = entry
                 except Exception:
+                    logger.debug("get: using the fallback after an error", exc_info=True)
                     entry = None
 
         if entry is None:
@@ -215,7 +219,7 @@ class StageCache:
                     )
                     temp_path.replace(fpath)
                 except Exception:
-                    pass
+                    logger.debug("set: optional step failed", exc_info=True)
 
         self._stats["writes"] += 1
         return key
@@ -234,7 +238,7 @@ class StageCache:
                     fpath.unlink()
                     removed = True
                 except Exception:
-                    pass
+                    logger.debug("invalidate_key: optional step failed", exc_info=True)
 
         if removed:
             self._stats["invalidations"] += 1
@@ -260,9 +264,9 @@ class StageCache:
                             p.unlink(missing_ok=True)
                             count += 1
                     except Exception:
-                        pass
+                        logger.debug("invalidate_stage: optional step failed", exc_info=True)
             except Exception:
-                pass
+                logger.debug("invalidate_stage: optional step failed", exc_info=True)
 
         return count
 
@@ -285,9 +289,9 @@ class StageCache:
                             p.unlink(missing_ok=True)
                             count += 1
                     except Exception:
-                        pass
+                        logger.debug("prune_expired: optional step failed", exc_info=True)
             except Exception:
-                pass
+                logger.debug("prune_expired: optional step failed", exc_info=True)
 
         return count
 

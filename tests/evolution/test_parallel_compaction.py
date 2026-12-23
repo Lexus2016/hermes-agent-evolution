@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
-import time
+import threading
 from typing import Any, Dict, List
 
 import pytest
@@ -14,6 +14,7 @@ from evolution.lib.parallel_compaction import (
     ParallelCompactionConfig,
     ParallelCompactor,
 )
+from tests.waiting import wait_until
 
 
 def test_config_headroom_and_early_trigger():
@@ -54,8 +55,10 @@ def test_async_compaction_and_safe_swap():
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
     compactor = ParallelCompactor(executor=executor)
 
+    release = threading.Event()
+
     def slow_summarizer(msgs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        time.sleep(0.05)
+        assert release.wait(timeout=10)
         return [{"role": "system", "content": "Summary of prior turns"}]
 
     initial_messages = [
@@ -77,10 +80,9 @@ def test_async_compaction_and_safe_swap():
         "content": "Response step 2 in parallel",
     })
 
-    # Wait for future to finish
-    time.sleep(0.1)
-    status = compactor.poll_status()
-    assert status == CompactionState.READY_TO_SWAP
+    # Let the summarizer finish and wait for the compactor to see it
+    release.set()
+    wait_until(lambda: compactor.poll_status() == CompactionState.READY_TO_SWAP)
 
     # Apply swap at safe boundary
     swapped = compactor.try_apply_swap(live_messages)
@@ -133,8 +135,7 @@ def test_failed_compaction_handling():
     msgs = [{"role": "user", "content": "test"}]
     compactor.start_async_compaction(msgs, 90000, failing_summarizer)
 
-    time.sleep(0.05)
-    assert compactor.poll_status() == CompactionState.FAILED
+    wait_until(lambda: compactor.poll_status() == CompactionState.FAILED)
     assert compactor.last_error is not None
     assert "quota exceeded" in compactor.last_error
 

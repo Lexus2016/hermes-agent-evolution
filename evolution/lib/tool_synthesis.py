@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import subprocess
 import sys
 import tempfile
@@ -151,9 +152,6 @@ class ToolRegistry:
             return {}
 
     def _save(self, data: dict[str, dict[str, Any]]) -> None:
-        import os
-        import tempfile
-
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(
             dir=str(self.path.parent), prefix=".registry_", suffix=".tmp"

@@ -1,6 +1,5 @@
 """Unit tests for evolution pipeline node-level caching (issue #2434)."""
 
-import time
 from pathlib import Path
 
 import pytest
@@ -68,7 +67,9 @@ class TestStageCache:
         assert hit == {"verdict": "PROCEED", "score": 0.95}
         assert cache2.stats()["hits"] == 1
 
-    def test_ttl_expiration(self):
+    def test_ttl_expiration(self, monkeypatch):
+        clock = [1000.0]
+        monkeypatch.setattr("evolution.lib.stage_cache.time.time", lambda: clock[0])
         cache = StageCache()
         inputs = {"task": "fast_expire"}
         short_policy = CachePolicy(ttl_seconds=0.05)
@@ -76,8 +77,8 @@ class TestStageCache:
         cache.set("synthesis", inputs, "output_data", policy=short_policy)
         assert cache.get("synthesis", inputs, policy=short_policy) == "output_data"
 
-        # Wait for expiration
-        time.sleep(0.06)
+        # Move past the expiry
+        clock[0] += 0.06
         assert cache.get("synthesis", inputs, policy=short_policy) is None
 
     def test_stage_cache_invalidation(self, tmp_path: Path):

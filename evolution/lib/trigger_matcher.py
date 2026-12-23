@@ -101,10 +101,8 @@ def parse_triggers(skill_markdown: str) -> list[dict[str, Any]]:
         if s.startswith("- "):
             if cur is not None:
                 triggers.append(cur)
-            cur, s = (
-                {"type": None, "values": [], "weight": DEFAULT_WEIGHT},
-                s[2:].strip(),
-            )
+            cur = {"type": None, "values": [], "weight": DEFAULT_WEIGHT}
+            s = s[2:].strip()
         if cur is None:
             break
         if ":" not in s:

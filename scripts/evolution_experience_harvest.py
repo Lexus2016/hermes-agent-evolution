@@ -50,9 +50,8 @@ for an unexpected top-level failure (the cron scheduler surfaces it).
 
 from __future__ import annotations
 
-import contextlib
 import json
-import sqlite3
+import logging
 import sys
 import time
 from collections import Counter
@@ -157,6 +156,8 @@ except ImportError:
     )
 from hermes_constants import get_hermes_home
 
+logger = logging.getLogger(__name__)
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
@@ -213,15 +214,6 @@ def _default_db_path() -> Path:
     return get_hermes_home() / "state.db"
 
 
-def _open_readonly_conn(db_path: Path) -> sqlite3.Connection:
-    """Open *db_path* in read-only URI mode for harvest SQL queries."""
-    conn = sqlite3.connect(
-        f"file:{Path(db_path).resolve()}?mode=ro", uri=True, timeout=5.0
-    )
-    conn.row_factory = sqlite3.Row
-    return conn
-
-
 def _read_session_messages(reader: Any, session_id: str) -> list[dict[str, Any]]:
     """Read raw wire-format transcript rows for *session_id* via persistence."""
     from persistence.conversation.messages import TranscriptRead
@@ -232,8 +224,17 @@ def _read_session_messages(reader: Any, session_id: str) -> list[dict[str, Any]]
     ]
 
 
+def _last_message_id(reader: Any, session_id: str) -> int:
+    """Return the newest stored message id of *session_id* in any row state, or 0."""
+    from persistence.conversation.messages import TranscriptRead, TranscriptView
+
+    newest = TranscriptRead(view=TranscriptView.ALL, latest=True, limit=1)
+    rows = reader.messages.read_transcript(session_id, newest)
+    return int(rows[-1].id) if rows else 0
+
+
 def _iter_session_rows(
-    conn_or_path: Any,
+    reader_or_path: Any,
     cursor_ts: float = 0.0,
     last_message_id: int = 0,
     *,
@@ -241,52 +242,65 @@ def _iter_session_rows(
 ) -> list[dict[str, Any]]:
     """Return completed session rows in monotonic completion order.
 
-    Uses a single aggregate query instead of list_sessions_rich so child
-    (subagent) sessions are included and no compression projection hides
-    rows — the harvester wants EVERY session, not a user-facing listing.
+    Lists with every filter off so child (subagent), archived and hidden
+    sessions are included and no compression projection hides rows — the
+    harvester wants EVERY session, not a user-facing listing.
 
     Повертає завершені сесії у монотонному порядку завершення, включно з
     дочірніми сесіями, без проєкції для інтерфейсу користувача.
     """
-    sql = (
-        "SELECT s.id, s.source, s.model, s.started_at, s.ended_at, "
-        "s.end_reason, s.message_count, s.tool_call_count, "
-        "COALESCE(MAX(m.id), 0) "
-        "AS source_last_message_id "
-        "FROM sessions s "
-        "LEFT JOIN messages m ON m.session_id = s.id "
-        "WHERE s.ended_at IS NOT NULL "
-        "GROUP BY s.id "
+    if isinstance(reader_or_path, (str, Path)):
+        from persistence_assembly import open_persistence_reader
+
+        with open_persistence_reader(Path(reader_or_path)) as reader:
+            return _iter_session_rows(reader, cursor_ts, last_message_id, full_scan=full_scan)
+
+    from persistence.conversation.sessions import SessionQuery, SessionWindow
+
+    everything = SessionQuery(
+        include_children=True,
+        include_archived=True,
+        include_hidden=True,
+        include_subagents=True,
+        project_compression_tips=False,
     )
-    params: tuple[Any, ...] = ()
-    if not full_scan:
-        sql += "HAVING s.ended_at > ? OR source_last_message_id > ? "
-        params = (cursor_ts - _CURSOR_OVERLAP_S, last_message_id)
-    sql += "ORDER BY s.ended_at ASC, s.id ASC"
-    if isinstance(conn_or_path, (str, Path)):
-        with contextlib.closing(_open_readonly_conn(Path(conn_or_path))) as conn:
-            rows = conn.execute(sql, params).fetchall()
-    else:
-        rows = conn_or_path.execute(sql, params).fetchall()
-    return [dict(r) for r in rows]
+    rows: list[dict[str, Any]] = []
+    for entry in reader_or_path.sessions.list_sessions(
+        everything, SessionWindow(limit=None), compact_rows=True, include_preview=False
+    ):
+        session = entry.session
+        if session.ended_at is None:
+            continue
+        newest_id = _last_message_id(reader_or_path, session.session_id)
+        if not (
+            full_scan
+            or session.ended_at > cursor_ts - _CURSOR_OVERLAP_S
+            or newest_id > last_message_id
+        ):
+            continue
+        rows.append({
+            "id": str(session.session_id),
+            "source": session.source,
+            "model": session.model,
+            "started_at": session.started_at,
+            "ended_at": session.ended_at,
+            "end_reason": session.end_reason,
+            "message_count": session.message_count,
+            "tool_call_count": session.tool_call_count,
+            "source_last_message_id": newest_id,
+        })
+    return sorted(rows, key=lambda row: (row["ended_at"], row["id"]))
 
 
-def _session_snapshot(conn: sqlite3.Connection, session_id: str) -> Optional[tuple[float, int]]:
+def _session_snapshot(reader: Any, session_id: str) -> Optional[tuple[float, int]]:
     """Return the current completed-session snapshot, or None if reopened.
 
     Повертає поточний знімок завершеної сесії або ``None``, якщо її відкрили.
     """
-    sql = (
-        "SELECT s.ended_at, "
-        "COALESCE(MAX(m.id), 0) "
-        "AS source_last_message_id "
-        "FROM sessions s LEFT JOIN messages m ON m.session_id = s.id "
-        "WHERE s.id = ? GROUP BY s.id"
-    )
-    row = conn.execute(sql, (session_id,)).fetchone()
-    if row is None or row["ended_at"] is None:
+    session = reader.sessions.get(session_id)
+    if session is None or session.ended_at is None:
         return None
-    return float(row["ended_at"]), int(row["source_last_message_id"])
+    return float(session.ended_at), _last_message_id(reader, session_id)
 
 
 def _revision_key(session_id: str, ended_at: float, last_message_id: int) -> str:
@@ -508,6 +522,7 @@ def _maybe_distill() -> Optional[dict[str, Any]]:
         result = run_distillation(acquire_lock=False)
         return result if isinstance(result, dict) else {"result": str(result)}
     except Exception as exc:
+        logger.debug("_maybe_distill: using the fallback after an error", exc_info=True)
         print(
             f"[experience-harvest] distillation failed (non-fatal): {exc}",
             file=sys.stderr,
@@ -579,15 +594,13 @@ def run_harvest(
     # write when their session and ended_at match. / Старі записи без номера
     # повідомлення дедуплікуються за сесією та часом завершення.
 
-    with open_persistence_reader(db_path) as reader, contextlib.closing(
-        _open_readonly_conn(db_path)
-    ) as conn:
+    with open_persistence_reader(db_path) as reader:
         # Legacy state cannot identify which completion a bare seen_id covered.
         # Scan all ended rows once, then mark the revision migration complete.
         # Старий seen_id не визначає конкретне завершення, тому один раз
         # переглядаємо всі завершені рядки й лише потім завершуємо міграцію.
         rows = _iter_session_rows(
-            conn,
+            reader,
             cursor_ts,
             last_message_id,
             full_scan=migration_needed,
@@ -633,7 +646,7 @@ def run_harvest(
             # Reopen/append race guard: never mark a snapshot that changed
             # while messages were being read. / Не позначати знімок, який
             # змінився під час читання повідомлень.
-            if _session_snapshot(conn, session_id) != (
+            if _session_snapshot(reader, session_id) != (
                 ended_at,
                 source_last_message_id,
             ):

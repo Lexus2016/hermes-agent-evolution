@@ -74,6 +74,7 @@ def verify_skill_edit(
     try:
         edited_body = edit(original_body)
     except Exception as exc:
+        logger.debug("verify_skill_edit: using the fallback after an error", exc_info=True)
         return ReExecutionVerdict(
             passed=False,
             edited_body=original_body,
@@ -87,7 +88,7 @@ def verify_skill_edit(
             per_input[key] = bool(runner(edited_body, inp))
         except Exception as exc:
             per_input[key] = False
-            logger.debug("skill_edit re-execution failed on %r: %s", key, exc)
+            logger.debug("skill_edit re-execution failed on %r: %s", key, exc, exc_info=True)
 
     return ReExecutionVerdict(
         passed=all(per_input.values()) if per_input else False,
@@ -196,6 +197,9 @@ def verify_skill_edit_with_memory(
     try:
         candidate_body = edit(original_body)
     except Exception as exc:
+        logger.debug(
+            "verify_skill_edit_with_memory: using the fallback after an error", exc_info=True
+        )
         verdict = ReExecutionVerdict(
             passed=False, edited_body=original_body, error=f"edit raised: {exc}"
         )

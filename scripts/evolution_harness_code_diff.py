@@ -21,8 +21,12 @@ RETRY_SPIRAL_CAP = 3
 
 def _normalize_surface(surface: Any) -> dict[str, Any]:
     s = surface if isinstance(surface, dict) else {}
-    b = s.get("backoff") if isinstance(s.get("backoff"), dict) else {}
-    guards = s.get("guard_conditions") if isinstance(s.get("guard_conditions"), list) else []
+    b = s.get("backoff")
+    if not isinstance(b, dict):
+        b = {}
+    guards = s.get("guard_conditions")
+    if not isinstance(guards, list):
+        guards = []
     return {
         "retry_count": int(s.get("retry_count", 3)),
         "backoff": {"base_delay_sec": float(b.get("base_delay_sec", 1.0)),

@@ -66,7 +66,7 @@ def staged_skill_publish(
         try:
             gate_passed = bool(validator(new_body))
         except Exception as exc:
-            logger.debug("skill validator raised: %s", exc)
+            logger.debug("skill validator raised: %s", exc, exc_info=True)
             gate_passed = False
         if not gate_passed:
             return StagedSkillResult(

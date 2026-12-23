@@ -23,12 +23,15 @@ Provides:
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
+
+logger = logging.getLogger(__name__)
 
 # Threshold below which an annotation is escalated to human review.
 DEFAULT_CONFIDENCE_THRESHOLD = 0.80
@@ -203,6 +206,43 @@ def _extract_searchable_text(data: Any) -> str:
     return ""
 
 
+#: resolved step type -> (any of these keywords, verdict), first match wins.
+_STRUCTURAL_RULES = {
+    "gate_decision": (
+        (("evidence", "evidence_type_mismatch"), ("evidence_mismatch", 0.95, "Evidence verification mismatch")),
+        (("safety",), ("safety_violation", 0.95, "Gate identified safety violation")),
+        (("regression",), ("regression_detected", 0.95, "Gate identified regression in tests/metrics")),
+        (("holdout",), ("holdout_failed", 0.95, "Gate failed on holdout set")),
+        (("policy", "invariant", "budget"), ("policy_rejected", 0.92, "Gate rejected candidate on policy/invariants")),
+    ),
+    "delegation": (
+        (("recursion", "depth"), ("recursion_limit", 0.95, "Delegation recursion limit reached")),
+        (("context", "token"), ("context_overflow", 0.95, "Subagent context length exceeded")),
+        (("timeout", "deadline"), ("timeout", 0.95, "Subagent execution timed out")),
+        (("contract", "schema"), ("contract_violation", 0.92, "Subagent result contract violation")),
+        (("permission", "unauthorized"), ("unauthorized_delegation", 0.92, "Unauthorized delegation target")),
+        (("crash", "abnormal"), ("subagent_crash", 0.90, "Subagent crashed during execution")),
+    ),
+}
+
+
+def _tool_call_structural_verdict(
+    step_dict: dict[str, Any], haystack: str
+) -> Optional[tuple[str, float, str]]:
+    """Verdict from a tool call's authoritative fields, or None."""
+    exit_code = step_dict.get("exit_code")
+    if exit_code is not None and str(exit_code) != "0":
+        # Check if exit code is informational (e.g. grep 1 no matches)
+        meaning = str(step_dict.get("exit_code_meaning", "")).lower()
+        if "not an error" in meaning or "expected" in meaning:
+            return "other_tool_failure", 0.70, "Informational non-zero exit code"
+
+    # Explicit safety gate reason
+    if step_dict.get("reason") == "safety-gate-blocked" or "tool execution blocked by safety gate" in haystack:
+        return "permission_denied", 0.98, "Tool blocked by safety gate guard"
+    return None
+
+
 def classify_step_heuristics(step_dict: dict[str, Any], step_type: Optional[str] = None) -> tuple[str, float, str]:
     """Deterministic classifier implementing codebook rules over step metadata.
 
@@ -218,42 +258,12 @@ def classify_step_heuristics(step_dict: dict[str, Any], step_type: Optional[str]
 
     # 1. Structural check for specific authoritative fields
     if resolved_type == "tool_call":
-        exit_code = step_dict.get("exit_code")
-        if exit_code is not None and str(exit_code) != "0":
-            # Check if exit code is informational (e.g. grep 1 no matches)
-            meaning = str(step_dict.get("exit_code_meaning", "")).lower()
-            if "not an error" in meaning or "expected" in meaning:
-                return "other_tool_failure", 0.70, "Informational non-zero exit code"
-
-        # Explicit safety gate reason
-        if step_dict.get("reason") == "safety-gate-blocked" or "tool execution blocked by safety gate" in haystack:
-            return "permission_denied", 0.98, "Tool blocked by safety gate guard"
-
-    elif resolved_type == "gate_decision":
-        if "evidence" in haystack or "evidence_type_mismatch" in haystack:
-            return "evidence_mismatch", 0.95, "Evidence verification mismatch"
-        if "safety" in haystack:
-            return "safety_violation", 0.95, "Gate identified safety violation"
-        if "regression" in haystack:
-            return "regression_detected", 0.95, "Gate identified regression in tests/metrics"
-        if "holdout" in haystack:
-            return "holdout_failed", 0.95, "Gate failed on holdout set"
-        if "policy" in haystack or "invariant" in haystack or "budget" in haystack:
-            return "policy_rejected", 0.92, "Gate rejected candidate on policy/invariants"
-
-    elif resolved_type == "delegation":
-        if "recursion" in haystack or "depth" in haystack:
-            return "recursion_limit", 0.95, "Delegation recursion limit reached"
-        if "context" in haystack or "token" in haystack:
-            return "context_overflow", 0.95, "Subagent context length exceeded"
-        if "timeout" in haystack or "deadline" in haystack:
-            return "timeout", 0.95, "Subagent execution timed out"
-        if "contract" in haystack or "schema" in haystack:
-            return "contract_violation", 0.92, "Subagent result contract violation"
-        if "permission" in haystack or "unauthorized" in haystack:
-            return "unauthorized_delegation", 0.92, "Unauthorized delegation target"
-        if "crash" in haystack or "abnormal" in haystack:
-            return "subagent_crash", 0.90, "Subagent crashed during execution"
+        verdict = _tool_call_structural_verdict(step_dict, haystack)
+        if verdict is not None:
+            return verdict
+    for keywords, verdict in _STRUCTURAL_RULES.get(resolved_type, ()):
+        if any(keyword in haystack for keyword in keywords):
+            return verdict
 
     # 2. Keyword scans in priority order (specific before generic)
     for f_class, meta in classes_meta.items():
@@ -353,7 +363,7 @@ def prelabel_step(
                         evidence=sanitize_evidence(step_dict),
                     )
         except Exception:
-            pass  # Fallback to deterministic heuristics on model error
+            logger.debug("prelabel_step: optional step failed", exc_info=True)  # Fallback to deterministic heuristics on model error
 
     # Fallback / Deterministic classification
     f_class, conf, rationale = classify_step_heuristics(step_dict, step_type=stype)

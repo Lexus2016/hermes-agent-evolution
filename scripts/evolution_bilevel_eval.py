@@ -297,7 +297,7 @@ def bilevel_decision(
             mcnemar,
         )
     if regressed_class < -abs(max_class_regression):
-        worst = min(per_class_delta, key=per_class_delta.get)
+        worst = min(per_class_delta, key=lambda cls: per_class_delta[cls])
         return BiLevelDecision(
             False,
             f"task class '{worst}' regressed ({per_class_delta[worst]:.4f}) — not generalizable",

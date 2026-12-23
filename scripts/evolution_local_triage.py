@@ -19,9 +19,11 @@ Output:
 from __future__ import annotations
 
 import json
+import logging
 import sys
 from datetime import datetime, timezone, UTC
 from pathlib import Path
+from typing import Optional
 
 try:
     from evolution.lib.stage_gate import decide as _gate_decide
@@ -44,6 +46,8 @@ try:
     _HAS_TELEMETRY_GUARD = True
 except ImportError:  # pragma: no cover - standalone copy without the guard
     _HAS_TELEMETRY_GUARD = False
+
+logger = logging.getLogger(__name__)
 
 # Sidecar subdirectories to scan
 _SIDECAR_DIRS = ("issues", "introspection", "research")
@@ -319,7 +323,7 @@ def _load_check_effort_budget_shape():
                 spec.loader.exec_module(module)
                 return module.check_effort_budget_shape
     except Exception:  # pragma: no cover - degraded install; any failure is fine
-        pass
+        logger.debug("_load_check_effort_budget_shape: optional step failed", exc_info=True)
     return None
 
 

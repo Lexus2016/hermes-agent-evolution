@@ -9,10 +9,13 @@ off = byte-identical. Fail-closed, content-free (payloads never captured).
 from __future__ import annotations
 
 import json
+import logging
 import os
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
+
+logger = logging.getLogger(__name__)
 
 _FNAME = "agentopt-llm-calls.jsonl"
 
@@ -43,6 +46,7 @@ def agentopt_enabled(config: Optional[dict[str, Any]] = None) -> bool:
 
         return agentopt_enabled(load_config_readonly())
     except Exception:
+        logger.debug("agentopt_enabled: using the fallback after an error", exc_info=True)
         return False
 
 

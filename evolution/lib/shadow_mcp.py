@@ -209,6 +209,7 @@ def default_log_path() -> Optional[Path]:
 
         return get_hermes_home() / "logs" / "shadow_mcp.jsonl"
     except Exception:
+        logger.debug("default_log_path: using the fallback after an error", exc_info=True)
         return None
 
 

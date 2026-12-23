@@ -51,14 +51,17 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 import secrets
 import sys
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
-if False:  # TYPE_CHECKING
+logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
     from scripts.evolution_trajectory_logger import TrajectoryLog
 
 
@@ -234,6 +237,7 @@ def _result_status(content: Any) -> str:
     except Exception:
         # Fall back to the same fail-open default the digest uses: without an
         # authoritative status, do not guess a failure.
+        logger.debug("_result_status: using the fallback after an error", exc_info=True)
         return "success"
 
 
@@ -410,6 +414,7 @@ def capture_turn(
         # only its last turn.
         return log.append(trajectory_dir)
     except Exception:
+        logger.debug("capture_turn: using the fallback after an error", exc_info=True)
         return None
 
 

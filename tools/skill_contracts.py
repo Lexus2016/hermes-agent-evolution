@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import re
 
+from agent.skill_utils import parse_frontmatter
+
 MAX_CASES = 32
 MAX_PHRASES = 16
 MAX_TEXT = 512
@@ -68,17 +70,15 @@ def applicability(contract, task):
 
 def check_contract_edit(content, original=None):
     """Return a diagnostic before mutation, or None. Replay baseline cases, not self-grades."""
-    from agent.skill_utils import parse_frontmatter
     try:
         fm, body = parse_frontmatter(content)
         old, _ = parse_frontmatter(original) if original is not None else ({}, "")
         prior = old.get("contract")
-        current = fm.get("contract")
         if "contract" not in fm and "contract" not in old:
             return None
-        validate_contract(current)
+        current = validate_contract(fm.get("contract"))
         if prior is not None:
-            validate_contract(prior)
+            prior = validate_contract(prior)
             if fm.get("name") != old.get("name"):
                 raise ValueError("contracted skill identity cannot change during an edit")
             if content != original and current["version"] <= prior["version"]:

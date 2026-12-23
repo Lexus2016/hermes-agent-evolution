@@ -21,9 +21,12 @@ deterministic, no LLM, no network. Increments of #2694: schema + builder
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+logger = logging.getLogger(__name__)
 
 #: The four QCR note fields, in canonical order.
 QCR_FIELDS: tuple = (
@@ -335,6 +338,7 @@ def notes_from_capture_dir(capture_dir: Any) -> list[QcrNote]:
     try:
         from evolution_trajectory_store import TrajectoryStore
     except Exception:
+        logger.debug("notes_from_capture_dir: using the fallback after an error", exc_info=True)
         return []
     store = TrajectoryStore.from_capture_dir(capture_dir)
     notes: list[QcrNote] = []
@@ -396,6 +400,7 @@ def distill_skill(
     try:
         from evolution.lib.skill_crystallizer import SkillCrystallizer
     except Exception:
+        logger.debug("distill_skill: using the fallback after an error", exc_info=True)
         return {
             "skill_created": False,
             "reason": "skill_crystallizer unavailable",

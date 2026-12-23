@@ -60,6 +60,7 @@ def _default_store_dir() -> Path:
 
         base = get_hermes_home()
     except Exception:
+        logger.debug("_default_store_dir: using the fallback after an error", exc_info=True)
         base = Path.home() / ".hermes"
     return base / "verified_tools"
 
@@ -122,6 +123,7 @@ def verify_external_tool(code: str, spec: Optional[dict[str, Any]] = None) -> Ve
     try:
         violations = scan_code_for_safety_violations({f"{name}.py": code})
     except Exception as exc:  # fail-closed: scanner failure blocks ingestion
+        logger.debug("verify_external_tool: using the fallback after an error", exc_info=True)
         return _result(name, VERDICT_REJECTED, f"safety scan failed: {exc}", code)
     if violations:
         return _result(name, VERDICT_REJECTED, f"safety violations: {'; '.join(violations)}", code)
@@ -133,6 +135,7 @@ def verify_external_tool(code: str, spec: Optional[dict[str, Any]] = None) -> Ve
             if not SandboxValidator.validate(tool, test_input):
                 return _result(name, VERDICT_REJECTED, f"sandbox validation failed for input {test_input!r}", code)
     except Exception as exc:  # fail-closed: sandbox crash blocks ingestion
+        logger.debug("verify_external_tool: using the fallback after an error", exc_info=True)
         return _result(name, VERDICT_REJECTED, f"sandbox error: {exc}", code)
 
     return _result(name, VERDICT_ACCEPTED, "", code)
@@ -184,6 +187,7 @@ def revalidate_on_reuse(registry: ToolRegistry, name: str,
     try:
         sandbox_ok = all(SandboxValidator.validate(tool, i) for i in inputs)
     except Exception as exc:  # fail-closed: sandbox crash rejects reuse
+        logger.debug("revalidate_on_reuse: using the fallback after an error", exc_info=True)
         return _result(name, VERDICT_REJECTED, f"sandbox error during re-validation: {exc}", tool.code)
 
     reuse_ok = sandbox_ok
@@ -191,6 +195,7 @@ def revalidate_on_reuse(registry: ToolRegistry, name: str,
         try:
             reuse_ok = sandbox_ok and bool(judge(tool, sandbox_ok))
         except Exception as exc:  # fail-closed: judge crash rejects reuse
+            logger.debug("revalidate_on_reuse: using the fallback after an error", exc_info=True)
             return _result(name, VERDICT_REJECTED, f"judge error during re-validation: {exc}", tool.code)
 
     if not reuse_ok:

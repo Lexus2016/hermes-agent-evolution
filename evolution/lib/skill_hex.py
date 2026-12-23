@@ -224,6 +224,9 @@ class HypothesisVerifier:
                 json.loads(stdout)
                 return True, "valid JSON payload"
             except Exception as e:
+                logger.debug(
+                    "evaluate_test_assertion: using the fallback after an error", exc_info=True
+                )
                 return False, f"JSON decode failed: {e}"
 
         elif atype == "custom_eval" and callable(exp):
@@ -231,6 +234,9 @@ class HypothesisVerifier:
                 passed = bool(exp(execution_output))
                 return passed, f"custom eval function returned: {passed}"
             except Exception as e:
+                logger.debug(
+                    "evaluate_test_assertion: using the fallback after an error", exc_info=True
+                )
                 return False, f"custom eval raised: {e}"
 
         return False, f"unsupported assertion type: {atype}"
@@ -255,6 +261,7 @@ class HypothesisVerifier:
             try:
                 out = candidate_runner(test.test_input)
             except Exception as err:
+                logger.debug("verify_hypothesis: using the fallback after an error", exc_info=True)
                 out = {
                     "stdout": "",
                     "stderr": f"Runner exception: {err}",

@@ -229,6 +229,7 @@ def get_default_snapshot_dir() -> Path:
 
         base = get_hermes_home()
     except Exception:
+        logger.debug("get_default_snapshot_dir: using the fallback after an error", exc_info=True)
         base = Path.home() / ".hermes"
     d = base / "snapshots"
     d.mkdir(parents=True, exist_ok=True)
@@ -366,6 +367,9 @@ class ParallelCompactor:
                     self._state = CompactionState.READY_TO_SWAP
                     return True
                 except Exception as exc:
+                    logger.debug(
+                        "start_async_compaction: using the fallback after an error", exc_info=True
+                    )
                     self._last_error = str(exc)
                     self._state = CompactionState.FAILED
                     return False
@@ -380,6 +384,7 @@ class ParallelCompactor:
                     self._compacted_prefix = self._future.result()
                     self._state = CompactionState.READY_TO_SWAP
                 except Exception as exc:
+                    logger.debug("poll_status: using the fallback after an error", exc_info=True)
                     self._last_error = str(exc)
                     self._state = CompactionState.FAILED
         return self._state

@@ -63,6 +63,7 @@ class MCPResultCache:
         try:
             serialized = json.dumps(params, sort_keys=True, default=str)
         except Exception:
+            logger.debug("hash_params: using the fallback after an error", exc_info=True)
             serialized = str(params)
         return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 

@@ -38,6 +38,7 @@ via `gh issue list`.
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -47,6 +48,8 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 # canonicalize titles identically (tag-strip + lowercase + punctuation-collapse).
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
 from evolution_dedup import normalize_title
+
+logger = logging.getLogger(__name__)
 
 # HIGH by design: skip ONLY a near-exact title overlap. Lowering this re-opens
 # the fabricated-rejection failure mode (#83/#101) — keep the bar high.
@@ -217,6 +220,10 @@ def fetch_open_issues(
         raw = run(cmd)
         data = json.loads(raw) if raw else []
     except Exception:
+        logger.warning(
+            "pre-submit triage: could not list open issues; triaging against none",
+            exc_info=True,
+        )
         return []
     if not isinstance(data, list):
         return []
@@ -241,6 +248,7 @@ def _default_runner(cmd: list[str]) -> str:
         encoding="utf-8",
         errors="replace",
         check=True,
+        timeout=120,
     )
     return proc.stdout
 

@@ -771,6 +771,7 @@ class TestSerialization:
         restored = RecheckResult.from_dict(json.loads(s))
         assert restored.verdict is RecheckVerdict.RECHECK
         assert restored.confidence == 0.88
+        assert restored.context is not None
         assert restored.context.tool_name == "t"
 
     def test_result_no_context_roundtrip(self):

@@ -43,7 +43,7 @@ def score_rubric(
             verdict = bool(judge(rubric, example))
         except Exception as exc:
             verdict = False
-            logger.debug("rubric judge failed on %r: %s", example, exc)
+            logger.debug("rubric judge failed on %r: %s", example, exc, exc_info=True)
         per_example.append(verdict == bool(label))
     agreement = sum(per_example) / len(per_example) if per_example else 0.0
     return agreement, per_example

@@ -22,6 +22,7 @@ Output: JSON weakness records to stdout, and (in main) a sidecar
 from __future__ import annotations
 
 import json
+import logging
 import sys
 from pathlib import Path
 from typing import Any, Dict, List
@@ -32,6 +33,8 @@ try:
     from introspection_extract import _sessions_dir, build_digest
 except Exception:  # pragma: no cover - keep import path explicit on failure
     raise
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_MIN_COUNT = 5  # a cluster must recur this often to become a weakness
 
@@ -182,7 +185,7 @@ def main(argv: list[str]) -> int:
             out = Path(prof) / "weaknesses-latest.json"
             out.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
     except Exception:  # pragma: no cover - environment dependent
-        pass
+        logger.debug("main: optional step failed", exc_info=True)
     return 0
 
 

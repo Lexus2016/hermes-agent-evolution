@@ -29,10 +29,14 @@ Exit codes: 0 ok, 1 setup error, 2 one or more jobs failed to register.
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import sys
 from pathlib import Path
+from typing import Any, Callable, NamedTuple
+
+logger = logging.getLogger(__name__)
 
 
 def _find_venv_python(repo_root: Path) -> str | None:
@@ -41,7 +45,7 @@ def _find_venv_python(repo_root: Path) -> str | None:
     if str(repo_root) not in sys.path:
         sys.path.insert(0, str(repo_root))
     try:
-        from hermes_cli.runtime_paths import selected_venv
+        from pm.environments import selected_venv
 
         venvs = [selected_venv(repo_root)]
     except RuntimeError as exc:
@@ -132,10 +136,13 @@ def _load_skill_lint(repo_root: Path):
         return None
     try:
         spec = importlib.util.spec_from_file_location("evolution_skill_lint", path)
+        if spec is None or spec.loader is None:
+            return None
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         return mod
     except Exception as exc:  # pragma: no cover - environment dependent
+        logger.debug("_load_skill_lint: using the fallback after an error", exc_info=True)
         print(
             f"[evolution-cron] warning: cannot load evolution_skill_lint: {exc}",
             file=sys.stderr,
@@ -205,6 +212,7 @@ def _install_script(repo_root: Path, filename: str) -> str | None:
         dest.chmod(0o755)
         return src.name
     except Exception as exc:  # pragma: no cover - environment dependent
+        logger.debug("_install_script: using the fallback after an error", exc_info=True)
         print(
             f"[evolution-cron] warning: could not install script {filename}: {exc}",
             file=sys.stderr,
@@ -305,6 +313,7 @@ def _load_evolution_config() -> dict:
             days = out["research_interval_days"]
         out["research_interval_days"] = max(5, min(10, days))
     except Exception:
+        logger.debug("_load_evolution_config: using the fallback after an error", exc_info=True)
         return out
     return out
 
@@ -330,6 +339,7 @@ def _classify_write_access() -> str:
 
         return _classify()
     except Exception:
+        logger.debug("_classify_write_access: using the fallback after an error", exc_info=True)
         return "inconclusive"
 
 
@@ -343,6 +353,7 @@ def _resume_paused_no_write(job: dict, update_job, resume_job) -> bool:
         resume_job(job["id"])
         return True
     except Exception:
+        logger.debug("_resume_paused_no_write: using the fallback after an error", exc_info=True)
         return False
 
 
@@ -503,11 +514,324 @@ def _ensure_evolution_labels(repo_root: Path, dry_run: bool = False) -> list[str
                     file=sys.stderr,
                 )
         except Exception as exc:  # pragma: no cover - gh may be missing
+            logger.debug(
+                "_ensure_evolution_labels: using the fallback after an error", exc_info=True
+            )
             print(
                 f"[evolution-cron] warning: could not create label {name}: {exc}",
                 file=sys.stderr,
             )
     return created
+
+
+class _CronApi(NamedTuple):
+    """The ``cron.jobs`` verbs, imported by ``main`` only once the venv is right."""
+
+    create_job: Callable[..., dict]
+    parse_schedule: Callable[[str], dict]
+    pause_job: Callable[..., Any]
+    resume_job: Callable[..., Any]
+    update_job: Callable[..., Any]
+
+
+class _Run(NamedTuple):
+    """What one registration run shares between its YAML files; the lists collect the report."""
+
+    repo_root: Path
+    dry_run: bool
+    cron: _CronApi
+    cadence: str
+    research_days: int
+    write_state: str
+    gate_script: str | None
+    local_gate: str | None
+    issues_gate: str | None
+    lint_mod: Any
+    skill_texts: dict
+    existing_scripts: set
+    existing_jobs: dict
+    existing_names: set
+    created: list[tuple[str, str]]
+    updated: list[tuple[str, str]]
+    skipped: list[str]
+    failed: list[tuple[str, str]]
+
+
+def _held_back_by_write_access(run: _Run, name: str, class_a: bool, existing: dict | None) -> bool:
+    """Apply the GitHub write state to a class-A job; True means leave it alone this run."""
+    # Three-state GitHub write handling (council 2026-08-31):
+    # write        → register/reconcile class A
+    # denied       → do not create class A; pause (never delete) existing
+    # inconclusive → leave existing class A untouched; do not create new
+    if class_a and run.write_state == "denied":
+        if existing and existing.get("id"):
+            if not run.dry_run:
+                run.cron.pause_job(existing["id"], reason=PAUSE_REASON_NO_WRITE)
+            run.skipped.append(name)
+            print(
+                f"[evolution-cron] paused class-A job '{name}' "
+                f"(no GitHub write access)"
+            )
+            return True
+        if existing is None:
+            run.skipped.append(name)
+            print(
+                f"[evolution-cron] skip new class-A job '{name}' "
+                f"(no GitHub write access)"
+            )
+            return True
+    if class_a and run.write_state == "inconclusive" and existing is None:
+        run.skipped.append(name)
+        print(
+            f"[evolution-cron] skip new class-A job '{name}' "
+            f"(GitHub write check inconclusive)"
+        )
+        return True
+    if class_a and run.write_state == "write" and existing and existing.get("id"):
+        if _resume_paused_no_write(existing, run.cron.update_job, run.cron.resume_job):
+            print(f"[evolution-cron] resumed class-A job '{name}' (write restored)")
+    return False
+
+
+def _job_changes(
+    run: _Run, cur: dict, spec: dict, name: str, schedule: str, class_a: bool
+) -> dict:
+    """The fields of a registered job that differ from its YAML."""
+    prompt = spec.get("prompt") or ""
+    no_agent = bool(spec.get("no_agent"))
+    skills = _normalize_skills(spec.get("skills"))
+    toolsets = _normalize_toolsets(spec.get("toolsets"))
+    changes: dict = {}
+    want_sched = run.cron.parse_schedule(schedule).get("display", schedule)
+    cur_sched = (cur.get("schedule") or {}).get("display") or cur.get(
+        "schedule_display"
+    )
+    if want_sched != cur_sched:
+        changes["schedule"] = schedule
+    # EN: Routing fields never belong to an Evolution job, including
+    # deterministic no_agent jobs. Clear legacy values before the
+    # no_agent branch so every Evolution record has the same invariant.
+    # UK: Поля маршруту не належать жодному Evolution-завданню, зокрема
+    # детермінованим no_agent; очищаємо старі значення для всіх записів.
+    for field in (
+        "model",
+        "provider",
+        "model_snapshot",
+        "provider_snapshot",
+    ):
+        if cur.get(field) is not None:
+            changes[field] = None
+    if not no_agent:
+        if str(prompt) != (cur.get("prompt") or ""):
+            changes["prompt"] = str(prompt)
+        # skills/toolsets are None when the YAML omits them — that means
+        # "leave the registered value as-is", NOT "clear it". Only
+        # reconcile when the YAML explicitly specifies a value, and never
+        # call list() on None: that TypeError silently aborted EVERY
+        # re-register (and thus every integration self-update) once the
+        # jobs already existed, freezing HERMES_HOME script/skill sync.
+        if skills is not None and list(skills) != list(cur.get("skills") or []):
+            changes["skills"] = skills
+        if toolsets is not None and list(toolsets) != list(
+            cur.get("enabled_toolsets") or []
+        ):
+            changes["enabled_toolsets"] = toolsets
+        # Detect script changes (e.g. Hydra replacing access gate)
+        cur_script = str(cur.get("script") or "").strip()
+        yaml_script = str(spec.get("script") or "").strip()
+        want_script = yaml_script
+        if not want_script:
+            if name == "evolution-issues":
+                want_script = run.issues_gate or ""
+            elif name == "evolution-introspection":
+                want_script = run.local_gate or ""
+            elif class_a:
+                want_script = run.gate_script or ""
+        if want_script and want_script != cur_script:
+            changes["script"] = want_script
+    return changes
+
+
+def _reconcile_job(run: _Run, name: str, spec: dict, schedule: str, class_a: bool) -> None:
+    # Existing job: reconcile mutable config from YAML instead of blindly
+    # skipping. create_job() is idempotent-by-name, so without this an edit
+    # to schedule/prompt/skills/toolsets in a *.yaml would NEVER take effect
+    # on an already-registered job (the historical re-register gotcha — a
+    # changed upstream-sync frequency, say, would silently stay on the old
+    # schedule). We only touch jobs we own (everything here is evolution-*).
+    cur = run.existing_jobs[name]
+    if not cur.get("id"):
+        # Malformed record without an id — cannot target an update.
+        run.skipped.append(name)
+        return
+    changes = _job_changes(run, cur, spec, name, schedule, class_a)
+    if not changes:
+        run.skipped.append(name)
+    elif run.dry_run:
+        run.updated.append((name, "DRY-RUN: " + ", ".join(sorted(changes))))
+    else:
+        run.cron.update_job(cur["id"], changes)
+        # EN: update_job recomputes snapshots when model/provider
+        # changes. Clear them in a separate write so Evolution keeps
+        # runtime routing fully under AIAgent. UK: update_job відновлює
+        # відбитки після зміни маршруту, тому очищаємо їх окремим записом.
+        if "model" in changes or "provider" in changes:
+            run.cron.update_job(
+                cur["id"],
+                {"model_snapshot": None, "provider_snapshot": None},
+            )
+        run.updated.append((name, ", ".join(sorted(changes))))
+
+
+def _create_script_job(run: _Run, name: str, spec: dict, schedule: str, deliver: str) -> None:
+    prompt = spec.get("prompt") or ""
+    # Deterministic script job — no LLM agent at all. The script
+    # itself IS the job; its stdout is delivered (empty = silent).
+    script_name = str(spec["script"]).strip()
+    installed = _install_script(run.repo_root, script_name)
+    if not installed:
+        run.failed.append((name, f"could not install script {script_name}"))
+        return
+    create_kwargs: dict[str, Any] = dict(
+        prompt=str(prompt) or name,
+        schedule=schedule,
+        name=name,
+        deliver=deliver,
+        no_agent=True,
+        script=installed,
+    )
+    job = run.cron.create_job(**create_kwargs)
+    run.created.append((name, job["id"]))
+    run.existing_names.add(name)
+
+
+def _create_agent_job(
+    run: _Run, name: str, spec: dict, schedule: str, deliver: str, class_a: bool
+) -> None:
+    prompt = spec.get("prompt") or ""
+    skills = _normalize_skills(spec.get("skills"))
+    toolsets = _normalize_toolsets(spec.get("toolsets"))
+    create_kwargs: dict[str, Any] = dict(
+        prompt=str(prompt),
+        schedule=schedule,
+        name=name,
+        skills=skills,
+        enabled_toolsets=toolsets,
+        deliver=deliver,
+    )
+    # Does the YAML define its own script? (Hydra gate, etc.)
+    yaml_script = str(spec.get("script") or "").strip()
+    if yaml_script and not run.dry_run:
+        _install_script(run.repo_root, yaml_script)
+    if yaml_script:
+        # Per-job gate script (Hydra, research web-gate, analysis, …)
+        create_kwargs["script"] = yaml_script
+    elif name == "evolution-issues" and run.issues_gate:
+        create_kwargs["script"] = run.issues_gate
+    elif name == "evolution-introspection" and run.local_gate:
+        create_kwargs["script"] = run.local_gate
+    elif class_a and run.gate_script:
+        # Default GitHub-write gate for class-A jobs without their own
+        # script. Class-B LLM jobs (introspection) use the local gate.
+        create_kwargs["script"] = run.gate_script
+    job = run.cron.create_job(**create_kwargs)
+    run.cron.update_job(
+        job["id"],
+        {"model_snapshot": None, "provider_snapshot": None},
+    )
+    run.created.append((name, job["id"]))
+    run.existing_names.add(name)
+    if spec.get("enabled") is False:
+        print(
+            f"[evolution-cron] note: '{name}' is enabled:false in YAML; "
+            f"created as enabled — pause it with 'hermes cron pause {job['id']}'"
+        )
+
+
+def _register_yaml(run: _Run, yaml_file: Path) -> None:
+    """Register or reconcile the job one YAML file declares."""
+    try:
+        spec = _load_yaml(yaml_file)
+    except Exception as exc:
+        logger.debug("_register_yaml: skipping one entry after an error", exc_info=True)
+        run.failed.append((yaml_file.name, f"yaml parse error: {exc}"))
+        return
+
+    name = str(spec.get("name") or yaml_file.stem).strip()
+    class_a = _is_class_a(name, spec)
+    existing = run.existing_jobs.get(name)
+    if _held_back_by_write_access(run, name, class_a, existing):
+        return
+
+    # Refresh any YAML-declared script on EVERY run — no_agent AND
+    # per-job agent-gate scripts (Hydra's evolution_hydra_gate.py,
+    # evolution-analysis's evolution_analysis_gate.sh, etc.) alike —
+    # including for already-registered jobs, mirroring the access gate
+    # above: `hermes update` refreshes the repo checkout, but the
+    # scheduler executes the copy in HERMES_HOME/scripts. Without this
+    # refresh, two things go stale: (a) the installed script's CONTENT
+    # stays frozen at whatever version existed when the job was first
+    # registered, and (b) worse, on a script NAME change (e.g. #910's
+    # evolution_access_gate.sh -> evolution_analysis_gate.sh) the
+    # reconcile branch below only updates the job record's `script`
+    # field — it does NOT install the file — so the job would end up
+    # pointing at a script that was never copied into
+    # HERMES_HOME/scripts/ at all. Installing here, unconditionally and
+    # before that reconcile runs, covers both cases for every job kind.
+    if str(spec.get("script") or "").strip() and not run.dry_run:
+        _install_script(run.repo_root, str(spec["script"]).strip())
+
+    schedule = _pick_schedule(spec, run.cadence, name, run.research_days)
+    prompt = spec.get("prompt") or ""
+    no_agent = bool(spec.get("no_agent"))
+    if not schedule or (not str(prompt).strip() and not no_agent):
+        run.failed.append((name, "missing required 'schedule' or 'prompt'"))
+        return
+    if no_agent and not str(spec.get("script") or "").strip():
+        run.failed.append((name, "no_agent job requires a 'script'"))
+        return
+    if str(spec.get("model") or "").strip() or str(spec.get("provider") or "").strip():
+        run.failed.append(
+            (
+                name,
+                "model/provider are not supported for Evolution jobs; "
+                "AIAgent resolves the primary and fallback chain",
+            )
+        )
+        return
+
+    toolsets = _normalize_toolsets(spec.get("toolsets"))
+    deliver = str(spec.get("deliver") or "local").strip()
+    # Refuse to register (or reconcile) an agent job whose skills need a
+    # toolset the job definition does not grant — the scheduled job could
+    # only ever silently no-op (#702). Jobs that DECLARE no toolsets are
+    # exempt: enabled_toolsets stays None and the scheduler falls back to
+    # the platform default toolset, which includes 'terminal'.
+    if not no_agent and toolsets is not None:
+        preflight_err = _validate_skill_toolsets(
+            name, spec.get("skills"), toolsets, run.lint_mod, run.skill_texts, run.existing_scripts
+        )
+        if preflight_err:
+            run.failed.append((name, f"toolset pre-flight: {preflight_err}"))
+            return
+
+    if name in run.existing_names:
+        _reconcile_job(run, name, spec, schedule, class_a)
+        return
+
+    if run.dry_run:
+        run.created.append((name, "DRY-RUN"))
+        run.existing_names.add(name)
+        return
+
+    try:
+        if no_agent:
+            _create_script_job(run, name, spec, schedule, deliver)
+        else:
+            _create_agent_job(run, name, spec, schedule, deliver, class_a)
+    except Exception as exc:
+        logger.debug("_register_yaml: using the fallback after an error", exc_info=True)
+        run.failed.append((name, str(exc)))
 
 
 def main(argv: list[str]) -> int:
@@ -542,6 +866,7 @@ def main(argv: list[str]) -> int:
             update_job,
         )
     except Exception as exc:  # pragma: no cover - environment dependent
+        logger.debug("main: using the fallback after an error", exc_info=True)
         print(f"[evolution-cron] cannot import cron.jobs: {exc}", file=sys.stderr)
         return 1
 
@@ -586,267 +911,45 @@ def main(argv: list[str]) -> int:
         )
 
     existing_jobs = {str(j.get("name", "")).strip(): j for j in load_jobs()}
-    existing_names = set(existing_jobs)
-    created: list[tuple[str, str]] = []
-    updated: list[tuple[str, str]] = []
-    skipped: list[str] = []
-    failed: list[tuple[str, str]] = []
-
+    run = _Run(
+        repo_root=repo_root,
+        dry_run=dry_run,
+        cron=_CronApi(create_job, parse_schedule, pause_job, resume_job, update_job),
+        cadence=cadence,
+        research_days=research_days,
+        write_state=write_state,
+        gate_script=gate_script,
+        local_gate=local_gate,
+        issues_gate=issues_gate,
+        lint_mod=lint_mod,
+        skill_texts=skill_texts,
+        existing_scripts=existing_scripts,
+        existing_jobs=existing_jobs,
+        existing_names=set(existing_jobs),
+        created=[],
+        updated=[],
+        skipped=[],
+        failed=[],
+    )
     for yaml_file in sorted(src_dir.glob("*.yaml")):
-        try:
-            spec = _load_yaml(yaml_file)
-        except Exception as exc:
-            failed.append((yaml_file.name, f"yaml parse error: {exc}"))
-            continue
-
-        name = str(spec.get("name") or yaml_file.stem).strip()
-        class_a = _is_class_a(name, spec)
-
-        # Three-state GitHub write handling (council 2026-08-31):
-        # write        → register/reconcile class A
-        # denied       → do not create class A; pause (never delete) existing
-        # inconclusive → leave existing class A untouched; do not create new
-        existing = existing_jobs.get(name)
-        if class_a and write_state == "denied":
-            if existing and existing.get("id"):
-                if not dry_run:
-                    pause_job(existing["id"], reason=PAUSE_REASON_NO_WRITE)
-                skipped.append(name)
-                print(
-                    f"[evolution-cron] paused class-A job '{name}' "
-                    f"(no GitHub write access)"
-                )
-                continue
-            if existing is None:
-                skipped.append(name)
-                print(
-                    f"[evolution-cron] skip new class-A job '{name}' "
-                    f"(no GitHub write access)"
-                )
-                continue
-        if class_a and write_state == "inconclusive" and existing is None:
-            skipped.append(name)
-            print(
-                f"[evolution-cron] skip new class-A job '{name}' "
-                f"(GitHub write check inconclusive)"
-            )
-            continue
-        if class_a and write_state == "write" and existing and existing.get("id"):
-            if _resume_paused_no_write(existing, update_job, resume_job):
-                print(f"[evolution-cron] resumed class-A job '{name}' (write restored)")
-
-        # Refresh any YAML-declared script on EVERY run — no_agent AND
-        # per-job agent-gate scripts (Hydra's evolution_hydra_gate.py,
-        # evolution-analysis's evolution_analysis_gate.sh, etc.) alike —
-        # including for already-registered jobs, mirroring the access gate
-        # above: `hermes update` refreshes the repo checkout, but the
-        # scheduler executes the copy in HERMES_HOME/scripts. Without this
-        # refresh, two things go stale: (a) the installed script's CONTENT
-        # stays frozen at whatever version existed when the job was first
-        # registered, and (b) worse, on a script NAME change (e.g. #910's
-        # evolution_access_gate.sh -> evolution_analysis_gate.sh) the
-        # reconcile branch below only updates the job record's `script`
-        # field — it does NOT install the file — so the job would end up
-        # pointing at a script that was never copied into
-        # HERMES_HOME/scripts/ at all. Installing here, unconditionally and
-        # before that reconcile runs, covers both cases for every job kind.
-        if str(spec.get("script") or "").strip() and not dry_run:
-            _install_script(repo_root, str(spec["script"]).strip())
-
-        schedule = _pick_schedule(spec, cadence, name, research_days)
-        prompt = spec.get("prompt") or ""
-        no_agent = bool(spec.get("no_agent"))
-        if not schedule or (not str(prompt).strip() and not no_agent):
-            failed.append((name, "missing required 'schedule' or 'prompt'"))
-            continue
-        if no_agent and not str(spec.get("script") or "").strip():
-            failed.append((name, "no_agent job requires a 'script'"))
-            continue
-        if str(spec.get("model") or "").strip() or str(spec.get("provider") or "").strip():
-            failed.append(
-                (
-                    name,
-                    "model/provider are not supported for Evolution jobs; "
-                    "AIAgent resolves the primary and fallback chain",
-                )
-            )
-            continue
-
-        skills = _normalize_skills(spec.get("skills"))
-        toolsets = _normalize_toolsets(spec.get("toolsets"))
-        deliver = str(spec.get("deliver") or "local").strip()
-        # Refuse to register (or reconcile) an agent job whose skills need a
-        # toolset the job definition does not grant — the scheduled job could
-        # only ever silently no-op (#702). Jobs that DECLARE no toolsets are
-        # exempt: enabled_toolsets stays None and the scheduler falls back to
-        # the platform default toolset, which includes 'terminal'.
-        if not no_agent and toolsets is not None:
-            preflight_err = _validate_skill_toolsets(
-                name, spec.get("skills"), toolsets, lint_mod, skill_texts, existing_scripts
-            )
-            if preflight_err:
-                failed.append((name, f"toolset pre-flight: {preflight_err}"))
-                continue
-
-        # Existing job: reconcile mutable config from YAML instead of blindly
-        # skipping. create_job() is idempotent-by-name, so without this an edit
-        # to schedule/prompt/skills/toolsets in a *.yaml would NEVER take effect
-        # on an already-registered job (the historical re-register gotcha — a
-        # changed upstream-sync frequency, say, would silently stay on the old
-        # schedule). We only touch jobs we own (everything here is evolution-*).
-        if name in existing_names:
-            cur = existing_jobs[name]
-            if not cur.get("id"):
-                # Malformed record without an id — cannot target an update.
-                skipped.append(name)
-                continue
-            changes: dict = {}
-            want_sched = parse_schedule(schedule).get("display", schedule)
-            cur_sched = (cur.get("schedule") or {}).get("display") or cur.get(
-                "schedule_display"
-            )
-            if want_sched != cur_sched:
-                changes["schedule"] = schedule
-            # EN: Routing fields never belong to an Evolution job, including
-            # deterministic no_agent jobs. Clear legacy values before the
-            # no_agent branch so every Evolution record has the same invariant.
-            # UK: Поля маршруту не належать жодному Evolution-завданню, зокрема
-            # детермінованим no_agent; очищаємо старі значення для всіх записів.
-            for field in (
-                "model",
-                "provider",
-                "model_snapshot",
-                "provider_snapshot",
-            ):
-                if cur.get(field) is not None:
-                    changes[field] = None
-            if not no_agent:
-                if str(prompt) != (cur.get("prompt") or ""):
-                    changes["prompt"] = str(prompt)
-                # skills/toolsets are None when the YAML omits them — that means
-                # "leave the registered value as-is", NOT "clear it". Only
-                # reconcile when the YAML explicitly specifies a value, and never
-                # call list() on None: that TypeError silently aborted EVERY
-                # re-register (and thus every integration self-update) once the
-                # jobs already existed, freezing HERMES_HOME script/skill sync.
-                if skills is not None and list(skills) != list(cur.get("skills") or []):
-                    changes["skills"] = skills
-                if toolsets is not None and list(toolsets) != list(
-                    cur.get("enabled_toolsets") or []
-                ):
-                    changes["enabled_toolsets"] = toolsets
-                # Detect script changes (e.g. Hydra replacing access gate)
-                cur_script = str(cur.get("script") or "").strip()
-                yaml_script = str(spec.get("script") or "").strip()
-                want_script = yaml_script
-                if not want_script:
-                    if name == "evolution-issues":
-                        want_script = issues_gate or ""
-                    elif name == "evolution-introspection":
-                        want_script = local_gate or ""
-                    elif class_a:
-                        want_script = gate_script or ""
-                if want_script and want_script != cur_script:
-                    changes["script"] = want_script
-            if not changes:
-                skipped.append(name)
-            elif dry_run:
-                updated.append((name, "DRY-RUN: " + ", ".join(sorted(changes))))
-            else:
-                update_job(cur["id"], changes)
-                # EN: update_job recomputes snapshots when model/provider
-                # changes. Clear them in a separate write so Evolution keeps
-                # runtime routing fully under AIAgent. UK: update_job відновлює
-                # відбитки після зміни маршруту, тому очищаємо їх окремим записом.
-                if "model" in changes or "provider" in changes:
-                    update_job(
-                        cur["id"],
-                        {"model_snapshot": None, "provider_snapshot": None},
-                    )
-                updated.append((name, ", ".join(sorted(changes))))
-            continue
-
-        if dry_run:
-            created.append((name, "DRY-RUN"))
-            existing_names.add(name)
-            continue
-
-        try:
-            if no_agent:
-                # Deterministic script job — no LLM agent at all. The script
-                # itself IS the job; its stdout is delivered (empty = silent).
-                script_name = str(spec["script"]).strip()
-                installed = _install_script(repo_root, script_name)
-                if not installed:
-                    failed.append((name, f"could not install script {script_name}"))
-                    continue
-                create_kwargs = dict(
-                    prompt=str(prompt) or name,
-                    schedule=schedule,
-                    name=name,
-                    deliver=deliver,
-                    no_agent=True,
-                    script=installed,
-                )
-                job = create_job(**create_kwargs)
-                created.append((name, job["id"]))
-                existing_names.add(name)
-                continue
-
-            create_kwargs = dict(
-                prompt=str(prompt),
-                schedule=schedule,
-                name=name,
-                skills=skills,
-                enabled_toolsets=toolsets,
-                deliver=deliver,
-            )
-            # Does the YAML define its own script? (Hydra gate, etc.)
-            yaml_script = str(spec.get("script") or "").strip() if not no_agent else None
-            if yaml_script and not dry_run:
-                _install_script(repo_root, yaml_script)
-            if yaml_script:
-                # Per-job gate script (Hydra, research web-gate, analysis, …)
-                create_kwargs["script"] = yaml_script
-            elif name == "evolution-issues" and issues_gate:
-                create_kwargs["script"] = issues_gate
-            elif name == "evolution-introspection" and local_gate:
-                create_kwargs["script"] = local_gate
-            elif class_a and gate_script:
-                # Default GitHub-write gate for class-A jobs without their own
-                # script. Class-B LLM jobs (introspection) use the local gate.
-                create_kwargs["script"] = gate_script
-            job = create_job(**create_kwargs)
-            update_job(
-                job["id"],
-                {"model_snapshot": None, "provider_snapshot": None},
-            )
-            created.append((name, job["id"]))
-            existing_names.add(name)
-            if spec.get("enabled") is False:
-                print(
-                    f"[evolution-cron] note: '{name}' is enabled:false in YAML; "
-                    f"created as enabled — pause it with 'hermes cron pause {job['id']}'"
-                )
-        except Exception as exc:
-            failed.append((name, str(exc)))
+        _register_yaml(run, yaml_file)
 
     verb = "would register" if dry_run else "registered"
     print(
-        f"[evolution-cron] {verb}={len(created)} reconciled={len(updated)} "
-        f"skipped(unchanged)={len(skipped)} failed={len(failed)} "
+        f"[evolution-cron] {verb}={len(run.created)} reconciled={len(run.updated)} "
+        f"skipped(unchanged)={len(run.skipped)} failed={len(run.failed)} "
         f"helper_scripts_installed={len(helper_scripts)} labels_ensured={len(label_ensured)}"
     )
-    for name, jid in created:
+    for name, jid in run.created:
         print(f"  + {name} ({jid})")
-    for name, fields in updated:
+    for name, fields in run.updated:
         print(f"  ~ {name} (updated: {fields})")
-    for name in skipped:
+    for name in run.skipped:
         print(f"  = {name} (unchanged)")
-    for name, err in failed:
+    for name, err in run.failed:
         print(f"  ! {name}: {err}")
 
-    return 2 if failed else 0
+    return 2 if run.failed else 0
 
 
 if __name__ == "__main__":

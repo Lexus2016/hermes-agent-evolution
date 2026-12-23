@@ -305,6 +305,7 @@ def _gh_pr_list_merged(repo: str, limit: int = 200, timeout: int = 30):
         ).stdout
         data = json.loads(out)
     except Exception:  # gh missing / unauth / network / bad JSON — fail open
+        logger.debug("_gh_pr_list_merged: using the fallback after an error", exc_info=True)
         return None
     return data if isinstance(data, list) else None
 
@@ -388,7 +389,7 @@ def _resolve_repo() -> str | None:
             if m:
                 return m.group(1)
         except Exception:
-            pass
+            logger.debug("_resolve_repo: optional step failed", exc_info=True)
     try:
         out = subprocess.run(
             ["gh", "repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"],
@@ -400,7 +401,7 @@ def _resolve_repo() -> str | None:
         if out:
             return out
     except Exception:
-        pass
+        logger.debug("_resolve_repo: optional step failed", exc_info=True)
     return None
 
 
@@ -503,93 +504,8 @@ def cycle_date(now) -> str:
     return day.isoformat()
 
 
-def main(argv: list[str]) -> int:
-    evolution_dir = Path(
-        os.environ.get(
-            "EVOLUTION_PROFILE_DIR",
-            str(Path.home() / ".hermes" / "evolution"),
-        )
-    )
-    args = argv[1:]
-
-    # Read-side feedback path (#84): summarize recent cycles so evolution-research
-    # can self-tune selectivity. `--summary [--last N]` (default N=7).
-    if "--summary" in args:
-        last = 7
-        if "--last" in args:
-            i = args.index("--last")
-            if i + 1 < len(args):
-                try:
-                    last = int(args[i + 1])
-                except ValueError:
-                    last = 7
-        records = load_records(evolution_dir / "metrics.jsonl")
-        print(format_summary(summarize(records, last)))
-        return 0
-
-    # Explicit arg wins (manual/backfill runs); else env; else the cycle date.
-    date = argv[1] if len(argv) > 1 and not argv[1].startswith("-") else ""
-    date = date or os.environ.get("EVOLUTION_FUNNEL_DATE", "")
-    if not date:
-        try:
-            from hermes_time import now as _now  # type: ignore
-
-            date = cycle_date(_now())
-        except Exception:
-            print(
-                "[evolution-funnel] no date given and clock unavailable",
-                file=sys.stderr,
-            )
-            return 1
-
-    # ── Durability opt-in (Slice C #1775) ──────────────────────────────────
-    # When EVOLUTION_DURABILITY_BACKEND is set (e.g. "file"), the funnel
-    # checkpoints each stage-report load so a mid-funnel crash resumes from
-    # the last completed stage instead of re-reading every report. When unset
-    # or "noop", behavior is byte-identical to the non-durable path.
-    _durability_backend_name = os.environ.get(
-        "EVOLUTION_DURABILITY_BACKEND", ""
-    ).strip()
-    _durability_registry = None
-    if _durability_backend_name and _durability_backend_name != "noop":
-        try:
-            from agent.durability import FileDurabilityBackend, MemoryDurabilityRegistry
-
-            _durability_registry = MemoryDurabilityRegistry()
-            _durability_registry.register("file", FileDurabilityBackend())
-        except Exception:
-            _durability_registry = None  # fail-open: non-durable path
-
-    record = compute_funnel(
-        evolution_dir,
-        date,
-        durability_registry=_durability_registry,
-        durability_backend=_durability_backend_name or None,
-    )
-
-    # Replace the integration stage's self-reported merge count with GitHub
-    # truth when available: this counts owner-reviewed merges the self-report
-    # can't see AND is immune to future-dated stage reports (#667). Fail-open —
-    # keep the self-report if gh is unavailable so this deterministic no_agent
-    # job never depends on the network.
-    _repo = _resolve_repo()
-    if _repo:
-        _merged_ids = merged_evolution_issue_ids(date, _repo)
-        if _merged_ids is not None:
-            _gh_merged = len(_merged_ids)
-            if _gh_merged != record["merged"]:
-                logger.info(
-                    "funnel merged[%s]: self-report=%d -> gh=%d distinct issues "
-                    "(authoritative)",
-                    date,
-                    record["merged"],
-                    _gh_merged,
-                )
-            record["merged"] = _gh_merged
-            record["merged_issue_ids"] = sorted(_merged_ids)
-
-    append_funnel(evolution_dir / "metrics.jsonl", record)
-
+def _update_halt_state(evolution_dir: Path, date: str) -> None:
+    """Arm or clear ``halt-state.txt`` from the zero-deliverable streaks."""
     # ── Halt detection gate (#evolution — zero-deliverables auto-halt) ──
     # When the pipeline produces zero merged PRs for 5+ consecutive cycles
     # AND zero issues selected for 3+ consecutive cycles (both signals
@@ -691,8 +607,11 @@ def main(argv: list[str]) -> int:
             )
     except Exception as _halt_exc:
         # Never let halt detection crash the funnel job itself.
-        logger.warning("Halt detection gate failed (non-fatal): %s", _halt_exc)
+        logger.warning("Halt detection gate failed (non-fatal): %s", _halt_exc, exc_info=True)
 
+
+def _refresh_sidecars(evolution_dir: Path, date: str) -> None:
+    """Rewrite the feedback files that stages without a terminal toolset read."""
     # Refresh the rolling-summary sidecar so stages WITHOUT a terminal toolset
     # (evolution-research has only web+file) can consume the funnel feedback via
     # the `file` toolset — they can't run `--summary` themselves (#84 loop).
@@ -721,7 +640,7 @@ def main(argv: list[str]) -> int:
             encoding="utf-8",
         )
     except Exception:
-        pass
+        logger.debug("main: optional step failed", exc_info=True)
 
     # Refresh the realized-impact sidecar (post-merge feedback loop): "did what we
     # MERGED actually help?" — read by analysis to shift into consolidation when
@@ -745,8 +664,11 @@ def main(argv: list[str]) -> int:
             encoding="utf-8",
         )
     except Exception:
-        pass
+        logger.debug("main: optional step failed", exc_info=True)
 
+
+def _record_cycle_wirings(evolution_dir: Path, date: str, record: dict) -> None:
+    """Feed this cycle to the optional recorders; none of them may fail the funnel job."""
     # Trajectory logger wiring (#1215) — record a trajectory entry for this
     # funnel cycle so downstream analysis can detect suspicious action-sequence
     # patterns (#1203 increment 1).
@@ -759,7 +681,7 @@ def main(argv: list[str]) -> int:
         )
         traj.save(evolution_dir / "trajectories")
     except Exception:
-        pass
+        logger.debug("main: optional step failed", exc_info=True)
 
     # QCR producer + consumer wiring (#2694) — real cron-reachable call site
     # (dead-code review on PR #2713); record the replay-or-fallback decision.
@@ -788,7 +710,7 @@ def main(argv: list[str]) -> int:
             target_tools=["read_file", "search_files", "terminal"],
         )
     except Exception:
-        pass
+        logger.debug("main: optional step failed", exc_info=True)
 
     # MAS-FIRE coordination fault-injection wiring (#1211) — run the fault
     # injection suite each cycle as a periodic coordination health check so
@@ -807,7 +729,7 @@ def main(argv: list[str]) -> int:
             json.dumps(_summary, indent=2, sort_keys=True), encoding="utf-8"
         )
     except Exception:
-        pass
+        logger.debug("main: optional step failed", exc_info=True)
 
     # CFG/DFG graph extraction wiring (#1221) — extract control/data-flow
     # graphs for changed Python files so the IFG monitor (#1180 increment 1)
@@ -846,7 +768,7 @@ def main(argv: list[str]) -> int:
                     json.dumps(_graphs, indent=2, sort_keys=True), encoding="utf-8"
                 )
     except Exception:
-        pass
+        logger.debug("main: optional step failed", exc_info=True)
 
     # Tool-memory store wiring (#1218) — record funnel-cycle tool
     # capability/failure data so the ToolAtlas (#1178 increment 1) has a
@@ -866,7 +788,101 @@ def main(argv: list[str]) -> int:
             )
         store.save_record("evolution_funnel")
     except Exception:
-        pass
+        logger.debug("main: optional step failed", exc_info=True)
+
+
+def main(argv: list[str]) -> int:
+    evolution_dir = Path(
+        os.environ.get(
+            "EVOLUTION_PROFILE_DIR",
+            str(Path.home() / ".hermes" / "evolution"),
+        )
+    )
+    args = argv[1:]
+
+    # Read-side feedback path (#84): summarize recent cycles so evolution-research
+    # can self-tune selectivity. `--summary [--last N]` (default N=7).
+    if "--summary" in args:
+        last = 7
+        if "--last" in args:
+            i = args.index("--last")
+            if i + 1 < len(args):
+                try:
+                    last = int(args[i + 1])
+                except ValueError:
+                    last = 7
+        records = load_records(evolution_dir / "metrics.jsonl")
+        print(format_summary(summarize(records, last)))
+        return 0
+
+    # Explicit arg wins (manual/backfill runs); else env; else the cycle date.
+    date = argv[1] if len(argv) > 1 and not argv[1].startswith("-") else ""
+    date = date or os.environ.get("EVOLUTION_FUNNEL_DATE", "")
+    if not date:
+        try:
+            from hermes_time import now as _now  # type: ignore
+
+            date = cycle_date(_now())
+        except Exception:
+            logger.debug("main: using the fallback after an error", exc_info=True)
+            print(
+                "[evolution-funnel] no date given and clock unavailable",
+                file=sys.stderr,
+            )
+            return 1
+
+    # ── Durability opt-in (Slice C #1775) ──────────────────────────────────
+    # When EVOLUTION_DURABILITY_BACKEND is set (e.g. "file"), the funnel
+    # checkpoints each stage-report load so a mid-funnel crash resumes from
+    # the last completed stage instead of re-reading every report. When unset
+    # or "noop", behavior is byte-identical to the non-durable path.
+    _durability_backend_name = os.environ.get(
+        "EVOLUTION_DURABILITY_BACKEND", ""
+    ).strip()
+    _durability_registry = None
+    if _durability_backend_name and _durability_backend_name != "noop":
+        try:
+            from agent.durability import FileDurabilityBackend, MemoryDurabilityRegistry
+
+            _durability_registry = MemoryDurabilityRegistry()
+            _durability_registry.register("file", FileDurabilityBackend())
+        except Exception:
+            logger.debug("main: using the fallback after an error", exc_info=True)
+            _durability_registry = None  # fail-open: non-durable path
+
+    record = compute_funnel(
+        evolution_dir,
+        date,
+        durability_registry=_durability_registry,
+        durability_backend=_durability_backend_name or None,
+    )
+
+    # Replace the integration stage's self-reported merge count with GitHub
+    # truth when available: this counts owner-reviewed merges the self-report
+    # can't see AND is immune to future-dated stage reports (#667). Fail-open —
+    # keep the self-report if gh is unavailable so this deterministic no_agent
+    # job never depends on the network.
+    _repo = _resolve_repo()
+    if _repo:
+        _merged_ids = merged_evolution_issue_ids(date, _repo)
+        if _merged_ids is not None:
+            _gh_merged = len(_merged_ids)
+            if _gh_merged != record["merged"]:
+                logger.info(
+                    "funnel merged[%s]: self-report=%d -> gh=%d distinct issues "
+                    "(authoritative)",
+                    date,
+                    record["merged"],
+                    _gh_merged,
+                )
+            record["merged"] = _gh_merged
+            record["merged_issue_ids"] = sorted(_merged_ids)
+
+    append_funnel(evolution_dir / "metrics.jsonl", record)
+
+    _update_halt_state(evolution_dir, date)
+    _refresh_sidecars(evolution_dir, date)
+    _record_cycle_wirings(evolution_dir, date, record)
 
     # Deterministic no_agent job: empty stdout = silent/healthy. Print a compact
     # one-liner only so the run log shows what was recorded.

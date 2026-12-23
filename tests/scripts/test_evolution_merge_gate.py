@@ -170,17 +170,17 @@ class TestPrSnapshot:
         # exit 0 but no "files" key — the original fail-open bug (`.get() or []`
         # treated this as an empty, safe diff). Must now refuse.
         runner = self._runner(0, {"headRefOid": "abc"})
-        assert _pr_snapshot(7, None, runner)[:2] == (None, None)
+        assert _pr_snapshot(7, None, runner) == (None, None, None)
 
     def test_files_not_a_list_fails_closed(self):
         runner = self._runner(0, {"files": "oops", "headRefOid": "abc"})
-        assert _pr_snapshot(7, None, runner)[:2] == (None, None)
+        assert _pr_snapshot(7, None, runner) == (None, None, None)
 
     def test_gh_error_fails_closed(self):
-        assert _pr_snapshot(7, None, self._runner(1, ""))[:2] == (None, None)
+        assert _pr_snapshot(7, None, self._runner(1, "")) == (None, None, None)
 
     def test_non_json_fails_closed(self):
-        assert _pr_snapshot(7, None, self._runner(0, "not json"))[:2] == (None, None)
+        assert _pr_snapshot(7, None, self._runner(0, "not json")) == (None, None, None)
 
     def test_files_readable_but_head_absent(self):
         runner = self._runner(0, {"files": []})

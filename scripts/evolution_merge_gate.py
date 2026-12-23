@@ -458,9 +458,13 @@ def check_merge_policy_with_quality(
 
 
 def _run(cmd: list[str]) -> tuple[int, str, str]:
-    p = subprocess.run(
-        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False
-    )
+    try:
+        p = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+            timeout=300,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return 124, "", str(exc)
     return p.returncode, p.stdout, p.stderr
 
 
@@ -468,7 +472,7 @@ def _pr_snapshot(
     pr: int,
     repo: Optional[str],
     runner: Callable[[list[str]], tuple[int, str, str]],
-) -> tuple[Optional[list[dict[str, Any]]], Optional[str]]:
+) -> tuple[Optional[list[dict[str, Any]]], Optional[str], Optional[str]]:
     """Fetch the PR's changed files AND head SHA in ONE ``gh`` call.
 
     Returning both from a single snapshot is what makes the merge atomic: the
@@ -489,11 +493,11 @@ def _pr_snapshot(
         cmd += ["--repo", repo]
     code, out, _ = runner(cmd)
     if code != 0:
-        return None, None
+        return None, None, None
     try:
         data = json.loads(out)
     except ValueError:
-        return None, None
+        return None, None, None
     if not isinstance(data, dict) or not isinstance(data.get("files"), list):
         return None, None, None
     files = data["files"]
@@ -687,7 +691,7 @@ def main(argv: list[str]) -> int:
     # One snapshot: the files we review and the SHA we merge come from the SAME
     # gh read, so the policy is checked against exactly the commit that lands.
     files, head, head_branch = _pr_snapshot(pr, repo, runner)
-    if files is None:
+    if files is None or head_branch is None:
         print(
             f"[merge-gate] could not read PR #{pr} files (gh error / malformed response) — refusing to merge"
         )

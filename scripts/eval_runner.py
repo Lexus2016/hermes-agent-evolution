@@ -221,7 +221,7 @@ def run_eval_task(
             traj.final_answer = str(result or "")
     except Exception as exc:
         traj.error = f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
-        logger.warning("eval task %s failed: %s", task_id, exc)
+        logger.warning("eval task %s failed: %s", task_id, exc, exc_info=True)
 
     traj.duration_seconds = time.time() - start
     traj.tool_calls = tool_calls

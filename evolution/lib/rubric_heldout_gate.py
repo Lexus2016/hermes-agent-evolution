@@ -72,7 +72,10 @@ def _false_pass_rate(
             if bool(judge(rubric, ex)):
                 false_passes += 1
         except Exception:
-            pass
+            logger.warning(
+                "held-out gate: rubric judge raised; the example does not count as a false pass",
+                exc_info=True,
+            )
     return false_passes / len(bad)
 
 

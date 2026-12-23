@@ -12,12 +12,15 @@ Applies causal discovery over multi-agent dispatch communication topologies (arX
 from __future__ import annotations
 
 import json
+import logging
 import math
 import time
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "DispatchEdge",
@@ -143,6 +146,9 @@ class DispatchTopologyAnalyzer:
                         self.events.append(DispatchEvent.from_dict(data))
                         count += 1
                     except Exception:
+                        logger.debug(
+                            "ingest_from_jsonl: skipping one entry after an error", exc_info=True
+                        )
                         continue
         return count
 
