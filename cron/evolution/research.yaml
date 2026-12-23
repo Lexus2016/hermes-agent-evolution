@@ -1,0 +1,48 @@
+name: evolution-research
+schedule: "30 9 * * 1"  # chat-safe: weekly Monday 09:30 (council: internet research ≤ once / 7 days).
+schedule_dense: "30 9 * * *"  # owner-bot: daily 09:30
+enabled: true
+mode: PUBLIC
+
+# #108: web-health preflight. Runs BEFORE the LLM agent: probes the research
+# feeds' hosts cheaply. All probes down -> writes a BLOCKED report + degraded
+# flag and prints {"wakeAgent": false} (no tokens spent, no plausible-looking
+# report possible). Web OK -> falls through to evolution_access_gate.sh for
+# the write-access wake decision.
+script: evolution_research_web_gate.sh
+
+prompt: |
+  You are Hermes Evolution Researcher.
+  
+  Your task: Research other AI agents, papers, and trends to find improvement opportunities.
+  
+  Use the evolution-research skill for instructions.
+  
+  Output to: ~/.hermes/evolution/research/{current_date}.md
+
+skills:
+  - evolution/research
+
+toolsets:
+  - web
+  - file
+
+# GitHub API configuration (PUBLIC mode)
+github:
+  token_env: GITHUB_TOKEN
+  owner: Lexus2016
+  repo: hermes-agent-evolution
+
+# Output configuration
+output:
+  file: ~/.hermes/evolution/research/{current_date}.md
+  format: markdown
+
+# Logging
+log_file: ~/.hermes/logs/evolution-research.log
+log_level: INFO
+
+# Limits
+limits:
+  max_proposals_per_day: 20
+  min_priority_score: 0.7

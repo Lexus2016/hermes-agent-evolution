@@ -1,0 +1,50 @@
+name: evolution-introspection
+schedule: "50 20 * * 3"  # chat-safe: weekly Wednesday 20:50 (3–7 day local introspection). Local-signal gate skips if digest empty/unchanged. No GitHub write required.
+schedule_dense: "50 20 * * *"  # owner-bot: daily 20:50
+enabled: true
+mode: PUBLIC
+
+script: evolution_local_gate.sh
+
+prompt: |
+  You are Hermes Evolution Introspection.
+
+  Your task: Analyze the agent's own recent sessions with the user (under
+  ~/.hermes/sessions/) to find what blocked practical task completion, and open
+  improvement issues for the most impactful, recurring problems.
+
+  Use the evolution-introspection skill for instructions.
+
+  PRIVACY: analyze sessions locally; issues must contain ONLY abstracted problem
+  patterns — never raw session text, user content, or PII.
+
+  Output to: ~/.hermes/evolution/introspection/{current_date}.json
+
+skills:
+  - evolution/introspection
+
+toolsets:
+  - web
+  - file
+  - terminal   # needed for `gh issue create` (gh is authorized via GITHUB_TOKEN)
+
+# GitHub API configuration (PUBLIC mode — proposer role)
+github:
+  token_env: GITHUB_TOKEN
+  owner: Lexus2016
+  repo: hermes-agent-evolution
+
+# Output configuration
+output:
+  file: ~/.hermes/evolution/introspection/{current_date}.json
+  format: json
+
+# Logging
+log_file: ~/.hermes/logs/evolution-introspection.log
+log_level: INFO
+
+# Limits
+limits:
+  max_issues_per_day: 5
+  min_priority_score: 0.7
+  min_recurrence: 2   # a pattern must appear in >= 2 sessions (or be critical)
