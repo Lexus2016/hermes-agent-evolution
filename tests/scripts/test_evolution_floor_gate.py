@@ -57,3 +57,26 @@ def test_wired_skipped_without_floor_scores() -> None:
     """No floor_scores → gate skipped, no FLOOR_GATE violations."""
     v = check_merge_policy_with_quality(_FILES, floor_scores=None, pr_metrics=None)
     assert not any("FLOOR_GATE" in s for s in v)
+
+def _summary(mean_total, **extra):
+    """A real ``summarize`` dict, so the gate is tested on the shape it receives."""
+    from eval_baseline import summarize
+
+    score = {"total": mean_total, "tool_score": mean_total, "error": None}
+    return {**summarize([score], "1.0"), **extra}
+
+
+def test_real_summaries_are_compared_on_scores_only():
+    # Same task count, no errors, full grading: none of that is a score.
+    assert check_floor_gate(floor_scores=_summary(0.0), pr_metrics=_summary(1.0)) == []
+
+
+def test_another_task_set_version_is_refused_by_name():
+    v = check_floor_gate(floor_scores=_summary(0.0), pr_metrics=_summary(1.0, task_set_version="2.0"))
+    assert len(v) == 1 and v[0].startswith("FLOOR_GATE_VERSION_MISMATCH")
+
+
+def test_missing_version_warns_and_still_compares(capsys):
+    v = check_floor_gate(floor_scores={"mean_total": 0.5}, pr_metrics={"mean_total": 0.5})
+    assert v and v[0].startswith("FLOOR_GATE_BLOCK")
+    assert "FLOOR_GATE_UNVERSIONED" in capsys.readouterr().err

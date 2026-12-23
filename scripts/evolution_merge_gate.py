@@ -245,6 +245,10 @@ def check_flip_gate(
     return [f"FLIP_GATE_BLOCK: {verdict.reason}\n{summary}"]
 
 
+# Keys of a ``summarize`` dict that describe the run instead of scoring it.
+_FLOOR_NON_SCORE_KEYS = frozenset({"tasks", "errored", "graded_fraction", "task_set_version"})
+
+
 def check_floor_gate(
     floor_scores: Optional[dict[str, Any]] = None,
     pr_metrics: Optional[dict[str, Any]] = None,
@@ -264,6 +268,9 @@ def check_floor_gate(
     Fail-closed: when floor scores *are* available but ``pr_metrics`` is
     ``None`` (the PR's metrics were not provided), the gate cannot verify the
     PR clears the floor → block the unattended merge.
+
+    Scores from different task-set versions are not comparable, so a mismatch
+    blocks. A version missing on either side only warns.
     """
     if not floor_scores:
         return []  # no floor scores → opt-out, merge as before
@@ -275,8 +282,25 @@ def check_floor_gate(
             "floor; refusing unattended self-merge"
         ]
 
+    floor_version = floor_scores.get("task_set_version")
+    pr_version = pr_metrics.get("task_set_version")
+    if floor_version and pr_version and floor_version != pr_version:
+        return [
+            f"FLOOR_GATE_VERSION_MISMATCH: floor scores come from task set "
+            f"{floor_version!r} but PR metrics from {pr_version!r} — not comparable; "
+            f"regenerate the floor scores; refusing unattended self-merge"
+        ]
+    if not (floor_version and pr_version):
+        print(
+            "[merge-gate] FLOOR_GATE_UNVERSIONED: task_set_version is missing on one "
+            "side; comparing without proof that both used the same task set",
+            file=sys.stderr,
+        )
+
     violations: list[str] = []
     for metric, floor in floor_scores.items():
+        if metric in _FLOOR_NON_SCORE_KEYS:
+            continue
         try:
             floor_val = float(floor)
         except (TypeError, ValueError):
