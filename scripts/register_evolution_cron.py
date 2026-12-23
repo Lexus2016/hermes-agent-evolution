@@ -36,16 +36,26 @@ from pathlib import Path
 
 
 def _find_venv_python(repo_root: Path) -> str | None:
-    """Locate the install's venv interpreter (has the full Hermes deps)."""
-    for rel in (
-        "venv/bin/python",
-        ".venv/bin/python",
-        "venv/bin/python3",
-        ".venv/bin/python3",
-    ):
-        cand = repo_root / rel
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return str(cand)
+    """Locate the interpreter of the install's selected environment (has the full Hermes deps)."""
+    # Run as a script, sys.path holds scripts/, not the checkout.
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    try:
+        from hermes_cli.runtime_paths import selected_venv
+
+        venvs = [selected_venv(repo_root)]
+    except RuntimeError as exc:
+        # A broken committed selection: an in-tree venv is another ABI, so do not fall back to it.
+        print(f"[evolution-cron] warning: {exc}", file=sys.stderr)
+        return None
+    except (ImportError, SyntaxError, TypeError):
+        # An interpreter too old to import PM (a system python): look at the in-tree venvs.
+        venvs = [repo_root / "venv", repo_root / ".venv"]
+    for venv in venvs:
+        for rel in ("bin/python", "Scripts/python.exe"):
+            cand = venv / rel
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
     return None
 
 

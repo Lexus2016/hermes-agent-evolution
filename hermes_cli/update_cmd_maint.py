@@ -37,8 +37,8 @@ _PRE_UPDATE_SNAPSHOT_MAX_FILE_SIZE = 1 << 30  # 1 GiB
 #: Reinstalling through the official installer swaps in a Python whose SQLite is safe; the
 #: one-liner differs per OS (mirrors ``uninstall._REINSTALL_HINT``). windows -> command
 _REINSTALL_ONE_LINER = {
-    True: "iex (irm https://hermes-agent.nousresearch.com/install.ps1)",
-    False: "curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash",
+    True: "iex (irm https://raw.githubusercontent.com/Lexus2016/hermes-agent-evolution/main/scripts/install.ps1)",
+    False: "curl -fsSL https://raw.githubusercontent.com/Lexus2016/hermes-agent-evolution/main/scripts/install.sh | bash",
 }
 
 
@@ -1194,9 +1194,17 @@ def _print_post_update_notices_and_self_heals() -> None:
         # Legacy HERMES_NEMO_RELAY_ATIF_*/ATOF_* vars produce no traces since the Relay cutover;
         # generate each profile's relay-plugins.toml instead of leaving exports silently dead.
         ('Relay exporter migration failed: %s', _migrate_relay_exporter_env),
+        # Layer plugins, tqmemory and Evolution cron. Runs after the config migration on purpose.
+        ('Evolution layer update failed: %s', _apply_evolution_layer),
     ):
         with _best_effort(message):
             step()
+
+
+def _apply_evolution_layer() -> None:
+    from hermes_cli.evolution_layer_update import apply_layer_update
+    from hermes_cli.update_cmd import _m
+    apply_layer_update(_m().PROJECT_ROOT)
 
 
 def _migrate_relay_exporter_env() -> None:
