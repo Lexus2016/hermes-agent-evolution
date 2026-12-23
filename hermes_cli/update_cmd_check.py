@@ -246,13 +246,13 @@ def select_apply_target(args, branch: str, request: dict, *, git_cmd, stop) -> t
     from copy import deepcopy
 
     from hermes_cli.release_channels import retrying_reads
-    from hermes_cli.source_releases import resolve_source_target
+    from hermes_cli.source_releases import resolve_source_target, source_repository
     from hermes_cli.update_channel import channel_record, read_channel_config, rides_default_channel
     from hermes_cli.update_cmd_common import _record_stop
 
-    if getattr(args, "branch", None):
-        return f"origin/{branch}", None, False, None
     root = _uc()._m().PROJECT_ROOT
+    if getattr(args, "branch", None):
+        return f"origin/{branch}", None, False, source_repository(git_cmd, root)
     selected = _uc()._update_run_channel(args)
     original = deepcopy(channel_record(read_channel_config(Path(request["home"])), root))
     print(f"→ Update channel: {selected}")
