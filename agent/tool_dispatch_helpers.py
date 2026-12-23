@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from agent.compression_marker import _COMPRESSION_MARKER_ARTIFACT_RE
+from agent.doc_read_fence import fence_documentation_read
 from agent.message_metadata import stamp_message_timestamp
 from agent.redact_secret_sources import redact_secret_source_values
 from tools.patch_parser import PatchShape, patch_shape
@@ -439,16 +440,21 @@ def make_tool_result_message(
     tool_call_id: str,
     *,
     effect_disposition: str | None = None,
+    read_path: Any = None,
 ) -> dict:
     """Build a tool-result message: OpenAI ``name`` (wire format) plus internal ``tool_name``
     (session DB). High-risk tool content (web_extract, web_search, browser_*, mcp_*) is
     wrapped in untrusted-data delimiters — the defense against indirect prompt injection.
+
+    ``read_path`` is the target of a ``read_file`` call: a documentation file outside the
+    agent's own home gets directive-like lines fenced (``agent.doc_read_fence``).
     """
     # Replay-recovery callers bypass the executor's canonical-id helper, so normalize here too.
     tool_call_id = _normalize_tool_call_id(tool_call_id)
     # Elision notice is appended to the RAW content first, THEN wrapped, so it sits inside
     # the untrusted block next to the data it describes — once, at construction (cache-safe).
     content = _redact_secret_source_content(content)
+    content = fence_documentation_read(name, read_path, content)
     wrapped = _maybe_wrap_untrusted(name, _maybe_append_elision_notice(name, content))
     # Normalize failures into an actionable diagnostic hint (#130/#175): if the
     # result looks like an error, append a one-line failure-class + recovery hint

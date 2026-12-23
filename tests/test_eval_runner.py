@@ -220,6 +220,8 @@ class TestScoring:
         assert summary["tasks"] == 2
         assert summary["solved"] == 1
         assert summary["errored"] == 1
+        assert summary["graded_fraction"] == 0.5
+        assert summarize(scores, "1.0")["task_set_version"] == "1.0"
 
     def test_summary_of_nothing_is_zero_not_a_crash(self):
         assert summarize([])["tasks"] == 0
