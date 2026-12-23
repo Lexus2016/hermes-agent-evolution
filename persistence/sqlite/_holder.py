@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Optional, TypeVar, cast
 
 from hermes_constants import mkdir_under_hermes_home
+from persistence.sqlite import _registry
 from persistence.sqlite._state.common import escape_like as _escape_like, stat_db_file_identity as _stat_db_file_identity
 from persistence.sqlite._state.holders import read_only_db_uri
 from persistence.sqlite._state.health import (
@@ -1344,8 +1345,7 @@ class StoreHolder:
         sites return their reference instead of leaking it.
         """
         if self._shared_registry_owned:
-            from persistence.sqlite._registry import release
-            release(self)
+            _registry.release(self)  # imported at top: __del__ reaches this at interpreter exit
             return
         self._stop_token_writer()
         hook, self._token_atexit_hook = self._token_atexit_hook, None
