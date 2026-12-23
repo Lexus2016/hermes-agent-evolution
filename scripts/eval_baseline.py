@@ -149,17 +149,23 @@ def write_scores(scores: list[dict[str, Any]], path: str) -> str:
     return path
 
 
-def summarize(scores: list[dict[str, Any]]) -> dict[str, Any]:
+def summarize(scores: list[dict[str, Any]], task_set_version: Optional[str] = None) -> dict[str, Any]:
+    """Aggregate one bucket. ``graded_fraction`` and ``task_set_version`` say what was
+    measured: a mean over half-graded runs, or another task set, is another measurement."""
+    version = {"task_set_version": task_set_version} if task_set_version else {}
     if not scores:
-        return {"tasks": 0, "mean_total": 0.0, "solved": 0}
+        return {"tasks": 0, "mean_total": 0.0, "solved": 0, "graded_fraction": 0.0, **version}
+    errored = sum(1 for s in scores if s["error"])
     return {
+        **version,
+        "graded_fraction": round((len(scores) - errored) / len(scores), 4),
         "tasks": len(scores),
         "mean_total": round(sum(s["total"] for s in scores) / len(scores), 4),
         "mean_tool_score": round(
             sum(s["tool_score"] for s in scores) / len(scores), 4
         ),
         "solved": sum(1 for s in scores if s["total"] >= 0.99),
-        "errored": sum(1 for s in scores if s["error"]),
+        "errored": errored,
     }
 
 
@@ -167,6 +173,7 @@ def _run_bucket(
     tasks: list[Any],
     *,
     agent: str,
+    task_set_version: str,
     scores_path: Optional[str] = None,
     trajectories_path: Optional[str] = None,
     agent_config: Optional[dict[str, Any]] = None,
@@ -185,7 +192,7 @@ def _run_bucket(
         write_scores(scores, scores_path)
     if trajectories_path:
         write_trajectories(trajectories, trajectories_path)
-    return scores, summarize(scores)
+    return scores, summarize(scores, task_set_version)
 
 
 def run_null_agent_baseline(
@@ -194,9 +201,11 @@ def run_null_agent_baseline(
     trajectories_path: Optional[str] = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Run the null agent over the task set and write its floor scores."""
-    tasks = load_task_set(version or latest_version())
+    version = version or latest_version()
+    tasks = load_task_set(version)
     return _run_bucket(
         tasks,
+        task_set_version=version,
         agent="null",
         scores_path=scores_path,
         trajectories_path=trajectories_path,
@@ -210,9 +219,11 @@ def run_real_agent_baseline(
     agent_config: Optional[dict[str, Any]] = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Run the real agent over the task set and write its scores."""
-    tasks = load_task_set(version or latest_version())
+    version = version or latest_version()
+    tasks = load_task_set(version)
     return _run_bucket(
         tasks,
+        task_set_version=version,
         agent="real",
         scores_path=scores_path,
         trajectories_path=trajectories_path,
@@ -232,6 +243,7 @@ def run_long_horizon_stress(
         scores_path = f".evolution/eval/scores-long-horizon-{agent}.jsonl"
     return _run_bucket(
         load_long_horizon_tasks(),
+        task_set_version=f"long-horizon@{latest_version()}",
         agent=agent,
         scores_path=scores_path,
         trajectories_path=trajectories_path,
