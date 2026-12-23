@@ -50,7 +50,7 @@ def _state_file() -> Path:
 
 def _load_state() -> dict[str, dict]:
     path = _state_file()
-    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    return json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
 
 
 def _save_state(state: dict[str, dict]) -> None:
