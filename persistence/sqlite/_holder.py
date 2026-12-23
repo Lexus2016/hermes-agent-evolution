@@ -31,6 +31,7 @@ from typing import Any, Callable, Generator, Literal, Optional, Protocol, TypeVa
 from hermes_constants import mkdir_under_hermes_home
 from persistence.core.answering import client_waiting
 from persistence.core.io_guard import check_storage_io
+from persistence.sqlite import _registry
 from persistence.sqlite._state.common import (
     escape_like as _escape_like, key_prefix_ranges_casefold, stat_db_file_identity as _stat_db_file_identity,
 )
@@ -1563,8 +1564,7 @@ class StoreHolder:
         sites return their reference instead of leaking it.
         """
         if self._shared_registry_owned:
-            from persistence.sqlite._registry import release
-            release(self)
+            _registry.release(self)  # imported at top: __del__ reaches this at interpreter exit
             return
         self._stop_token_writer()
         hook, self._token_atexit_hook = self._token_atexit_hook, None
