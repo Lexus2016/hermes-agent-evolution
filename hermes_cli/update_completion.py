@@ -417,6 +417,9 @@ def _complete_selected(request: dict) -> bool:
 
     root = Path(request["source"])
     main.PROJECT_ROOT = root
+    if (root / "cron" / "evolution").is_dir():  # only a checkout that carries the layer has the module
+        from hermes_cli.evolution_layer_update import take_pre_layer_copy
+        take_pre_layer_copy(root)  # ahead of the resumed gateway and the maintenance, which migrate state
     complete = _record_owed_user_action(request)
     update_cmd_config._LAST_SIBLING_SNAPSHOTS = request["sibling_snapshots"]
     plan_data = request["plan"]

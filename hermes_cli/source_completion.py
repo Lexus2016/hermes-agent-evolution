@@ -219,6 +219,10 @@ def main(argv: list[str] | None = None) -> int:
             # on the next ordinary startup. Same tail as an install, so the two
             # states cannot drift apart. Only owed TAIL work keeps it pending: an
             # unsafe SQLite runtime is reported, but re-running the tail cannot fix it.
+            if (root / "cron" / "evolution").is_dir():  # only a checkout that carries the layer
+                from hermes_cli.evolution_layer_update import take_pre_layer_copy
+
+                take_pre_layer_copy(root)  # this tail migrates state too
             owed: list[tuple[str, str]] = []
             complete_source_checkout(
                 root, desktop=args.desktop, assume_yes=True,

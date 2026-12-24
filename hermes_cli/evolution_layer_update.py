@@ -1,9 +1,10 @@
 """What ``hermes update`` owes an install that carries the evolution layer.
 
-Independent, idempotent and unattended steps: keep a copy of each profile's pre-update state snapshot,
+Independent, idempotent and unattended steps: keep a copy of each profile's pre-migration state,
 configure Turbo-Quant Memory, give every profile that runs cron jobs the auto-pause job, and reconcile
 the Evolution cron jobs of profiles that already have them.
 No step may fail the update: a failure prints one line and the next step still runs.
+Both updaters also call :func:`take_pre_layer_copy` before anything migrates that state.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import contextlib
 import json
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -19,10 +21,13 @@ from typing import Iterator
 
 from hermes_constants import get_hermes_home
 
-#: Updates keep one state snapshot; the first one seen is copied here so rollback survives later updates.
+#: Each profile's state from before the layer, outside the updater's snapshot pruning.
 BACKUP_DIR = "pre-layer-backup"
-#: Written once the home has its copy, so no later snapshot joins or replaces it.
+#: Written once the question is settled for a home, so no later state joins or replaces the copy.
 BACKUP_MARKER = ".evolution_layer_backup"
+#: What the first layer release migrates to. Frozen: a later bump must not make a migrated home look old.
+LAYER_CONFIG_VERSION = 61
+LAYER_SCHEMA_VERSION = 35
 #: Jobs whose stage the layer no longer ships.
 OBSOLETE_JOBS = frozenset({"evolution-upstream-sync"})
 _OBSOLETE_REASON = "evolution: the upstream-sync stage no longer exists"
@@ -58,19 +63,59 @@ def _profile_homes() -> list[tuple[str, Path]]:
     return [("active profile", active), *_sibling_profile_homes(active)]
 
 
-def _keep_snapshot(label: str, home: Path) -> None:
+def _already_migrated(state: Path) -> bool:
+    """Whether the home or snapshot at *state* has either store at the layer's version."""
+    from hermes_cli.backup import _read_raw_yaml_dict
+    from hermes_cli.config_version_stamp import _coerce_config_version
+
+    config = _read_raw_yaml_dict(state / "config.yaml") or {}
+    if _coerce_config_version(config.get("_config_version")) >= LAYER_CONFIG_VERSION:
+        return True
+    database = state / "state.db"
+    if not database.is_file():
+        return False
+    try:
+        with contextlib.closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)) as db:
+            row = db.execute("SELECT version FROM schema_version LIMIT 1").fetchone()
+    except sqlite3.Error:
+        return False  # no readable version: the config stamp alone decides
+    return bool(row) and row[0] >= LAYER_SCHEMA_VERSION
+
+
+def _snapshot_now(label: str, home: Path) -> None:
+    """Snapshot the live state straight into the backup folder."""
+    from hermes_cli.backup import _QUICK_STATE_FILES, create_quick_snapshot, quick_snapshot_dir
+    from hermes_cli.backup_atomic import publish_private_tree
+    from hermes_cli.update_cmd_maint import _PRE_UPDATE_SNAPSHOT_MAX_FILE_SIZE
+
+    # Pruning counts every label: keep all, or this would delete the user's own snapshots.
+    snapshot = create_quick_snapshot(label="pre-layer", hermes_home=home, keep=sys.maxsize,
+                                     max_file_size=_PRE_UPDATE_SNAPSHOT_MAX_FILE_SIZE)
+    source = quick_snapshot_dir(snapshot, home) if snapshot else None
+    if source is None:
+        if any((home / name).exists() for name in _QUICK_STATE_FILES):
+            raise RuntimeError("the state snapshot captured nothing")
+        return
+    target = home / BACKUP_DIR / source.name
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    publish_private_tree(source, target)  # owner-only: the snapshot holds .env and auth.json
+    print(f"  ✓ {label}: saved the pre-layer state (one time) in {target}")
+    captured = json.loads((target / "manifest.json").read_text(encoding="utf-8-sig"))["files"]
+    if missing := [name for name in _QUICK_STATE_FILES if (home / name).is_file() and name not in captured]:
+        print(f"  ⚠ {label}: that copy is without {', '.join(missing)}")
+
+
+def _keep_older_snapshot(label: str, home: Path) -> None:
+    """For a home that is already migrated: a snapshot from before that is still good."""
     from hermes_cli.backup import list_quick_snapshots, quick_snapshot_dir
     from hermes_cli.backup_atomic import publish_private_tree
 
-    marker = home / BACKUP_MARKER
-    if marker.exists():
-        return
     # Newest first. Manual ``/snapshot`` entries share the directory, so select by label.
     newest = next((meta["id"] for meta in list_quick_snapshots(limit=sys.maxsize, hermes_home=home)
-                   if meta.get("label") == "pre-update"), None)
+                   if meta.get("label") in ("pre-layer", "pre-update")), None)  # pre-layer: its move failed
     source = quick_snapshot_dir(newest, home) if newest else None
-    if source is None:
-        print(f"  ⚠ {label}: no pre-update state snapshot to keep; the next update tries again")
+    if source is None or _already_migrated(source):
+        print(f"  → {label}: state is already migrated, so no pre-layer copy is taken")
         return
     target = home / BACKUP_DIR / source.name
     if not target.is_dir():  # already published when only the marker write failed
@@ -78,18 +123,30 @@ def _keep_snapshot(label: str, home: Path) -> None:
         staging = target.with_name(f".{source.name}.partial")
         shutil.rmtree(staging, ignore_errors=True)
         try:
-            shutil.copytree(source, staging)
-            publish_private_tree(staging, target)  # owner-only: the snapshot holds .env and auth.json
+            shutil.copytree(source, staging)  # the updater still restores from the original
+            publish_private_tree(staging, target)
         finally:
             shutil.rmtree(staging, ignore_errors=True)  # a full disk must not keep half a copy
-    marker.touch()
-    print(f"  ✓ {label}: kept pre-update snapshot in {target}")
+    print(f"  ✓ {label}: kept the earlier state snapshot in {target}")
 
 
 def keep_pre_layer_snapshot() -> None:
     for label, home in _profile_homes():
         with _one_line_on_failure(f"pre-layer backup for {label}"):
-            _keep_snapshot(label, home)
+            marker = home / BACKUP_MARKER
+            if marker.exists():
+                continue
+            keep = _keep_older_snapshot if _already_migrated(home) else _snapshot_now
+            keep(label, home)
+            marker.touch()
+
+
+def take_pre_layer_copy(project_root: Path) -> None:
+    """The updaters' call ahead of every migration; never raises."""
+    if not (project_root / "cron" / "evolution").is_dir():
+        return
+    with _one_line_on_failure("pre-layer backup"):
+        keep_pre_layer_snapshot()
 
 
 def setup_tqmemory() -> None:
