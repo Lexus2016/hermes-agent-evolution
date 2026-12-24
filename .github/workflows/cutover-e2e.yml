@@ -690,9 +690,11 @@ jobs:
         if: always()
         run: |
           W="$RUNNER_TEMP/cutover"; mkdir -p "$W/out"
-          cp "$W"/*.log "$W"/results "$W"/requests.jsonl "$W"/tool_results.jsonl "$W"/probe-* "$W/out/" 2>/dev/null
-          cp "$HOME/.hermes/logs/gateway.log" "$HOME/.hermes/logs/errors.log" "$W/out/" 2>/dev/null
-          true
+          # A leg has only some of these; a missing one must not fail the job.
+          for f in "$W"/*.log "$W"/results "$W"/requests.jsonl "$W"/tool_results.jsonl "$W"/probe-* \
+                   "$HOME/.hermes/logs/gateway.log" "$HOME/.hermes/logs/errors.log"; do
+            if [ -f "$f" ]; then cp "$f" "$W/out/"; fi
+          done
 
       - name: Upload logs
         if: always()
