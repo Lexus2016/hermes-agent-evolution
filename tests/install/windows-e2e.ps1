@@ -262,6 +262,7 @@ function Set-GitRedirect {
     # serve.git publishes commits on main, not releases: HEAD's installer would otherwise
     # install the latest stable release its tags name. Older installers ignore the variable.
     $env:HERMES_INSTALL_CHANNEL = 'main'
+    $env:HERMES_REPO_URL = $RepoUrlHttps
 
     # check it worked
     $actualGitUrl = Invoke-Git @("-C", $RepoRoot, "remote", "get-url", "origin")

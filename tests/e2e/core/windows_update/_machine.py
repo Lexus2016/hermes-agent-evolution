@@ -210,6 +210,7 @@ class Machine:
             "PATH": os.pathsep.join([*self.path_prepend, path]),
             "USERPROFILE": str(self.profile),
             "HOME": str(self.profile),
+            "HERMES_REPO_URL": CANONICAL_URLS[0],
             "LOCALAPPDATA": str(self.local),
             "APPDATA": str(roaming),
             "GIT_CONFIG_GLOBAL": str(self.root / "e2e-gitconfig"),

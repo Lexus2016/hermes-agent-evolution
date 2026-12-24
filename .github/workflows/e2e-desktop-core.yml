@@ -250,7 +250,7 @@ jobs:
   deflake:
     name: Desktop core E2E deflake (Linux)
     if: inputs.deflake_specs != ''
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     # Five passes of the six slowest specs in shard-weights.json take ~63 minutes
     # on one worker. Leave room for setup, packaging and runner variance.
     timeout-minutes: 90

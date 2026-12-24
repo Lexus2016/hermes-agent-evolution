@@ -11,8 +11,8 @@ name: OS-specific tests
 # reproducing any of the OS behaviour that branch exists for. This workflow
 # is where those markers actually execute:
 #
-#   macos    → ``-m platforms``    on blacksmith-12vcpu-macos-latest
-#   windows  → ``-m platforms``    on blacksmith-16vcpu-windows-2025 and windows-latest-16-core-arm
+#   macos    → ``-m platforms``    on macos-latest
+#   windows  → ``-m platforms``    on windows-2025 and windows-11-arm
 #
 # (tests/conftest.py's ``pytest_collection_modifyitems`` hook skips
 # foreign-OS ``platforms(...)`` markers on each host, so one shared ``-m
@@ -96,7 +96,7 @@ jobs:
           # processes and sockets); 16 cut the test step 162 -> 139 s (median of 7 runs
           # each), and 20 was no faster (3 runs).
           - name: macOS-only tests
-            runner: blacksmith-12vcpu-macos-latest
+            runner: macos-latest
             marker: macos
             workers: '16'
           # 16 vCPU (16 workers, as on 32): the job takes ~4 min instead of ~3.2, still
@@ -105,7 +105,7 @@ jobs:
           # CPU-count parallelism already starves cold child startup before the
           # fixture's idle deadline.
           - name: Windows-only tests
-            runner: blacksmith-16vcpu-windows-2025
+            runner: windows-2025
             marker: windows
             workers: '16'
     steps:
@@ -364,7 +364,7 @@ jobs:
     # push, dispatch, and release runs still execute it.
     name: Windows-only tests (arm64)
     if: inputs.windows_arm64
-    runs-on: windows-latest-16-core-arm
+    runs-on: windows-11-arm
     timeout-minutes: 60
     steps:
       - name: Checkout code
