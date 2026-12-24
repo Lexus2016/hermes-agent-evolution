@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leg: [cron-stamped, cron-nostamp, pull-server, pull-nostamp, pull-installer]
+        leg: [cron-stamped, cron-nostamp, cron-race, cron-race-live, pull-server, pull-nostamp, pull-installer]
     env:
       LEG: ${{ matrix.leg }}
     defaults:

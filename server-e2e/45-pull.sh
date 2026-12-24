@@ -31,13 +31,14 @@ info "after bare pull: config/schema" "$(cat "$OUT/cfg.pre")/$(cat "$OUT/schema.
 info "after bare pull: pre-layer-backup" "$(ls "$HH/pre-layer-backup" 2>/dev/null | tr '\n' ' ' || echo none)"
 b=""; for d in "$HH"/pre-layer-backup/*/; do [ -f "$d/state.db" ] && b="${d%/}" && break; done
 if [ -n "$b" ]; then info "after bare pull: backup content" "config=$(cfg_version "$b/config.yaml") schema=$(schema "$b/state.db")"; fi
+backup_ok after-pull
 if healthy; then turn_checks after-pull; fi
 cli="$([ "$LEG" = pull-installer ] && echo "$HERMES" || echo /root/.local/bin/hermes)"
 out="$(cronenv timeout 900 "$cli" --version 2>&1)"; rc=$?
 info "after bare pull: CLI starts" "rc=$rc $(echo "$out" | grep -v '^\s*$' | tail -4 | tr '\n' ' ' | tr '|' '/' | cut -c1-300)"
 snapshot_state post
 sessions_kept pre post
-cron_kept pre post
+cron_kept pre post diff-cutover
 
 # Does the documented remedy recover whatever state the pull left?
 "$HERMES" update --yes < /dev/null > "$OUT/recover.log" 2>&1

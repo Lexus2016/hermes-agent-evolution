@@ -61,6 +61,16 @@ turn_checks() {  # turn_checks LABEL
   expect "[$1] repo_map executes in the gateway" "$(grep REPO_MAP_RESULT "$OUT/probe-$1" | cut -c17-160)" has "$1" REPO_MAP_OK=yes
 }
 snap() { LEG="$LEG" bash "$H/snap.sh" "$@"; }
+# backup_ok LABEL: a copy of the state as it was right before the cutover, not an older night's.
+backup_ok() {
+  local d b="" missing
+  for d in "$HH"/pre-layer-backup/*/; do [ -f "$d/state.db" ] && b="${d%/}" && break; done
+  if [ -z "$b" ]; then no "[$1] pre-layer backup exists" "no copy with a state.db"; return; fi
+  expect "[$1] pre-layer backup holds config 56 / schema 34" "$(basename "$b"): $(cfg_version "$b/config.yaml")/$(schema "$b/state.db")" \
+    test "$(cfg_version "$b/config.yaml")/$(schema "$b/state.db")" = "$(cat "$OUT/cfg.pre")/$(cat "$OUT/schema.pre")"
+  missing="$(LC_ALL=C comm -23 <(LC_ALL=C sort "$OUT/sessions.pre") <(python3 -I "$H/ro.py" sessions "$b/state.db" | LC_ALL=C sort) | tr '\n' ' ')"
+  expect "[$1] pre-layer backup holds every session that existed before the cutover" "$(basename "$b"); missing: ${missing:-none}" test -z "$missing"
+}
 snapshot_state() {  # snapshot_state LABEL
   python3 -I "$H/ro.py" sessions "$HH/state.db" > "$OUT/sessions.$1"
   python3 -I "$H/ro.py" markers "$HH/state.db" > "$OUT/markers.$1"
@@ -73,8 +83,8 @@ sessions_kept() {  # sessions_kept BEFORE AFTER
   expect "marker messages kept ($1 -> $2)" "$(cat "$OUT/markers.$1") -> $(cat "$OUT/markers.$2")" test "$(cat "$OUT/markers.$2")" -ge "$(cat "$OUT/markers.$1")"
   expect "state.db integrity ($2)" "" test "$(python3 -I "$H/ro.py" integrity "$HH/state.db")" = ok
 }
-cron_kept() {  # cron_kept BEFORE AFTER
-  python3 -I "$H/cron.py" diff "$OUT/jobs.$1.json" "$OUT/jobs.$2.json" > "$OUT/cron.diff.$1-$2"
+cron_kept() {  # cron_kept BEFORE AFTER [diff-cutover]
+  python3 -I "$H/cron.py" "${3:-diff}" "$OUT/jobs.$1.json" "$OUT/jobs.$2.json" > "$OUT/cron.diff.$1-$2"
   local rc=$?
   cat "$OUT/cron.diff.$1-$2"
   expect "cron jobs and their enabled/paused state unchanged ($1 -> $2)" "$(grep -E '^(counts|added|changed|missing|duplicates)' "$OUT/cron.diff.$1-$2" | tr '\n' ' ' | tr '|' '/')" test "$rc" = 0

@@ -6,8 +6,8 @@ later() {  # later LABEL PREVIOUS [restart-always]
   before_backup="$(backup_now)"; before_stash="$(git -C "$REPO" stash list | wc -l)"
   bash "$H/night.sh" "$label" ${3:-}
   log="$OUT/night-$label.log"
-  expect "[$label] update exit 0 and already up to date" "$(grep -m1 -iE 'up to date' "$log")" \
-    sh -c "grep -q '^rc\[update\]=0' '$log' && grep -qiE 'up to date' '$log'"
+  expect "[$label] update exit 0 and already up to date" "$(grep -m1 -E '✓ (Already up to date|Up to date with)' "$log")" \
+    sh -c "grep -q '^rc\[update\]=0' '$log' && grep -q '✓ Already up to date!' '$log'"
   expect "[$label] nothing was migrated or synced again" "$(grep -m3 -E 'completing source-update|finishing an interrupted|preparing dependencies|pre-layer state|Migrat|⚠' "$log" | tr '\n' ';' | tr '|' '/' | cut -c1-300)" \
     sh -c "! grep -qE 'completing source-update|finishing an interrupted|pre-layer state|Evolution layer' '$log'"
   expect "[$label] config/schema stay 61/35" "$(cfg_version)/$(schema)" test "$(cfg_version)/$(schema)" = 61/35

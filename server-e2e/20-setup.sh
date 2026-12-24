@@ -37,6 +37,8 @@ else
   ref "$PREPM"
   git clone -q "file://$G" "$REPO" || die "clone"
   cd "$REPO" || die "cd repo"
+  # The server prints "Already up to date!", which a fork only says after comparing an upstream remote.
+  git remote add upstream https://github.com/NousResearch/hermes-agent.git
   "$UV" venv -q --python 3.11 .venv || die "uv venv 3.11"
   VIRTUAL_ENV="$REPO/.venv" to 1800 "$UV" pip install -e '.[all]' > "$OUT/pip-setup.log" 2>&1 || { tail -30 "$OUT/pip-setup.log"; die "uv pip install -e .[all] on the old code"; }
   cat > /root/.local/bin/hermes <<EOF
@@ -91,7 +93,7 @@ case "$LEG" in
     ref "$OLD"; bash "$H/night.sh" history-to-old
     bash "$H/night.sh" history-unchanged
     info "rc of the history nights" "$(grep -hE '^rc\[(update|pip|register|gateway-restart)\]' "$OUT"/night-history-*.log | tr '\n' ' ')"
-    expect "the old server says Already up to date on a quiet night" "" grep -qiE 'already up to date|up to date with' "$OUT/night-history-unchanged.log"
+    expect "the old server says Already up to date on a quiet night" "" grep -q '✓ Already up to date!' "$OUT/night-history-unchanged.log"
     if ! grep -q '^ExecStart="/root/hermes-agent-evolution/.hermes/bin/hermes" "gateway" "run"' "$HOME/.config/systemd/user/hermes-gateway.service"; then
       info "unit ExecStart after the history nights differs from the server, regenerating" "$(grep -m1 '^ExecStart=' "$HOME/.config/systemd/user/hermes-gateway.service")"
       gateway_install --force

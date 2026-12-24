@@ -14,7 +14,12 @@ CUT_UPTIME="$(uptime_s)"; since="$(date '+%Y-%m-%d %H:%M:%S')"
 git --git-dir="$G" update-ref refs/heads/main "$CAND"
 ( while :; do if healthy; then echo "$(date +%s) up"; else echo "$(date +%s) down"; fi; sleep 2; done ) > "$OUT/health.cutover" &
 poller=$!
+if [ "$LEG" = cron-race-live ]; then
+  ( for _ in $(seq 3000); do grep -q 'completing source-update dependencies' "$OUT/night-cutover.log" 2>/dev/null && break; sleep 0.2; done
+    date -u +%T; systemctl --user restart hermes-gateway; echo "restart rc=$?"; date -u +%T ) > "$OUT/watcher.log" 2>&1 &
+fi
 bash "$H/night.sh" cutover
+[ -f "$OUT/watcher.log" ] && { echo "--- watcher"; cat "$OUT/watcher.log"; }
 log="$OUT/night-cutover.log"
 wait_serving 420
 kill $poller 2>/dev/null
@@ -25,7 +30,7 @@ info "API seconds down during the night (2s polling)" "$(( $(grep -c down "$OUT/
 
 expect "HEAD is the merge commit" "$(head_sha | cut -c1-11)" test "$(head_sha)" = "$CAND"
 info "rc of each script step" "$(grep -E '^rc\[' "$log" | tr '\n' ' ')"
-info "hermes update printed Already up to date" "$(grep -m1 -iE 'already up to date|up to date with your fork' "$log" || echo no)"
+expect "hermes update prints what the server printed" "$(grep -m1 -E '✓ (Already up to date|Up to date with)' "$log")" grep -q '✓ Already up to date!' "$log"
 info "launch-time completion ran" "$(grep -m4 -E 'completing source-update|finishing an interrupted|preparing dependencies|source-update completion failed|Code updated' "$log" | tr '\n' ';' || true)"
 info "layer step ran" "$(grep -m3 -E 'Applying the evolution layer|pre-layer state|Evolution layer' "$log" | tr '\n' ';' || true)"
 expect "no evolution-layer step failed" "$(grep -m3 '⚠ Evolution layer' "$log" | tr -s ' ')" sh -c "! grep -q '⚠ Evolution layer' '$log'"
@@ -37,22 +42,16 @@ expect "register_evolution_cron.py on 3.11 succeeds" "$(tail -3 "$OUT/register-c
 expect "config migrated to 61" "$(cat "$OUT/cfg.pre") -> $(cfg_version)" test "$(cfg_version)" = 61
 expect "state.db migrated to schema 35" "$(cat "$OUT/schema.pre") -> $(schema)" test "$(schema)" = 35
 expect "config value kept" "$(grep -m1 'max_turns' "$HH/config.yaml")" grep -qE 'max_turns: 77' "$HH/config.yaml"
-b=""; for d in "$HH"/pre-layer-backup/*/; do [ -f "$d/state.db" ] && b="${d%/}" && break; done
-if [ -n "$b" ]; then
-  ok "pre-layer-backup present" "$(ls "$HH/pre-layer-backup" | tr '\n' ' ')"
-  expect "pre-layer-backup holds the pre-migration state" "config=$(cfg_version "$b/config.yaml") schema=$(schema "$b/state.db")" \
-    test "$(cfg_version "$b/config.yaml")/$(schema "$b/state.db")" = "$(cat "$OUT/cfg.pre")/$(cat "$OUT/schema.pre")"
-  sha256sum "$b/state.db" > "$OUT/backup.sha"
-else
-  no "pre-layer-backup present" "no copy with a state.db"
-fi
+backup_ok cutover
+for d in "$HH"/pre-layer-backup/*/; do [ -f "$d/state.db" ] && sha256sum "${d%/}/state.db" > "$OUT/backup.sha" && break; done
+info "launches that booted while the update was unfinished" "$(grep -c 'a source update is unfinished' "$OUT/journal-cutover.log")"
 
 expect "wrapper file unchanged" "" sha256sum -c --quiet "$OUT/wrapper.sha"
 out="$(cronenv timeout 900 /root/.local/bin/hermes --version 2>&1)"; rc=$?
 expect "wrapper starts (cron environment)" "rc=$rc $(echo "$out" | head -2 | tr '\n' ' ' | cut -c1-200)" test "$rc" = 0
 out="$(cronenv timeout 900 "$REPO/.venv/bin/hermes" --version 2>&1)"; rc=$?
 expect "3.11 .venv entry point starts" "rc=$rc $("$REPO/.venv/bin/python" -V 2>&1) $(echo "$out" | head -1 | cut -c1-160)" test "$rc" = 0
-expect "version reports the v1.1.0 release" "$(echo "$out" | head -1 | cut -c1-160)" sh -c "echo '$(echo "$out" | head -1)' | grep -q 'v1\.1\.0'"
+expect "version reports the v1.1.0 release" "$(echo "$out" | grep -m1 'Hermes Agent' | cut -c1-100)" grep -q 'Hermes Agent v1\.1\.0' <<< "$out"
 
 p="$(main_pid)"
 expect "gateway unit is active and serving" "MainPID=$p NRestarts=$(n_restarts)" wait_serving 120
@@ -71,7 +70,7 @@ done
 info "layer plugin files" "$(ls -d "$REPO"/plugins/audit_trail "$REPO"/plugins/repo_map 2>/dev/null | tr '\n' ' ')"
 snapshot_state post
 sessions_kept pre post
-cron_kept pre post
+cron_kept pre post diff-cutover
 cat "$OUT/jobs.post"
 expect "git tree is clean after the night" "$(git -C "$REPO" status --porcelain | head -5 | tr '\n' ' ')" test -z "$(git -C "$REPO" status --porcelain)"
 info "stash entries" "$(git -C "$REPO" stash list | tr '\n' ' ')"
