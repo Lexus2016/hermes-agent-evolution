@@ -90,6 +90,22 @@ jobs:
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: python -m scripts.ci.python_packages ruamel.yaml==0.18.16 -- scripts/evolution_skills_spec.py skills
 
+      # ── Evolution security scans (stdlib static scans, no network) ─────────────────────────
+
+      # BenchJack defense (arXiv:2605.12673): the evolution pipeline's evaluator stays isolated
+      # from the implementer. Blocking.
+      - name: Evaluator isolation check (#1807)
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: python scripts/evolution_isolation_check.py
+
+      # LLM-judge prompts must not interpolate untrusted agent content without data delimiters.
+      # Advisory until the templates are fixed.
+      - name: LLM-judge prompt safety scan (#1808, advisory)
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 3
+        run: python scripts/evolution_judge_safety_scan.py
+
       # ── Advisory footgun-family reports (pull requests, python lane) ──────────────────────
 
       # Advisory: continue-on-error and a step timeout each, so neither a failure nor an overrun

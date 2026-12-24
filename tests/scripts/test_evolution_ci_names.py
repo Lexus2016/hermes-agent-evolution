@@ -145,6 +145,15 @@ def test_the_static_guard_step_still_runs_the_footgun_check():
     assert "footguns" in next(s for s in steps if s.get("name") == step)["run"]
 
 
+def test_the_evaluator_isolation_check_blocks_the_lint_job():
+    """#1807: no CLASS_GATES entry names it, so it is required only by failing the lint job."""
+    steps = _workflows()["lint.yml"]["jobs"]["lint"]["steps"]
+    step = next((s for s in steps if "evolution_isolation_check.py" in s.get("run", "")), None)
+    assert step, "lint.yml no longer runs the isolation check"
+    assert not step.get("continue-on-error") and "||" not in step["run"]
+    assert "inputs.python" not in step["if"]
+
+
 def test_workflow_files_named_by_the_pipeline_exist():
     sources = [*ROOT.glob("scripts/evolution*"), *ROOT.glob("skills/evolution/**/*.md")]
     # Either a workflows/ path or one of the three gating files by bare name.

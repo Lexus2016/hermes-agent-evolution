@@ -61,3 +61,18 @@ uv.lock                         @Lexus2016
 # The trust model and the scope authority for security reports.
 /SECURITY.md                    @Lexus2016
 
+
+# Fork layer: the pipeline must not change its own rails, the install/update path or cron without the owner.
+/upgrade.sh                          @Lexus2016
+/scripts/install_auto_update.sh      @Lexus2016
+/scripts/register_evolution_cron.py  @Lexus2016
+/scripts/evolution_*                 @Lexus2016
+/cron/jobs.py                        @Lexus2016
+/cron/scheduler.py                   @Lexus2016
+/cron/evolution/                     @Lexus2016
+/skills/evolution/                   @Lexus2016
+/evolution/UPSTREAM_RELEASE          @Lexus2016
+/hermes_cli/evolution_layer_update.py @Lexus2016
+/optional-mcps/                      @Lexus2016
+/hermes_cli/mcp_catalog.py           @Lexus2016
+/plugin-catalog/                     @Lexus2016
