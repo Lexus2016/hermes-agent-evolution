@@ -57,12 +57,10 @@ def _seen(result: subprocess.CompletedProcess) -> tuple[int, str, str]:
         ("set -o pipefail; false | true", 1, ""),
         ("! false", 0, ""),
         ("! true", 1, ""),
-        # Bash 3.2 (macOS) returns 1 from eval on syntax errors and strips trailing \
-        # at EOF inside eval; Bash 4+ (Linux CI) preserves both unwrapped.
-        pytest.param("echo 'unbalanced", 2, "", marks=pytest.mark.platforms("linux")),
-        pytest.param('echo "unbalanced', 2, "", marks=pytest.mark.platforms("linux")),
-        pytest.param("echo $(echo unclosed", 2, "", marks=pytest.mark.platforms("linux")),
-        pytest.param("echo hi \\", 0, "hi \\\n", marks=pytest.mark.platforms("linux")),
+        ("echo 'unbalanced", 2, ""),
+        ('echo "unbalanced', 2, ""),
+        ("echo $(echo unclosed", 2, ""),
+        ("echo hi \\", 0, "hi \\\n"),
         ("cat <<'EOF'\nunterminated heredoc", 0, "unterminated heredoc\n"),
         ("exit 3", 3, ""),
         ("trap 'echo T' ERR; false", 1, "T\n"),

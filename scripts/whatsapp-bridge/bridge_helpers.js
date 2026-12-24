@@ -765,35 +765,6 @@ const WA_VERSION_KEY = 'whatsapp.web_version';
 const WA_VERSION_PART_MAX = 2 ** 32 - 1;
 
 /**
- * Exponential backoff for reconnect flaps (issue #118).
- *
- * The close handler used to reconnect on a fixed 3s delay, so a persistent
- * 428/503 cycle reconnected every 3s forever — burning gateway attention and
- * flooding the log (7,985 pattern matches observed in bridge.log). This
- * helper doubles the delay on every consecutive disconnect and caps it, so a
- * flap backs off instead of hammering the WhatsApp servers, and a stable
- * connection (open handler calls reset()) starts from the base delay again.
- */
-export function createExponentialBackoff({
-  baseDelayMs = 3000,
-  factor = 2,
-  maxDelayMs = 300000,
-} = {}) {
-  let attempts = 0;
-  function next() {
-    attempts += 1;
-    return Math.min(Math.round(baseDelayMs * Math.pow(factor, attempts - 1)), maxDelayMs);
-  }
-  function reset() {
-    attempts = 0;
-  }
-  function getAttempts() {
-    return attempts;
-  }
-  return { next, reset, getAttempts };
-}
-
-/**
  * The operator's WhatsApp Web version pin (config.yaml `whatsapp.web_version`, handed over as
  * WHATSAPP_WEB_VERSION): `[major, minor, revision]`, or null when unset. A malformed value throws
  * with the fix in its text: connecting with a guessed version would only loop on 405.

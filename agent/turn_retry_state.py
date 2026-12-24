@@ -3,7 +3,26 @@ Dependency-free so it imports without a cycle."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
+
+
+@dataclass
+class RouteAttemptTally:
+    """Failed logical requests on one route this turn (``on_session_end`` ``failure_attempts``).
+
+    Owned by the turn loop state, so it outlives the per-iteration ``TurnRetryState`` and the
+    retry budget, which repairs, transport rebuilds and auto-recovery cycles reset; only a new
+    route visit (``route_verdicts.route_visit``) restarts it. Transport-internal replays inside
+    one request (stream reconnects, the non-streaming re-issue after a 5xx) are not counted."""
+
+    route_visit: int | None = None
+    count: int = 0
+
+    def record(self, route_visit: int) -> int:
+        if route_visit != self.route_visit:
+            self.route_visit, self.count = route_visit, 0
+        self.count += 1
+        return self.count
 
 
 @dataclass
@@ -34,34 +53,29 @@ class TurnRetryState:
     # Route-scoped one-shot repairs: the route visit (``route_verdicts.route_visit``) each was spent on.
     # A route change resets the verdicts and starts a new visit, which re-arms them.
     invalid_encrypted_content_retry_visit: int | None = None
-    native_compaction_reject_retry_attempted: bool = False
+    native_compaction_reject_retry_visit: int | None = None
     image_shrink_retry_attempted: bool = False
+    audio_too_large_retry_attempted: bool = False
+    payload_image_shrink_attempts: int = 0
     multimodal_tool_content_retry_attempted: bool = False
     reasoning_mandatory_retry_visit: int | None = None
+    # The rung's retry went out at a level the route's 400 listed; and the drop after that was refused too.
+    reasoning_clamp_visit: int | None = None
+    reasoning_clamp_drop_visit: int | None = None
     oauth_1m_beta_retry_attempted: bool = False
     llama_cpp_grammar_retry_attempted: bool = False
 
     # Transport / rate-limit recovery
     primary_recovery_attempted: bool = False
     has_retried_429: bool = False
-    consecutive_rate_limit_hits: int = 0
-    consecutive_overload_hits: int = 0
-    # Consecutive timeout errors from the same provider (#1142). After 2
-    # consecutive timeouts, the loop fails over to the next provider instead
-    # of continuing backoff-and-retry against the same degraded endpoint.
-    consecutive_timeout_hits: int = 0
-
     # Credit-limited 402 ("can only afford N tokens") already retried with a lowered output cap.
     affordable_402_clamp_attempted: bool = False
-
-    # ── Fail-fast guard for non-retryable client errors ─────────────────
-    fail_fast_attempted: bool = False
-
-    # ── Auth-failure provider failover ───────────────────────────────────
     # Persistent 401/403 already escalated to the fallback chain once this attempt.
     auth_failover_attempted: bool = False
     # Post-exhaustion auto-recovery cycles spent on this API call (agent.auto_recovery_cycles caps it).
     auto_recovery_cycles_used: int = 0
+    # Seconds this API call already spent waiting for the network (agent.offline_wait_minutes caps it).
+    offline_waited_s: float = 0.0
 
     # Restart signals (read by the outer loop after the attempt)
     restart_with_compressed_messages: bool = False
@@ -72,15 +86,3 @@ class TurnRetryState:
     # A user correction cancelled the in-flight request: append a role-safe checkpoint +
     # user message, rebuild the payload, and retry the same logical iteration.
     restart_with_redirected_messages: bool = False
-    def __iter__(self):
-        # Convenience for debugging / tests: iterate (name, value) pairs.
-        for f in fields(self):
-            yield f.name, getattr(self, f.name)
-
-
-# ---- BEGIN PLUGIN-COMPAT (revert-scheduled; see COMPAT_MANIFEST.md) ----
-# Names external plugins imported from this module before the Sep 2026 decomposition.
-# Internal code MUST NOT use these (scripts/check_compat_pointers.py fails CI if it does).
-# The whole block is removed by reverting the commit that added it.
-from dataclasses import fields
-# ---- END PLUGIN-COMPAT ----

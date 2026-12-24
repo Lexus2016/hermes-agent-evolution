@@ -5,7 +5,7 @@ import logging
 import os
 import re
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from agent.redact import redact_sensitive_text
 
@@ -90,38 +90,11 @@ def _lock_append_handle(f, acquire: bool) -> None:
         fcntl.flock(f.fileno(), fcntl.LOCK_EX if acquire else fcntl.LOCK_UN)
 
 
-def save_trajectory(
-    trajectory: list[dict[str, Any]],
-    model: str,
-    completed: bool,
-    filename: str | None = None,
-    model_calls: Optional[list[dict[str, Any]]] = None,
-):
-    """Append a trajectory entry to a JSONL file.
-
-    Args:
-        trajectory: The ShareGPT-format conversation list.
-        model: Model name for metadata.
-        completed: Whether the conversation completed successfully.
-        filename: Override output filename. Defaults to trajectory_samples.jsonl
-                  or failed_trajectories.jsonl based on ``completed``.
-        model_calls: Decision-level model-call metadata (#2877) extracted from
-                     the RAW messages before ShareGPT conversion. Written only
-                     when non-empty so pre-#2877 entries keep the exact legacy
-                     shape (same convention as TrajectoryLog.to_dict).
-    """
+def save_trajectory(trajectory: list[dict[str, Any]], model: str, completed: bool, filename: str | None = None):
+    """Append a ShareGPT-format entry to a JSONL file (default trajectory_samples.jsonl / failed_trajectories.jsonl by ``completed``)."""
     if filename is None:
         filename = "trajectory_samples.jsonl" if completed else "failed_trajectories.jsonl"
-
-    entry = {
-        "conversations": trajectory,
-        "timestamp": datetime.now().isoformat(),
-        "model": model,
-        "completed": completed,
-    }
-    if model_calls:
-        entry["model_calls"] = list(model_calls)
-
+    entry = {"conversations": trajectory, "timestamp": datetime.now().isoformat(), "model": model, "completed": completed}
     try:
         # Trajectories are durable files and may contain tool arguments or user text.  Apply the
         # central redactor at this persistence boundary regardless of the display/config toggle.

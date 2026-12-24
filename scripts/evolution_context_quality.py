@@ -161,6 +161,8 @@ def _score_injection_hardening(ctx: Mapping[str, Any]) -> CriterionScore:
 def _score_token_efficiency(ctx: Mapping[str, Any]) -> CriterionScore:
     tokens = ctx.get("token_count")
     budget = ctx.get("token_budget")
+    if tokens is None or budget is None:
+        return CriterionScore(Criterion.token_efficiency, 0.5, "token_count/budget not provided")
     try:
         tokens = float(tokens)
         budget = float(budget)

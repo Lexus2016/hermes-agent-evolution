@@ -22,7 +22,7 @@ _REASONING_STALE_TIMEOUT_FLOORS: dict[int, tuple[str, ...]] = {
         # DeepSeek R1 / V4 (reasoning_content streamed before final content).
         # ``deepseek-flash`` is the version-less canonical Flash id (2026-09 Flash refresh);
         # ``deepseek-v4-flash`` still aliases onto it server-side.
-        "deepseek-r1", "deepseek-reasoner", 
+        "deepseek-r1", "deepseek-reasoner", "deepseek-flash", "deepseek-v4-flash", "deepseek-v4.1-flash", "deepseek-v4-pro",
         # OpenAI o-series: each variant enumerated so bare ``o1`` cannot over-match ``olmo-1``.
         "o1", "o1-mini", "o1-pro", "o1-preview", "o3", "o3-pro",
         # OpenAI named reasoning lines (gpt-5.6-sol/-terra/-luna, gpt-6-astra, their -pro/-900k
@@ -33,9 +33,9 @@ _REASONING_STALE_TIMEOUT_FLOORS: dict[int, tuple[str, ...]] = {
         # Mythos-class named models (claude-fable-5, claude-mythos-5): 1M ctx + 128K output, a heavier
         # thinking phase than the numbered line — otherwise the stale detector trips the circuit breaker.
         "claude-fable", "claude-mythos",
-        # Gemini 4 (gemini-4-argon): thinks longer than 3.x, and a long-decode turn re-prefills the
-        # whole output so far at every hop before the next token arrives.
-        "gemini-4",
+        # Gemini 4+ (gemini-4-argon, unversioned gemini-helium): thinks longer than 3.x, and a
+        # long-decode turn re-prefills the whole output so far at every hop before the next token arrives.
+        "gemini-4", "gemini-helium",
     ),
     300: (
         "nemotron-3-nano", "nemotron-3.5-lightning", "qwq-32b", "o3-mini", "o4-mini",
@@ -44,7 +44,7 @@ _REASONING_STALE_TIMEOUT_FLOORS: dict[int, tuple[str, ...]] = {
         "grok-4-fast-reasoning", "grok-4.20-reasoning", "grok-4.5", "grok-4.6",
         # "Ox Alpha" stealth reasoning model (OpenRouter / OpenCode Zen slugs); Thinking
         # Machines Inkling (covers inkling-small and :free SKUs).
-        "ox-alpha", "x-preview-f-free", "inkling", "deepseek-v4-pro",
+        "ox-alpha", "x-preview-f-free", "inkling",
         # MiniMax M2.x (m2.5/m2.7): reasoning_content before first content token; 240s
         # mid-think stalls observed (#62353).
         "minimax-m2",
@@ -53,7 +53,7 @@ _REASONING_STALE_TIMEOUT_FLOORS: dict[int, tuple[str, ...]] = {
     240: ("claude-opus-4", "claude-opus-5"),
     # qwen3 family: instruct variants also match — a slightly longer wait on a hung provider
     # beats a pattern (``qwen3-.*-thinking``) that breaks on the next naming shape.
-    180: ("qwen3", "claude-sonnet-5", "claude-sonnet-4.5", "claude-sonnet-4.6", "grok-4-fast-non-reasoning", "deepseek-flash", "deepseek-v4-flash", "deepseek-v4.1-flash", "deepseek-v4-flash-free"),
+    180: ("qwen3", "claude-sonnet-5", "claude-sonnet-4.5", "claude-sonnet-4.6", "grok-4-fast-non-reasoning"),
 }
 
 

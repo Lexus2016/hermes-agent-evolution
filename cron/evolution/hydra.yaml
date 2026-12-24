@@ -47,9 +47,6 @@ prompt: |
   integration – merge green, conflict-free evolution PRs.
     Toolsets: web, file, terminal. Goal: write EVOLUTION/integration/{date}.json.
 
-  upstream-sync – keep the fork at parity with upstream Hermes Agent.
-    Toolsets: web, file, terminal. Goal: write EVOLUTION/upstream/{date}.md.
-
   ## Safety rules
   - Never dispatch the same stage twice for the same date.
   - Up to 3 subagents per tick; prioritize research/issues/introspection.

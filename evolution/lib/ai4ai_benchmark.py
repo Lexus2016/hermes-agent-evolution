@@ -16,6 +16,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import time
@@ -23,6 +24,8 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import uuid
 
 from hermes_constants import get_hermes_home
+
+logger = logging.getLogger(__name__)
 
 _DEFAULT_METRICS_RELPATH = "evolution/metrics.jsonl"
 
@@ -232,6 +235,7 @@ def evaluate_task(task: AI4AITask, solver_output: Optional[dict[str, Any]] = Non
             passed = score >= 0.7
 
     except Exception as exc:
+        logger.debug("evaluate_task: using the fallback after an error", exc_info=True)
         score = 0.0
         passed = False
         err = str(exc)
@@ -373,6 +377,7 @@ def load_benchmark_history(
             if data.get("timestamp", 0) >= cutoff:
                 runs.append(BenchmarkRunResult.from_dict(data))
         except Exception:
+            logger.debug("load_benchmark_history: skipping one entry after an error", exc_info=True)
             continue
 
     return runs

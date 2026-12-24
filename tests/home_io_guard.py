@@ -110,12 +110,7 @@ class HomeIOGuard:
             # probing there is command lookup, not reading Hermes state. CI has no such entries.
             if metadata:
                 path = os.environ.get("PATH", "")
-                cwd = None
-                if self._relative_path_entries(path):
-                    try:
-                        cwd = os.getcwd()
-                    except OSError:
-                        cwd = None
+                cwd = os.getcwd() if self._relative_path_entries(path) else None
                 entries = self._path_entries(path, cwd)
                 if os.path.dirname(absolute) in entries or any(_contains(absolute, entry) for entry in entries):
                     return

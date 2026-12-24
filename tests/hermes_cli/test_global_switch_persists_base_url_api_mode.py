@@ -91,18 +91,6 @@ class _StubCLI:
         raise AssertionError("picker should not open when a model name is given")
 
 
-def _bind_switch_helpers(cli_mod, stub):
-    """Upstream split confirm+apply onto a worker-thread helper; bind it."""
-    stub._confirm_and_apply_cli_model_switch = (
-        cli_mod.HermesCLI._confirm_and_apply_cli_model_switch.__get__(stub)
-    )
-    if hasattr(cli_mod.HermesCLI, "_snapshot_model_runtime"):
-        stub._snapshot_model_runtime = cli_mod.HermesCLI._snapshot_model_runtime.__get__(
-            stub
-        )
-    return stub
-
-
 def _run_switch(monkeypatch, result, cmd="/model MiniMax-M3 --global"):
     import cli as cli_mod
 

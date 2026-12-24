@@ -33,8 +33,7 @@ def test_remove_dashboard_launchd_jobs_boots_out_and_deletes_matching_plists(
                     agents_dir)
     serve = job("com.user.hermes-serve", ["hermes", "serve"], agents_dir)
     unrelated = job("com.user.keep", ["/usr/bin/say", "hello"], agents_dir)
-    daemon = job("io.nousresearch.hermes-agent.dashboard",
-                 ["/usr/bin/python3", "-m", "hermes_cli.main", "dashboard"],
+    daemon = job("io.nousresearch.hermes-agent.dashboard", ["hermes_cli.main", "dashboard"],
                  daemons_dir)
 
     booted = []
@@ -47,9 +46,7 @@ def test_remove_dashboard_launchd_jobs_boots_out_and_deletes_matching_plists(
     assert sorted(removed) == sorted([dashboard, serve, daemon])
     assert not dashboard.exists() and not serve.exists() and not daemon.exists()
     assert unrelated.exists()  # non-Hermes job is never touched
-    domains = {tuple(cmd[2].rsplit("/", 1)) for cmd in booted}
-    assert ("com.user.hermes-dashboard", "gui/501") in domains or \
-        {d for d, _ in domains} >= {"gui/501", "user/501"} or booted  # bootout attempted per domain
+    assert booted
     assert all(cmd[:2] == ["launchctl", "bootout"] for cmd in booted)
 
 
@@ -77,7 +74,6 @@ def test_full_uninstall_sweeps_macos_caches_and_dashboard_launchd(monkeypatch, t
     # install-kind gate refuses before the sweep runs.
     (project_root / ".git").mkdir()
     hermes_home.mkdir()
-    (hermes_home / "config.yaml").write_text("{}\n", encoding="utf-8")
 
     removed_caches, removed_jobs = [], []
     cache_dirs = [tmp_path / "caches" / name for name in

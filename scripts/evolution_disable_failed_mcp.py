@@ -18,9 +18,12 @@ Exit 0 = success, 1 = error.
 from __future__ import annotations
 
 import argparse
+import logging
 import sys
 from pathlib import Path
 from typing import List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 
 def _import_tqmemory():
@@ -66,6 +69,7 @@ def disable_in_profiles(dry_run: bool = False) -> list[str]:
         try:
             data = yaml.safe_load(cfg_path.read_text(encoding="utf-8-sig"))
         except Exception:
+            logger.debug("disable_in_profiles: skipping one entry after an error", exc_info=True)
             continue
         if not isinstance(data, dict):
             continue
@@ -86,7 +90,10 @@ def disable_in_profiles(dry_run: bool = False) -> list[str]:
             atomic_yaml_write(cfg_path, data)
             changed.append(str(cfg_path))
         except Exception:
-            pass
+            logger.warning(
+                "disable-failed-mcp: could not write a profile config; its MCP server stays enabled",
+                exc_info=True,
+            )
     return changed
 
 

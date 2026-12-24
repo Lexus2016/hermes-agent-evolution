@@ -10,6 +10,7 @@ rewrites, the clean-up for strict backends (``tools.schema_sanitizer``), then To
 profile.
 """
 
+from dataclasses import replace
 import logging
 import os
 import threading
@@ -40,7 +41,6 @@ try:  # plugin tool discovery (user/project/pip plugins)
     # wait, and the gateway lazy-imports this module from inside the asyncio event loop on the first user
     # message — freezing Discord/Telegram heartbeats for up to 120s whenever any configured MCP server was
     # slow or unreachable (#16856). - gateway/run.py            -> start_gateway() uses run_in_executor -
-    # acp_adapter/server.py     -> asyncio.to_thread on session init
     from hermes_cli.plugins import discover_plugins
     discover_plugins()
 except Exception as e:
@@ -358,25 +358,6 @@ def _compute_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disa
     except Exception as e:  # pragma: no cover — defensive
         logger.warning("Schema sanitization skipped: %s", e)
 
-    # Validate sanitized schemas against the structural invariants the
-    # sanitizer enforces, so a malformed tool schema is surfaced (logged) at
-    # registration time instead of surfacing downstream as a cryptic
-    # provider 400 format_error / schema_validation_error. Diagnostic only —
-    # never raises, and a failure is reported rather than fatal.
-    try:
-        from tools.schema_sanitizer import validate_sanitized_schema
-
-        for _tool_dict in filtered_tools:
-            if isinstance(_tool_dict, dict) and _tool_dict.get("type") == "function":
-                _fn_dict = _tool_dict.get("function")
-                if isinstance(_fn_dict, dict):
-                    validate_sanitized_schema(
-                        _fn_dict.get("name", ""),
-                        _fn_dict,
-                    )
-    except Exception:
-        pass
-
     # Tool Search (progressive disclosure): replace MCP/plugin tools with the
     # tool_search/describe/call bridge when the deferrable surface exceeds the
     # configured share of the context window. Core tools are never deferred.
@@ -385,6 +366,10 @@ def _compute_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disa
         from tools.deferral import (
             _TOOL_SEARCH_LISTING_FORMS, _resolve_active_context_length, assemble_tool_defs, load_config as _load_ts_config)
         ts_cfg = _load_ts_config()
+        # A dedicated desktop session needs its sole tool on the first model call.
+        # Never infer this selection from availability (mixed tools can be offline).
+        if set(enabled_toolsets or ()) - {"context_engine"} == {"computer_use"}:
+            ts_cfg = replace(ts_cfg, defer_tools=ts_cfg.effective_defer_tools - {"computer_use"})
         if not skip_tool_search_assembly and ts_cfg.enabled != "off":
             assembly = assemble_tool_defs(filtered_tools, context_length=_resolve_active_context_length(), config=ts_cfg)
             if assembly.activated and not quiet_mode:

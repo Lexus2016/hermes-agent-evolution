@@ -452,6 +452,41 @@ def _evolution_dir() -> Path:
     )
 
 
+def _check_close(args: list[str], ledger_file: Path) -> int:
+    """``check-close <issue> [<date>]``: exit 0 when the issue may close."""
+    try:
+        issue = int(args[1])
+        today = args[2] if len(args) > 2 else None
+    except (IndexError, ValueError):
+        print(
+            "usage: evolution_realized_impact.py check-close <issue> [<YYYY-MM-DD>]",
+            file=sys.stderr,
+        )
+        return 2
+    if not today:
+        from datetime import datetime, timezone
+
+        today = datetime.now(UTC).date().isoformat()
+    # Optional --current-rate <rate>: current per-session failure rate for the
+    # rate-normalization override (#1324). Enables re-checking a "regressed"
+    # verdict against the stored baseline rate instead of raw counts.
+    current_rate = None
+    if "--current-rate" in args:
+        i = args.index("--current-rate")
+        if i + 1 < len(args):
+            try:
+                current_rate = float(args[i + 1])
+            except ValueError:
+                current_rate = None
+    records = load_ledger(ledger_file)
+    should, reason = should_close_issue(
+        records, issue, today, current_failure_rate=current_rate
+    )
+    verdict = "CLOSE" if should else "HOLD"
+    print(f"[realized-impact] #{issue} {verdict}: {reason}")
+    return 0 if should else 1
+
+
 def main(argv: list[str]) -> int:
     evolution_dir = _evolution_dir()
     ledger_file = evolution_dir / "realized" / "ledger.jsonl"
@@ -507,37 +542,7 @@ def main(argv: list[str]) -> int:
     # issue to be marked resolved. Prints ``CLOSE`` or ``HOLD`` + the reason
     # and exits 0 when the issue may close, 1 when it must stay open.
     if args and args[0] == "check-close":
-        try:
-            issue = int(args[1])
-            today = args[2] if len(args) > 2 else None
-        except (IndexError, ValueError):
-            print(
-                "usage: evolution_realized_impact.py check-close <issue> [<YYYY-MM-DD>]",
-                file=sys.stderr,
-            )
-            return 2
-        if not today:
-            from datetime import datetime, timezone
-
-            today = datetime.now(UTC).date().isoformat()
-        # Optional --current-rate <rate>: current per-session failure rate for the
-        # rate-normalization override (#1324). Enables re-checking a "regressed"
-        # verdict against the stored baseline rate instead of raw counts.
-        current_rate = None
-        if "--current-rate" in args:
-            i = args.index("--current-rate")
-            if i + 1 < len(args):
-                try:
-                    current_rate = float(args[i + 1])
-                except ValueError:
-                    current_rate = None
-        records = load_ledger(ledger_file)
-        should, reason = should_close_issue(
-            records, issue, today, current_failure_rate=current_rate
-        )
-        verdict = "CLOSE" if should else "HOLD"
-        print(f"[realized-impact] #{issue} {verdict}: {reason}")
-        return 0 if should else 1
+        return _check_close(args, ledger_file)
 
     last = 30
     if "--last" in args:

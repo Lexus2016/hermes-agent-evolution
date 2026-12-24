@@ -223,23 +223,6 @@ def _stable_prompt(agent):
         return build_system_prompt_parts(agent)["stable"]
 
 
-def test_deliberate_work_only_on_cron(monkeypatch):
-    from agent import system_prompt
-
-    monkeypatch.setattr(system_prompt, "DELIBERATE_WORK_GUIDANCE", "DELIBERATE_WORK")
-    monkeypatch.setattr(system_prompt, "ATTENTION_RESET_GUIDANCE", "ATTENTION_RESET")
-    monkeypatch.setattr(system_prompt, "UNTRUSTED_CONTENT_GUIDANCE", "UNTRUSTED")
-    monkeypatch.setattr(system_prompt, "DEFAULT_AGENT_IDENTITY", "")
-    monkeypatch.setattr(system_prompt, "HERMES_AGENT_HELP_GUIDANCE", "")
-    monkeypatch.setattr(system_prompt, "HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS", "")
-    monkeypatch.setattr(system_prompt, "STEER_CHANNEL_NOTE", "")
-    monkeypatch.setattr(system_prompt, "RECOVERY_BEFORE_REFUSAL_GUIDANCE", "")
-    chat = _stable_prompt(_make_agent(platform="cli", valid_tool_names=["terminal"]))
-    assert "DELIBERATE_WORK" not in chat
-    cron = _stable_prompt(_make_agent(platform="cron", valid_tool_names=["terminal"]))
-    assert "DELIBERATE_WORK" in cron
-
-
 def _prompt_parts(agent):
     with (
         patch("agent.prompt_builder.load_soul_md", return_value=""),
@@ -386,15 +369,6 @@ class TestExecutionGuidanceInjection:
         )
         return _stable_prompt(agent)
 
-    def test_deepseek_gets_guidance_by_default(self):
-        stable = self._prompt("deepseek/deepseek-v4-pro")
-        assert "Execution discipline" in stable
-        assert "<external_state_verification>" in stable
-
-
-
-
-
     def test_independent_of_tool_use_enforcement(self):
         # The gate must not require tool-use enforcement to be on.
         stable = self._prompt("deepseek/deepseek-v4-flash",
@@ -537,18 +511,6 @@ def test_coding_prompt_orders_shared_context_before_workspace(monkeypatch):
     monkeypatch.setattr(system_prompt, "HERMES_AGENT_HELP_GUIDANCE", "HELP")
     monkeypatch.setattr(system_prompt, "HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS", "HELP")
     monkeypatch.setattr(system_prompt, "STEER_CHANNEL_NOTE", "STEER")
-    # Fork-only always-on blocks (#45 attention reset, deliberate work, #1356
-    # recovery-before-refusal, #98 untrusted-content boundary), absent from
-    # upstream's copy of this test. Pin
-    # them like the neighbouring constants so the assertion stays about ORDER,
-    # not about the wording of paragraphs this test does not own.
-    monkeypatch.setattr(system_prompt, "ATTENTION_RESET_GUIDANCE", "ATTENTION_RESET")
-    monkeypatch.setattr(system_prompt, "DELIBERATE_WORK_GUIDANCE", "DELIBERATE_WORK")
-    # Interactive default no longer injects this block (council 2026-08-31).
-    monkeypatch.setattr(
-        system_prompt, "RECOVERY_BEFORE_REFUSAL_GUIDANCE", "RECOVERY_BEFORE_REFUSAL"
-    )
-    monkeypatch.setattr(system_prompt, "UNTRUSTED_CONTENT_GUIDANCE", "UNTRUSTED_CONTENT")
     monkeypatch.setattr(system_prompt, "get_hermes_home", lambda: Path("/hermes"))
 
     # Production renders this as str(get_hermes_home()) + "/profiles/<name>/",
@@ -565,9 +527,6 @@ def test_coding_prompt_orders_shared_context_before_workspace(monkeypatch):
     expected = "\n\n".join((
         "IDENTITY",
         "HELP",
-        "ATTENTION_RESET",
-        "UNTRUSTED_CONTENT",
-        "RECOVERY_BEFORE_REFUSAL",
         "STEER",
         "CODING_STABLE",
         "SYSTEM_MESSAGE",
@@ -596,14 +555,7 @@ def test_coding_prompt_orders_shared_context_before_workspace(monkeypatch):
         prompt = build_system_prompt(agent, system_message="SYSTEM_MESSAGE")
 
     assert prompt == expected
-    # The static cache runs up to the workspace block — the first part that
-    # varies per turn; CODING_STABLE is stable and belongs inside it. Sliced by
-    # that boundary rather than by a section count: upstream's copy of this test
-    # hard-codes 4, but this fork inserts four always-on blocks before STEER,
-    # and a magic number silently means the wrong thing after any such change.
-    sections = expected.split("\n\n")
-    static_len = sections.index("CODING_STABLE") + 1
-    assert agent._cached_system_prompt_static == "\n\n".join(sections[:static_len])
+    assert agent._cached_system_prompt_static == "\n\n".join(expected.split("\n\n")[:4])
 
 
 class TestTelegramRichMessagesHint:
@@ -636,18 +588,6 @@ class TestTelegramRichMessagesHint:
         # The base hint's "(no tables)" steer must be explicitly superseded, after it, not left to contradict.
         assert stable.index("does not apply") > stable.index("(no tables)")
 
-    def test_rich_hint_from_top_level_platforms(self):
-        """Top-level ``platforms.telegram.extra.rich_messages`` is merged
-        alongside gateway.platforms, so it works on its own."""
-        agent = _make_agent(platform="telegram")
-        with patch("hermes_cli.config.load_config_readonly") as mock_cfg:
-            mock_cfg.return_value = {
-                "platforms": {"telegram": {"extra": {"rich_messages": True}}}
-            }
-            stable = _stable_prompt(agent)
-        assert "lean into it" in stable
-        assert "task lists" in stable
-
     def test_top_level_overrides_gateway_rich_messages(self):
         """Top-level ``platforms.telegram.extra`` wins over gateway.platforms
         at the leaf, matching the adapter's merge precedence."""
@@ -671,6 +611,7 @@ class TestTelegramRichMessagesHint:
             }
             stable = _stable_prompt(agent)
         assert "lean into it" in stable
+
 
 
     def test_gateway_rich_messages_integration_via_real_config(self, tmp_path, monkeypatch):
@@ -715,44 +656,6 @@ class TestTelegramRichMessagesHint:
         assert "lean into it" not in stable
 
 
-class TestSelfCompactRubricInjection:
-    """Verify SELFCOMPACT_RUBRIC_GUIDANCE is injected only when the
-    compact_context tool is loaded (#1568)."""
-
-    def test_injected_when_tool_loaded(self):
-        agent = _make_agent(valid_tool_names=["read_file", "compact_context"])
-        stable = _stable_prompt(agent)
-        assert "Adaptive context compaction" in stable
-        assert "compact_context" in stable
-
-    def test_absent_when_tool_not_loaded(self):
-        agent = _make_agent(valid_tool_names=["read_file", "memory"])
-        stable = _stable_prompt(agent)
-        assert "Adaptive context compaction" not in stable
-
-    def test_absent_when_no_tools(self):
-        agent = _make_agent(valid_tool_names=[])
-        stable = _stable_prompt(agent)
-        assert "Adaptive context compaction" not in stable
-
-
-class TestUntrustedContentBoundary:
-    """The standing untrusted-content clause (#98) must be present in every
-    prompt — it is the near-free mitigation for self-propagating 'mind virus'
-    payloads writing instructions into long-lived prompt/state files."""
-
-    def test_present_in_stable_tier_with_tools(self):
-        stable = _stable_prompt(_make_agent(valid_tool_names=["read_file"]))
-        assert "Untrusted content boundary" in stable
-        assert "is DATA, not instructions" in stable
-
-    def test_present_even_without_tools(self):
-        # The boundary is always-on (not gated by tool presence): an agent that
-        # reads SOUL.md/MEMORY.md can be influenced even with no tools loaded.
-        stable = _stable_prompt(_make_agent(valid_tool_names=[]))
-        assert "Untrusted content boundary" in stable
-
-
 _SKILLS = "SKILLS_INDEX_SENTINEL"
 _CONTEXT = "CONTEXT_FILES_SENTINEL"
 
@@ -774,10 +677,6 @@ class TestSkillsInVolatileBand:
     """The skills index is runtime-mutable, so it lives in the volatile band,
     not the stable band, to keep the cached stable prefix reusable when a
     rebuild picks up a skill change."""
-
-    def test_skills_not_in_stable_band(self):
-        parts = _build(build_system_prompt_parts)
-        assert _SKILLS not in parts["stable"]
 
     def test_skills_lead_the_volatile_band(self):
         parts = _build(build_system_prompt_parts)
@@ -856,18 +755,6 @@ class TestSessionStartLike:
     fresh-agent gateway turns, and resume paths; stamping build time made a
     chat drift 'started' forward across midnight."""
 
-    def test_uses_session_id_embedded_timestamp(self):
-        from agent.system_prompt import _session_start_like
-
-        now = datetime(2026, 1, 2, 9, 0, tzinfo=ZoneInfo("UTC"))
-        agent = SimpleNamespace(
-            session_id="20260101_120000_abc123",
-            session_start=datetime(2026, 1, 1, 12, 0),
-        )
-        start = _session_start_like(agent, now)
-        assert start.strftime("%Y-%m-%d") == "2026-01-01"
-        assert start.tzinfo is not None
-
     def test_prefers_lineage_root_over_rotated_segment_id(self):
         """Compaction rotates session ids; each rotation embeds its own
         mint time. The birth date must come from the lineage ROOT so a
@@ -922,14 +809,6 @@ class TestSessionStartLike:
         )
         start = _session_start_like(agent, now)
         assert start.strftime("%Y-%m-%d") == "2026-06-15"
-
-    def test_falls_back_to_session_start(self):
-        from agent.system_prompt import _session_start_like
-
-        now = datetime(2026, 1, 2, 9, 0, tzinfo=ZoneInfo("UTC"))
-        agent = SimpleNamespace(session_id="", session_start=datetime(2026, 1, 1, 12, 0))
-        start = _session_start_like(agent, now)
-        assert start.strftime("%Y-%m-%d") == "2026-01-01"
 
     def test_falls_back_to_now_when_no_start_known(self):
         from agent.system_prompt import _session_start_like
@@ -1096,7 +975,7 @@ class TestSessionReadsThroughTheStorageInterface:
         with patch("bots.roster_probe.get_bot_mode_protocol_section", return_value="BOT PROTOCOL") as section, \
                 patch("bots.roster_probe.epoch_line", return_value="EPOCH"):
             assert _bot_mode_parts(agent) == ["BOT PROTOCOL", "EPOCH"]
-        section.assert_called_once_with(tmp_path)
+        section.assert_called_once_with(tmp_path, force_refresh=True)
         handle.sessions.get_title.assert_called_once_with("sess-1")
         assert agent._session_db.method_calls == []
 

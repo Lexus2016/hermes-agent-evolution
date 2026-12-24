@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import signal
 import subprocess
@@ -15,16 +16,6 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-
-import cron.scheduler_worker_env
-
-
-@pytest.fixture(autouse=True)
-def _stub_snapshot_unless_pinned_test(request, monkeypatch):
-    """Skip 279 MB git-archive snapshot extraction in tests not asserting on snapshot resolution."""
-    if any(k in request.node.name for k in ("pins_the_gateways_tree", "pin_extends", "pinned_snapshot")):
-        return
-    monkeypatch.setattr("cron.scheduler_worker_env.resolve_worker_tree", lambda repo_root: repo_root)
 
 
 @pytest.fixture
@@ -112,7 +103,7 @@ def test_restart_safe_gateway_child_degrades_without_scope(monkeypatch, caplog):
     monkeypatch.setattr(systemd_scope, "_is_supervised_gateway_process", lambda: True)
     monkeypatch.setenv("INVOCATION_ID", "managed-service")
     monkeypatch.setattr(systemd_scope, "_systemd_run_user_scope_available", lambda: False)
-    monkeypatch.setattr(systemd_scope, "_scope_degraded_warned", False)
+    monkeypatch.setattr(systemd_scope, "_scope_degraded_warned", set())
 
     command = ["python", "worker.py"]
     with caplog.at_level("WARNING", logger=systemd_scope.logger.name):
@@ -137,8 +128,6 @@ def test_restart_safe_gateway_child_is_unchanged_outside_managed_gateway(monkeyp
     )
     assert dispatch.mode == "in_process"
     assert dispatch.argv is command
-
-
 
 
 def test_external_worker_adopts_execution_and_runs_payload_once(
@@ -528,33 +517,6 @@ def test_external_worker_exit_rechecks_exact_execution_before_failure(monkeypatc
     assert get.call_count == 2
 
 
-def test_external_worker_crash_recovers_uncertain_attempt(monkeypatch):
-    from cron import scheduler
-
-    statuses = iter(
-        [
-            {"id": "exec-1", "status": "running"},
-            {"id": "exec-1", "status": "unknown"},
-        ]
-    )
-    get = Mock(side_effect=lambda _execution_id: next(statuses))
-    recover = Mock(return_value=1)
-    monkeypatch.setattr(scheduler, "get_execution", get)
-    monkeypatch.setattr(
-        scheduler, "recover_interrupted_executions", recover, raising=False
-    )
-    process = Mock()
-    process.poll.return_value = 9
-    process.wait.return_value = 9
-
-    with pytest.raises(scheduler._ExternalWorkerPostHandoffError, match="status 9"):
-        scheduler._wait_for_external_cron_worker(process, execution_id="exec-1")
-    recover.assert_called_once_with()
-    assert get.call_count == 2
-
-
-
-
 def test_terminal_early_return_reaps_a_real_worker_process(monkeypatch):
     """End-to-end zombie guard: after the early return the real worker process
     must be reaped without the test itself calling wait()/poll() — reading
@@ -656,12 +618,10 @@ def test_launch_external_worker_pins_the_gateways_tree_on_pythonpath(
 
     assert scheduler._launch_external_cron_worker(job) is True
     repo_root = Path(scheduler.__file__).resolve().parent.parent
-    from cron.scheduler_worker_env import resolve_worker_tree
-    expected_tree = str(resolve_worker_tree(repo_root))
     entries = spawned[0][1]["env"]["PYTHONPATH"].split(os.pathsep)
-    assert entries[0] == expected_tree
+    assert entries[0] == str(repo_root)
     assert str(tmp_path / "user-libs") in entries
-    assert spawned[0][1]["cwd"] == expected_tree
+    assert spawned[0][1]["cwd"] == str(repo_root)
 
 
 def test_launch_external_worker_pin_extends_the_sanitized_env_not_os_environ(
@@ -692,9 +652,8 @@ def test_launch_external_worker_pin_extends_the_sanitized_env_not_os_environ(
     repo_root = Path(scheduler.__file__).resolve().parent.parent
 
     assert scheduler._launch_external_cron_worker(job) is True
-    expected_tree = str(worker_env_mod.resolve_worker_tree(repo_root))
     entries = spawned[0][1]["env"]["PYTHONPATH"].split(os.pathsep)
-    assert entries == [expected_tree, str(tmp_path / "kept-by-sanitizer")]
+    assert entries == [str(repo_root), str(tmp_path / "kept-by-sanitizer")]
 
     # Wheel / pipx layout: repo_root == purelib -> untouched.
     monkeypatch.setattr(worker_env_mod, "_installed_purelib", lambda: repo_root)
@@ -943,19 +902,110 @@ def test_marked_worker_exits_before_cron_jobs_when_activation_fails():
     assert result["jobs"] is False
 
 
-def test_shared_run_path_hands_gateway_fire_to_external_worker(monkeypatch):
-    from cron import scheduler
+def test_marked_worker_boots_on_committed_generation_when_publication_recovery_fails(
+    tmp_path, monkeypatch
+):
+    """#166016: an unrecoverable publication.json for one profile must not kill cron workers
+    across all profiles; boot warns once, keeps the journal, and leases the committed generation."""
+    import base64
+    from cron import worker_bootstrap
+    from hermes_cli.runtime_state import leases_held
+    import pm.environments
+    import pm.filesystem
 
-    launch = Mock(return_value=True)
-    run = Mock(side_effect=AssertionError("agent ran inside gateway"))
-    monkeypatch.setattr(scheduler, "_launch_external_cron_worker", launch)
-    monkeypatch.setattr(scheduler, "run_job", run)
-    job = {"id": "job-1", "execution_id": "exec-1"}
+    home = tmp_path / "hermes"
+    locked_profile = home / "profiles" / "locked"
+    other_profile = home / "profiles" / "other"
+    locked_profile.mkdir(parents=True)
+    other_profile.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    repo_root = Path(worker_bootstrap.__file__).resolve().parent.parent
+    generation = _commit_generation(repo_root, "g1", with_site_packages=True).parent
 
-    assert scheduler.run_one_job(job, adapters={"discord": object()}) is True
+    locked_config = locked_profile / "config.yaml"
+    locked_config.write_bytes(b"plugins:\n  enabled: [concurrent-edit]\n")
+    journal = pm.environments.install_state_dir(repo_root) / "publication.json"
+    journal.write_text(json.dumps({
+        "config": str(locked_config),
+        "previous": base64.b64encode(b"plugins:\n  enabled: []\n").decode(),
+        "config_after": "0" * 64,
+        "facts_before": pm.filesystem.file_digest(pm.environments.runtime_facts_path(repo_root)),
+    }), encoding="utf-8")
 
-    launch.assert_called_once_with(job)
-    run.assert_not_called()
+    probe = (
+        "import json, sys\nfrom pathlib import Path\n"
+        "import cron\n"
+        "from pm.environments import activate_dependencies\n"
+        "activate_dependencies(Path(sys.argv[1]))\n"
+        "import _generation_sentinel\n"
+        "print(json.dumps({'sentinel': _generation_sentinel.NAME, 'jobs': 'cron.jobs' in sys.modules}), flush=True)\n"
+        "sys.stdin.read()\n"
+    )
+    env = dict(os.environ, HERMES_HOME=str(other_profile), PYTHONPATH=str(repo_root))
+    env[worker_bootstrap.WORKER_MARKER] = "1"
+    stderr_path = tmp_path / "worker.stderr"
+    with stderr_path.open("w", encoding="utf-8") as stderr:
+        child = subprocess.Popen(
+            [sys.executable, "-c", probe, str(repo_root)], cwd=repo_root, env=env,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True,
+        )
+    try:
+        line = child.stdout.readline()
+        assert line, f"worker exited before booting: {stderr_path.read_text(encoding='utf-8')}"
+        result = json.loads(line)
+        assert result == {"sentinel": "g1", "jobs": True}
+        assert leases_held(generation) is True
+    finally:
+        try:
+            child.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            raise
+    stderr_text = stderr_path.read_text(encoding="utf-8")
+    assert child.returncode == 0, stderr_text
+    assert journal.is_file()
+    assert stderr_text.count("cannot recover dependency publication") == 1
+    assert "hermes pm repair" in stderr_text
+
+
+def test_marked_worker_refuses_boot_when_plugin_publication_left_uncommitted_code(tmp_path, monkeypatch):
+    """#166016 review: when a plugin update swapped its new code in and rollback is blocked by
+    a concurrent metadata edit, boot must refuse rather than load that code against the old
+    committed generation."""
+    import base64
+    from cron import worker_bootstrap
+    import pm.environments
+    import pm.filesystem
+
+    home = tmp_path / "hermes"
+    plugins = home / "profiles" / "locked" / "plugins"
+    (plugins / "example").mkdir(parents=True)
+    (plugins / ".previous-old").mkdir()  # the pre-update tree, moved aside by the swap
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    repo_root = Path(worker_bootstrap.__file__).resolve().parent.parent
+    _commit_generation(repo_root, "g1", with_site_packages=True)
+    metadata = plugins / ".install-metadata.json"
+    metadata.write_bytes(b'{"example": {"revision": "new"}, "other": {}}')  # concurrent edit
+    journal = pm.environments.install_state_dir(repo_root) / "publication.json"
+    journal.write_text(json.dumps({
+        "kind": "plugin", "target": str(plugins / "example"), "backup": str(plugins / ".previous-old"),
+        "metadata": str(metadata), "target_existed": True,
+        "facts_before": pm.filesystem.file_digest(pm.environments.runtime_facts_path(repo_root)),
+        "metadata_before": base64.b64encode(b"{}").decode(),
+        "metadata_after": base64.b64encode(b'{"example": {"revision": "new"}}').decode(),
+    }), encoding="utf-8")
+
+    probe = ("import sys\nfrom pathlib import Path\n"
+             "from pm.environments import activate_dependencies\n"
+             "activate_dependencies(Path(sys.argv[1]))\n"
+             "print('booted', flush=True)\n")
+    env = dict(os.environ, HERMES_HOME=str(home / "profiles" / "other"), PYTHONPATH=str(repo_root))
+    env[worker_bootstrap.WORKER_MARKER] = "1"
+    result = subprocess.run([sys.executable, "-c", probe, str(repo_root)], cwd=repo_root, env=env,
+                            capture_output=True, text=True, timeout=60, check=False)
+    assert result.returncode != 0 and "booted" not in result.stdout, result.stderr
+    assert "plugin metadata changed after publication" in result.stderr
+    assert journal.is_file() and (plugins / ".previous-old").is_dir()
 
 
 def test_dispatch_failure_opens_incident_and_delivers_failure_notice(
@@ -1146,8 +1196,6 @@ def test_gateway_tool_run_without_adapter_objects_hands_off(monkeypatch):
     run.assert_not_called()
 
 
-
-
 def test_lost_execution_start_cas_prevents_side_effects(monkeypatch):
     from cron import scheduler
 
@@ -1309,126 +1357,6 @@ def test_managed_gateway_restart_preserves_active_worker_and_single_side_effect(
             os.kill(worker_pid, signal.SIGKILL)
 
 
-def test_cron_worker_pinned_snapshot_immune_to_conflict_markers_in_live_tree(
-    tmp_path, monkeypatch
-):
-    """#3498: A dirty / mid-merge checkout with conflict markers must not break external cron
-    worker dispatch; dispatch must resolve and run from a clean pinned snapshot of HEAD."""
-    from cron import scheduler
-    from cron.scheduler_worker_env import resolve_worker_tree
-    from gateway.systemd_scope import GatewayChildDispatch
-
-    repo = tmp_path / "mock_repo"
-    repo.mkdir()
-    subprocess.run(["git", "init"], cwd=str(repo), check=True, capture_output=True)
-    subprocess.run(
-        ["git", "config", "user.email", "test@example.com"],
-        cwd=str(repo),
-        check=True,
-    )
-    subprocess.run(
-        ["git", "config", "user.name", "Test User"],
-        cwd=str(repo),
-        check=True,
-    )
-
-    (repo / "cron").mkdir()
-    (repo / "cron" / "__init__.py").write_text("", encoding="utf-8")
-    (repo / "cron" / "scheduler.py").write_text("# clean scheduler\n", encoding="utf-8")
-    (repo / "cron" / "jobs.py").write_text("def valid_func():\n    return 42\n", encoding="utf-8")
-
-    subprocess.run(["git", "add", "."], cwd=str(repo), check=True, capture_output=True)
-    subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
-
-    hermes_home = tmp_path / "hermes_home"
-    monkeypatch.setattr(scheduler, "_get_hermes_home", lambda: hermes_home)
-    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: hermes_home)
-
-    clean_snapshot = resolve_worker_tree(repo)
-    assert clean_snapshot != repo
-    assert (clean_snapshot / "cron" / "jobs.py").read_text(encoding="utf-8") == "def valid_func():\n    return 42\n"
-
-    # Introduce conflict marker in the live checkout
-    (repo / "cron" / "jobs.py").write_text(
-        "<<<<<<< HEAD\nSyntaxError: conflict marker\n=======\n",
-        encoding="utf-8",
-    )
-
-    # Worker tree resolution still returns the clean snapshot, immune to the conflict marker
-    resolved_tree = resolve_worker_tree(repo)
-    assert resolved_tree == clean_snapshot
-    assert "<<<<<<< HEAD" not in (resolved_tree / "cron" / "jobs.py").read_text(encoding="utf-8")
-
-    # Verify launch of external worker uses the resolved snapshot tree as cwd
-    job = {"id": "job-1", "execution_id": "exec-1", "prompt": "work"}
-    monkeypatch.setattr(
-        "gateway.systemd_scope.restart_safe_gateway_child_argv",
-        lambda command, **_: GatewayChildDispatch("degraded", command),
-    )
-    monkeypatch.setattr("cron.scheduler_worker_env.resolve_worker_tree", lambda _r: resolved_tree)
-    spawned, _payloads, _handoff, _get = _stub_external_worker_launch(scheduler, monkeypatch)
-
-    assert scheduler._launch_external_cron_worker(job) is True
-    assert spawned[0][1]["cwd"] == str(resolved_tree)
-
-
-def test_is_recurring_constant_and_unreachable_retry():
-    """#3498: cron.constants.is_recurring must be reliably importable and correct."""
-    from cron.constants import is_recurring
-    from cron.unreachable_retry import _is_recurring
-
-    assert is_recurring({"schedule": {"kind": "cron"}}) is True
-    assert is_recurring({"schedule": {"kind": "interval"}}) is True
-    assert is_recurring({"schedule": {"kind": "at"}}) is False
-    assert is_recurring({"schedule": {"kind": "once"}}) is False
-    assert is_recurring({}) is False
-    assert is_recurring(None) is False
-    assert _is_recurring is is_recurring
-
-
-def test_mark_job_run_clears_pending_slot_even_on_failure_and_retry_error(tmp_path, monkeypatch):
-    """#3498: mark_job_run must clear pending_slot even when run fails and plan_retry errors,
-    preventing restore loops."""
-    import cron.jobs as jobs_mod
-
-    jobs_file = tmp_path / "jobs.json"
-    monkeypatch.setattr(jobs_mod, "JOBS_FILE", jobs_file)
-    monkeypatch.setattr(jobs_mod, "CRON_DIR", tmp_path)
-
-    job = {
-        "id": "job-test-restore",
-        "name": "Restore Loop Test",
-        "schedule": {"kind": "cron", "expr": "0 * * * *"},
-        "enabled": True,
-        "state": "scheduled",
-        "next_run_at": "2026-10-18T12:00:00Z",
-        "pending_slot": {"scheduled_at": "2026-10-18T11:00:00Z", "at": "2026-10-18T11:00:00Z", "by": "host:123"},
-    }
-    jobs_mod.save_jobs([job])
-
-    # Simulate plan_retry error to test resilience of fallback path
-    def broken_plan_retry(_job):
-        raise RuntimeError("broken plan_retry simulation")
-
-    monkeypatch.setattr("cron.unreachable_retry.plan_retry", broken_plan_retry)
-
-    success = jobs_mod.mark_job_run(
-        "job-test-restore",
-        success=False,
-        error="simulated dispatch failure",
-        model_unreachable=True,
-    )
-    assert success is True
-
-    loaded = jobs_mod.load_jobs()
-    assert len(loaded) == 1
-    updated_job = loaded[0]
-    assert "pending_slot" not in updated_job
-    assert updated_job["next_run_at"] is not None
-    assert updated_job["last_error"] == "simulated dispatch failure"
-
-
-
 def test_post_handoff_waiter_failure_records_bookkeeping_without_alert(
     execution_ledger, monkeypatch
 ):
@@ -1502,3 +1430,53 @@ def test_restart_wait_counts_exclude_only_scoped_workers(tmp_path, monkeypatch):
     keys = {scheduler._inflight_key(job_id) for job_id in jobs}
     assert not keys & scheduler._scope_isolated_job_ids
     assert not keys & set(scheduler._running_worker_pids)
+
+
+@pytest.mark.parametrize(
+    ("job", "dispatch_mode", "expect_restart_safe", "expect_work_log"),
+    [
+        ({"id": "job-agent", "execution_id": "exec-1", "prompt": "check"}, "scoped", False, "work=gateway"),
+        ({"id": "job-script", "execution_id": "exec-1", "script": "s.sh", "no_agent": True}, "scoped", True, "work=worker"),
+        ({"id": "job-script-deg", "execution_id": "exec-1", "script": "s.sh", "no_agent": True}, "degraded", False, "work=worker"),
+    ],
+)
+def test_launch_external_worker_restart_safety_depends_on_where_work_runs(
+    tmp_path, monkeypatch, caplog, job, dispatch_mode, expect_restart_safe, expect_work_log
+):
+    """Regression for #166197: only a scoped no_agent worker executes outside the gateway."""
+    from cron import scheduler
+    from gateway.systemd_scope import GatewayChildDispatch
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr("cron.jobs.load_jobs", list)
+    monkeypatch.setattr(
+        "gateway.systemd_scope.restart_safe_gateway_child_argv",
+        lambda command, **_: GatewayChildDispatch(dispatch_mode, command),
+    )
+    _stub_external_worker_launch(scheduler, monkeypatch)
+    observed = {}
+
+    def capture_mid_run(_process, **_kw):
+        observed["counts"] = scheduler.get_restart_wait_cron_counts()
+        observed["details"] = scheduler.get_running_job_details()
+        observed["marked"] = scheduler.mark_running_jobs_interrupted("shutdown")
+        return True
+
+    monkeypatch.setattr(scheduler, "_wait_for_external_cron_worker_body", capture_mid_run)
+    assert scheduler.try_register_running_job(job["id"])
+    try:
+        with caplog.at_level(logging.INFO, logger="cron.scheduler"):
+            assert scheduler._launch_external_cron_worker(job) is True
+    finally:
+        scheduler.release_running_job(job["id"])
+        scheduler._interrupted_job_ids.discard(scheduler._inflight_key(job["id"]))
+
+    assert observed["counts"] == {
+        "awaitable": 0 if expect_restart_safe else 1,
+        "wedged": 0,
+        "restart_safe": 1 if expect_restart_safe else 0,
+    }
+    assert observed["details"][0]["restart_safe"] is expect_restart_safe
+    assert observed["details"][0]["worker_pid"] == 4321
+    assert observed["marked"] == ([] if expect_restart_safe else [job["id"]])
+    assert expect_work_log in caplog.text

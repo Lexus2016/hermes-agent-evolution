@@ -175,7 +175,6 @@ def test_native_http_grants_are_single_use_and_bound_to_daemon(tmp_path):
                       'replay_restart_purpose_origin_profile': 'rejected'}))
 
 
-@pytest.mark.platforms("linux")
 @pytest.mark.asyncio
 async def test_native_http_preserves_gated_auth_and_actual_socket_boundary(tmp_path):
     import socket

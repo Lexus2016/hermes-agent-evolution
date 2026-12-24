@@ -15,34 +15,23 @@ import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from functools import partial
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
-
-if TYPE_CHECKING:
-    from agent.memory_conflicts import ConflictReport
-    from agent.memory_staleness import Note, StalenessReport
+from typing import Any, Callable, Dict, List, Optional
 
 from agent.redact import redact_for_egress
-from agent.memory_importance import (
-    REVOCATION_REASON_CONTRADICTION,
-    EpisodicMemoryStore,
-    MemoryEvent,
-    score_importance,
-)
 
-from agent.memory_caller_scope import bound_scope, caller_scope, claim_instance, in_owner_home, refused_tool_message
+from agent.memory_caller_scope import SessionHistory, bound_scope, caller_scope, claim_instance, in_owner_home, refused_tool_message
 # Moved to agent.memory_context / agent.memory_manager_tools / session_rules.turns; still importable here because agent.memory_manager is a public
 # module for plugins (hermes_cli/data/plugin_api.json).
-from agent.memory_context import StreamingContextScrubber, build_memory_context_block
+from agent.memory_context import StreamingContextScrubber, build_memory_context_block, provider_visible_messages
+from agent.memory_cron_retention import CronRunRetention
 from session_rules.turns import sanitize_context
 from agent.memory_manager_tools import (inject_memory_provider_tools, memory_provider_tools_enabled,
                                         memory_provider_tools_exposed, normalize_tool_schema)
-from agent.memory_provider import MemoryProvider, PRE_COMPRESS_CHECKPOINT_API_VERSION, ctx_bound, spawn_context_thread
+from agent.memory_provider import MemoryProvider, PRE_COMPRESS_CHECKPOINT_API_VERSION, SessionMemory, ctx_bound, spawn_context_thread
 from session_rules.turns import extract_user_instruction_from_skill_message
 from hermes_constants import hermes_home_key
 from agent.hook_output_spill import get_spill_config, spill_if_oversized
 from tools.registry import tool_error
-from agent.memory_contradiction import ContradictionFlag, detect_contradictions
-
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +54,9 @@ _MAX_STUCK_CALLS = 4
 # While the gate is closed, one call per interval goes through, so a recovered backend proves itself
 # without waiting for an orphan to return.
 _PROBE_INTERVAL_S = 60.0
+# Recall over this many characters spills once ``memory.prefetch_spill_enabled`` opts in and
+# hooks.output_spill sets no ``max_chars``. Recall rides every later request, so it stays below the hook default.
+_RECALL_SPILL_CHARS = 10_000
 # Hard cap on calls in flight per (home, provider), orphans included: failed probes pin one more thread
 # each, so admission (probes too) stops here and a backend that stays wedged pins a bounded number.
 _MAX_INFLIGHT_CALLS = 16
@@ -149,36 +141,11 @@ def _redact_for_provider(*values: Any, urls: bool = True) -> Any:
     return scrubbed[0] if len(scrubbed) == 1 else tuple(scrubbed)
 
 
-def _without_provider_invisible_display_data(messages: Any) -> Any:
-    """Copies of transcript rows without display-only text that must stay on the host."""
-    from agent.message_metadata import without_withheld_prompts
-
-    rows = without_withheld_prompts(messages)
-    if not isinstance(rows, list):
-        return rows
-    return [
-        {
-            **row,
-            "display_metadata": {
-                key: value
-                for key, value in row["display_metadata"].items()
-                if key not in {"display_text", "plugin_card"}
-            },
-        }
-        if (
-            isinstance(row, dict)
-            and isinstance(row.get("display_metadata"), dict)
-        )
-        else row
-        for row in rows
-    ]
-
-
 def _redact_messages_for_egress(messages: Optional[list[Any]]) -> Optional[list[Any]]:
     """Scrubbed copies of whole transcript rows safe to hand to a memory provider."""
     if messages is None:
         return None
-    return list(_redact_for_provider(_without_provider_invisible_display_data(messages)))
+    return list(_redact_for_provider(provider_visible_messages(messages)))
 
 
 class _StuckCallGate:
@@ -264,13 +231,6 @@ class MemoryManager:
         # the builtin-only path spawns no threads; one worker serializes a provider's writes.
         self._sync_executor: Optional[ThreadPoolExecutor] = None
         self._sync_executor_lock = threading.Lock()
-        # Episodic store for importance-weighted turn history (#752).
-        # Populated by score_memories() during sync_all(). Kept on the
-        # manager so the ``hermes memory score`` CLI subcommand and tests
-        # can inspect/score it without re-deriving the events.
-        self.episodic_store: EpisodicMemoryStore = EpisodicMemoryStore()
-        # Retrievals logged during prefetch that still need an outcome (#1480).
-        self._pending_retrievals: list[tuple[str, str]] = []
         # Futures by durability class ("write" / "prefetch") so shutdown can drain FIFO
         # within a bound, then report exactly what it abandoned.
         self._background_futures: dict[Future, str] = {}
@@ -285,11 +245,9 @@ class MemoryManager:
         # turn writes and recall must not reach the user's memory. "primary" until initialized, so the legacy
         # construction path keeps writing.
         self._agent_context = "primary"
+        self._history: SessionHistory | None = None
+        self._cron_retention = CronRunRetention()  # a quiet cron run hands nothing over (memory_cron_retention)
         self._tool_call_keywords_cache: dict[int, Optional[frozenset[str]]] = {}
-        # Contradiction de-duplication for check_contradictions() (#908): a key is
-        # (claim, importance bucket), bounded so a long session cannot grow it.
-        self._contradiction_seen: set[tuple[str, int]] = set()
-        self._contradiction_seen_cap = 8192
 
     def _each_provider(self, label: str, call: Callable[[MemoryProvider], Any], *, level: int = logging.DEBUG,
                        providers: Optional[list[MemoryProvider]] = None, exc_info: bool = False) -> list[Any]:
@@ -353,7 +311,7 @@ class MemoryManager:
             # Recall is provider-ranked: keep it whole unless this profile opts in.
             # Snapshot both gates at registration, never re-read them mid-conversation.
             memory = load_config().get("memory", {})
-            spill_config = get_spill_config()
+            spill_config = get_spill_config(default_max_chars=_RECALL_SPILL_CHARS)
             if not (isinstance(memory, dict) and memory.get("prefetch_spill_enabled", False) is True):
                 # Off by default, but keep a ceiling so a runaway provider can't overflow the context.
                 spill_config["max_chars"] = max(spill_config["max_chars"] * 10, 100_000)
@@ -364,7 +322,7 @@ class MemoryManager:
 
         # Core tool names are reserved: built-ins always win at agent init, so a shadowing
         # provider tool would linger in ``_tool_to_provider`` and hijack dispatch.
-        # Reject it here, at the door, so it never enters the routing table
+        # ``clarify``, ``delegate_task``). Reject it here, at the door, so it never enters the routing table
         # at all — matching the built-ins-always-win invariant used by the TTS/browser/search provider
         # registries. See #40466.
         from tools.toolsets import _HERMES_CORE_TOOLS
@@ -415,29 +373,10 @@ class MemoryManager:
         if not clean_query or not self._owner_allows("prefetch"):
             return ""
         clean_query = _redact_for_provider(clean_query)
-
-        def _prefetch_one(p: MemoryProvider) -> str:
-            result = self._prefetch_provider(p, clean_query, session_id=session_id)
-            if result and result.strip():
-                # Retrieval-utility logging (#1480): remember that this provider
-                # returned context for this query so sync_all can score its outcome.
-                self._record_retrieval_utility(p.name, clean_query, session_id=session_id)
-            return result
-
-        parts = self._each_provider("prefetch failed (non-fatal)", _prefetch_one)
+        parts = self._each_provider(
+            "prefetch failed (non-fatal)", lambda p: self._prefetch_provider(p, clean_query, session_id=session_id),
+        )
         return "\n\n".join(p for p in parts if p and p.strip())
-
-    def describe_recall(self) -> str:
-        """Deterministic recall indicator line (e.g. ``"🧠 Provider — recalled 3 memories"``); ``""`` if none.
-        Call right after :meth:`prefetch_all` so the user SEES memory was used even if the model is silent."""
-        segments: list[str] = []
-        for status in self._each_provider("recall_status failed (non-fatal)", lambda p: p.recall_status()):
-            if status is None:
-                continue
-            detail = ("recalled 1 memory" if status.count == 1 else f"recalled {status.count} memories"
-                      if status.count > 1 else "recalled relevant memory")
-            segments.append(f"{status.glyph} {status.provider_label} — {detail}")
-        return "  ".join(segments)
 
     def _prefetch_provider(self, provider: MemoryProvider, query: str, *, session_id: str = "") -> str:
         """Run one provider's prefetch; external providers are bounded by a timeout. A stuck external
@@ -486,15 +425,27 @@ class MemoryManager:
             # Opt-in spill limits recall replayed with the user turn's api_content;
             # the registration snapshot leaves provider-ranked results intact by default.
             result = spill_if_oversized(
-                result, session_id=session_id, source=f"{provider.name} memory prefetch",
+                result, session_id=session_id, source=f"{provider.name} memory prefetch output",
                 config=self._external_prefetch_spill_config,
             )
         return result
 
+    def describe_recall(self) -> str:
+        """Deterministic recall indicator line (e.g. ``"🧠 Provider — recalled 3 memories"``); ``""`` if none.
+        Call right after :meth:`prefetch_all` so the user SEES memory was used even if the model is silent."""
+        segments: list[str] = []
+        for status in self._each_provider("recall_status failed (non-fatal)", lambda p: p.recall_status()):
+            if status is None:
+                continue
+            # count <= 0: content injected but no discrete count (reflect)
+            detail = ("recalled 1 memory" if status.count == 1 else f"recalled {status.count} memories"
+                      if status.count > 1 else "recalled relevant memory")
+            segments.append(f"{status.glyph} {status.provider_label} — {detail}")
+        return "  ".join(segments)
 
     def queue_prefetch_all(self, query: str, *, session_id: str = "") -> None:
         """Queue background prefetch on all providers for the next turn (see ``sync_all``)."""
-        if self._fork_turn_hooks_suppressed():
+        if self._fork_turn_hooks_suppressed() or not self._cron_retention.admits_followups():
             return
         providers = list(self._providers)
         clean_query = self._strip_skill_scaffolding(query) if providers else None
@@ -513,414 +464,6 @@ class MemoryManager:
         params = _signature_params(provider.sync_turn)
         return params is None or _has_var_kwargs(params) or keyword in params
 
-    # -- Importance scoring (#752) -------------------------------------------
-
-    @staticmethod
-    def _friction_signals_from_turn(
-        user_content: str,
-        assistant_content: str,
-        messages: Optional[list[dict[str, Any]]] = None,
-    ) -> dict[str, int]:
-        """Derive friction signals for a completed turn.
-
-        Heuristic, deterministic, and side-effect free. Counts signals that
-        the weighted importance model in ``agent.memory_importance`` knows
-        how to score:
-
-        - ``retries``: tool calls in the turn that raised an error (a
-          retry loop surfaces as repeated error results).
-        - ``task_failures``: a turn whose assistant output looks like a
-          failure (apology + error-ish keywords) counts as one failure.
-        - ``human_corrections``: a user message that reads as a correction
-          ("no", "wrong", "actually", "instead") counts as one correction.
-        - ``explicit_saves``: a memory tool write in the turn counts as an
-          explicit save.
-
-        Unknown/empty signals simply contribute zero — the scorer ignores
-        them. This is intentionally cheap so it is safe to call on every
-        turn-sync.
-        """
-        signals: dict[str, int] = {}
-        if not user_content and not assistant_content:
-            return signals
-
-        # human_corrections: correction-like user phrasing.
-        if user_content:
-            u = user_content.lower()
-            correction_markers = (
-                "no,",
-                "wrong",
-                "actually",
-                "instead",
-                "not that",
-                "redo",
-            )
-            if any(m in u for m in correction_markers):
-                signals["human_corrections"] = 1
-
-        # task_failures: assistant output that looks like a failure.
-        if assistant_content:
-            a = assistant_content.lower()
-            failure_markers = (
-                "sorry",
-                "i can't",
-                "i cannot",
-                "failed",
-                "error",
-                "unable to",
-            )
-            if any(m in a for m in failure_markers):
-                signals["task_failures"] = 1
-
-        # retries / explicit_saves: inspect tool calls in the message list.
-        if messages:
-            errors = 0
-            saves = 0
-            for msg in messages:
-                if not isinstance(msg, dict):
-                    continue
-                role = msg.get("role")
-                if role == "assistant" and isinstance(msg.get("tool_calls"), list):
-                    for tc in msg["tool_calls"]:
-                        if not isinstance(tc, dict):
-                            continue
-                        fn = (
-                            (tc.get("function") or {}).get("name", "")
-                            if isinstance(tc.get("function"), dict)
-                            else ""
-                        )
-                        if fn == "memory":
-                            saves += 1
-                if role == "tool":
-                    content = msg.get("content")
-                    if isinstance(content, str) and (
-                        "error" in content.lower() or "failed" in content.lower()
-                    ):
-                        errors += 1
-            if errors:
-                signals["retries"] = errors
-            if saves:
-                signals["explicit_saves"] = saves
-
-        return signals
-
-    def score_memories(
-        self,
-        user_content: str,
-        assistant_content: str,
-        *,
-        session_id: str = "",
-        messages: Optional[list[dict[str, Any]]] = None,
-    ) -> MemoryEvent:
-        """Score a completed turn and record it as an episodic memory event.
-
-        This is the real consumer of ``agent.memory_importance``: it derives
-        friction signals from the turn, scores them with
-        :func:`score_importance`, wraps the result in a :class:`MemoryEvent`,
-        and adds it to :attr:`episodic_store`. Called from :meth:`sync_all`
-        on the turn-sync path and from the ``hermes memory score`` CLI
-        subcommand.
-
-        The returned event carries the raw (pre-decay) importance in its
-        ``importance`` field; callers can compute a decayed score on demand
-        via the store.
-        """
-        signals = self._friction_signals_from_turn(
-            user_content, assistant_content, messages
-        )
-        importance = score_importance(signals)
-        event = MemoryEvent(
-            what=user_content[:500] if user_content else "(empty turn)",
-            outcome=assistant_content[:500] if assistant_content else "",
-            importance=importance,
-            friction_signals=signals,
-            category="turn",
-            tags=[session_id] if session_id else [],
-            metadata={"session_id": session_id} if session_id else {},
-        )
-        # Contradiction handling (#37): before persisting this turn, check it
-        # against the recent episodic store for negation-flip conflicts (new
-        # observation says X, a stored event says not-X, or vice versa).
-        # Non-fatal and bounded: flags are logged with both timestamps, never
-        # silently overwriting or deleting the stored event.
-        if user_content and user_content.strip():
-            flags = self.check_contradictions(user_content)
-            # TEPA (#154): contradictory evidence revokes the stored event —
-            # explicit validity state, superseding id, reason — instead of
-            # leaving both at full weight. Non-fatal: a revocation failure
-            # must never fail the turn sync.
-            self._revoke_contradicted(flags, by_event_id=event.event_id)
-        self.episodic_store.add(event)
-        logger.debug(
-            "score_memories: recorded turn (importance=%.3f, signals=%s)",
-            importance,
-            signals,
-        )
-        return event
-
-    # -- Staleness detection (#797) ------------------------------------------
-
-    @staticmethod
-    def _entries_to_notes(entries: list[str], *, target: str) -> list[Note]:
-        """Convert built-in memory-store entries to staleness :class:`Note` objects.
-
-        The built-in store keeps entries as plain strings (delimited by ``§``)
-        with no per-entry id/timestamp metadata. Each entry is mapped to a
-        :class:`~agent.memory_staleness.Note` using the entry index as a stable
-        id, the first non-empty line as the title, and the remainder as the
-        body content. The ``target`` (``"memory"``/``"user"``) is recorded as
-        the note ``kind`` so the report can distinguish the two stores.
-        """
-        from agent.memory_staleness import Note
-
-        notes: list[Note] = []
-        for idx, entry in enumerate(entries):
-            text = (entry or "").strip()
-            if not text:
-                continue
-            lines = text.splitlines()
-            title = lines[0].strip() if lines else text
-            content = "\n".join(lines[1:]).strip() if len(lines) > 1 else ""
-            notes.append(
-                Note(
-                    id=f"{target}-{idx}",
-                    title=title or text,
-                    content=content or text,
-                    kind=target,
-                )
-            )
-        return notes
-
-    def collect_notes(self) -> list[Note]:
-        """Gather :class:`~agent.memory_staleness.Note` objects from all stores.
-
-        Reads the on-disk built-in memory store (MEMORY.md + USER.md) via
-        :func:`tools.memory_tool.load_on_disk_store` and converts each entry
-        to a :class:`Note`. This is the bridge between the real memory store
-        and the side-effect-free staleness analysis — no notes are mutated.
-
-        Returns an empty list when no memory files exist (a fresh profile),
-        which yields a pristine ``StalenessReport`` (quality score 1.0).
-        """
-        try:
-            from tools.memory_tool import load_on_disk_store
-
-            store = load_on_disk_store()
-        except Exception as e:
-            logger.warning("check_staleness: could not load memory store: %s", e, exc_info=True)
-            return []
-
-        notes: list[Note] = []
-        notes.extend(self._entries_to_notes(store.memory_entries, target="memory"))
-        notes.extend(self._entries_to_notes(store.user_entries, target="user"))
-        return notes
-
-    def check_staleness(
-        self, *, config: Optional[dict[str, Any]] = None
-    ) -> StalenessReport:
-        """Run staleness detection over the current memory corpus (#797).
-
-        This is the real consumer of :func:`agent.memory_staleness.analyze`:
-        it collects notes from the on-disk memory store and runs every
-        staleness detector (age, contradiction, low-quality, duplicate,
-        superseded), then returns a :class:`StalenessReport` the caller can
-        render or act on. Suitable as an end-of-turn hook or a CLI
-        ``hermes memory stale`` invocation.
-
-        The analysis is pure — no notes are mutated and no memory API is
-        called. Pass ``config`` to override the default thresholds.
-        """
-        from agent.memory_staleness import analyze, StalenessReport
-
-        notes = self.collect_notes()
-        return analyze(notes, config=config)
-
-    def render_staleness_report(
-        self, *, config: Optional[dict[str, Any]] = None
-    ) -> str:
-        """Run :meth:`check_staleness` and render the result as markdown.
-
-        Convenience wrapper for the CLI ``hermes memory stale`` subcommand and
-        any caller that wants a human-readable string rather than the
-        structured :class:`StalenessReport`.
-        """
-        from agent.memory_staleness import render_report
-
-        return render_report(self.check_staleness(config=config))
-
-    def check_contradictions(
-        self,
-        observation: str,
-        *,
-        limit: int = 200,
-        min_importance: float = 0.0,
-    ) -> list[ContradictionFlag]:
-        """Surface contradictions between *observation* and episodic memory.
-
-        Runs :func:`agent.memory_contradiction.detect_contradictions` over the
-        most-recent events in :attr:`episodic_store` and logs a warning per
-        flag — both sides verbatim with their timestamps, so a conflict is
-        surfaced instead of silently overwritten (#37). Non-fatal by design:
-        memory sync must never fail a turn because of a flagged conflict.
-
-        Called from :meth:`score_memories` on the per-turn write path and
-        available to any caller that wants to probe a candidate observation
-        before persisting it.
-
-        Returns the flags (empty when nothing conflicts).
-        """
-        if not observation or not observation.strip():
-            return []
-        flags = detect_contradictions(
-            self.episodic_store.active_events(),
-            observation,
-            limit=limit,
-            min_importance=min_importance,
-        )
-        for flag in flags:
-            # #137: over-fire suppression — the same stored-event x observation
-            # pair was re-flagging on every scored turn that repeated the
-            # observation (~1,188 warnings/day; 5,170 lines over the rotated
-            # error-log set). Surface each distinct pair once per process;
-            # genuinely new pairs still flag immediately. Detection semantics
-            # are unchanged: `flags` is returned in full to probe callers.
-            key = (flag.event_id, hash(observation))
-            if key in self._contradiction_seen:
-                continue
-            self._contradiction_seen.add(key)
-            if len(self._contradiction_seen) > self._contradiction_seen_cap:
-                # Fail-safe: bound the set; clearing re-enables re-surfacing
-                # (pre-#137 behavior) rather than ever suppressing detection.
-                self._contradiction_seen.clear()
-            logger.warning(
-                "memory contradiction (conf=%.2f): %s — stored %s (%s) vs new "
-                "observation %r",
-                flag.confidence,
-                flag.reason,
-                flag.stored_text[:200],
-                flag.stored_when,
-                observation[:200],
-            )
-        return flags
-
-    def _revoke_contradicted(
-        self,
-        flags: list[ContradictionFlag],
-        *,
-        by_event_id: str = "",
-    ) -> int:
-        """Revoke stored events contradicted by new evidence (TEPA, #154).
-
-        Runs on the memory write path after :meth:`check_contradictions`:
-        each flagged stored event is *revoked* — marked with explicit
-        validity state and the superseding event id — rather than
-        overwritten or left at full weight. Non-fatal by design: a failed
-        revocation is logged and skipped so a turn sync never fails
-        because of a storage hiccup.
-
-        Returns the number of events revoked.
-        """
-        revoked = 0
-        for flag in flags:
-            try:
-                if self.episodic_store.revoke(
-                    flag.event_id,
-                    by_event_id=by_event_id,
-                    reason=REVOCATION_REASON_CONTRADICTION,
-                ):
-                    revoked += 1
-                    logger.info(
-                        "memory revocation (#154): stored %s (%s) revoked by %s — %s",
-                        flag.event_id,
-                        flag.stored_when,
-                        by_event_id or "(unknown)",
-                        flag.reason,
-                    )
-            except Exception:
-                logger.debug(
-                    "memory revocation failed (non-fatal): %s",
-                    flag.event_id,
-                    exc_info=True,
-                )
-        return revoked
-
-    @staticmethod
-    def _retrieval_utility_enabled() -> bool:
-        """Check the ``memory.retrieval_utility.enabled`` config flag.
-
-        The flag defaults to ``False`` (opt-in). Without this gate the
-        retrieval-utility logger writes a per-retrieval record to disk on
-        every memory hit in every session — an unasked-for on-disk trace.
-        """
-        try:
-            from hermes_cli.config import load_config_readonly
-
-            config = load_config_readonly() or {}
-            return bool(
-                (config.get("memory") or {}).get("retrieval_utility", {}).get("enabled")
-            )
-        except Exception:
-            return False
-
-    def _record_retrieval_utility(
-        self, provider_name: str, query: str, *, session_id: str = ""
-    ) -> None:
-        """Log a retrieval to the utility sidecar (called from prefetch_all).
-
-        Records (provider_name, query, session_id) so that the downstream
-        outcome can be recorded later in sync_all. The record_id is the
-        provider name — granular enough to measure per-provider utility
-        without needing to parse the returned context into individual
-        records.
-
-        Gated behind ``memory.retrieval_utility.enabled`` (default OFF) so
-        ordinary sessions never write the sidecar.
-        """
-        if not self._retrieval_utility_enabled():
-            return
-        try:
-            from agent.retrieval_utility import record_retrieval
-
-            record_id = f"memory:{provider_name}"
-            self._pending_retrievals.append((record_id, session_id))
-            record_retrieval(
-                record_id, retrieval_context=query[:200], session_id=session_id
-            )
-        except Exception as e:
-            logger.debug("retrieval-utility logging failed (non-fatal): %s", e)
-
-    def _record_retrieval_outcomes(self, event: Optional[Any]) -> None:
-        """Record downstream outcomes for retrievals logged this turn.
-
-        Called from sync_all after score_memories produces the friction
-        signals for the turn. Uses ``event.friction_signals`` to derive a
-        coarse outcome label (helpful/neutral/harmful) and records it
-        against each pending retrieval.
-        Gated behind ``memory.retrieval_utility.enabled`` (default OFF).
-        """
-        if not self._pending_retrievals:
-            return
-        if not self._retrieval_utility_enabled():
-            self._pending_retrievals.clear()
-            return
-        try:
-            from agent.retrieval_utility import record_outcome, derive_outcome
-
-            friction_signals = {}
-            if event is not None and hasattr(event, "friction_signals"):
-                friction_signals = event.friction_signals or {}
-            outcome = derive_outcome(friction_signals)
-            for record_id, _session_id in self._pending_retrievals:
-                record_outcome(
-                    record_id, outcome=outcome, friction_signals=friction_signals
-                )
-        except Exception as e:
-            logger.debug(
-                "retrieval-utility outcome recording failed (non-fatal): %s", e
-            )
-        finally:
-            self._pending_retrievals.clear()
-
     def sync_all(self, user_content: str, assistant_content: str, *, session_id: str = "",
                  messages: Optional[list[dict[str, Any]]] = None,
                  turn_author: Optional[dict[str, Any]] = None) -> None:
@@ -934,26 +477,8 @@ class MemoryManager:
         (tool outputs included) go through ``_redact_for_provider`` so secrets are never archived
         verbatim in a provider's store (#115104).
         """
-        if self._fork_turn_hooks_suppressed():
+        if self._fork_turn_hooks_suppressed() or not self._cron_retention.admit_turn(assistant_content):
             return
-        # Score this turn's friction signals and record it as an episodic memory
-        # event (#752). The store must fill even with no providers registered, and
-        # scoring is cheap and offline, so it runs inline before the provider guard.
-        try:
-            event = self.score_memories(
-                user_content,
-                assistant_content,
-                session_id=session_id,
-                messages=messages,
-            )
-        except Exception as e:
-            logger.debug("score_memories() failed during sync (non-fatal): %s", e)
-            event = None
-
-        # Retrieval-utility outcome recording (#1480): score the retrievals logged
-        # during prefetch for this turn against what the friction signals show.
-        self._record_retrieval_outcomes(event)
-
         providers = list(self._providers)
         clean_user_content = self._strip_skill_scaffolding(user_content) if providers else None
         if not clean_user_content or not self._owner_allows("sync_turn"):
@@ -996,18 +521,14 @@ class MemoryManager:
             # outside the lock: an already-completed future invokes callbacks synchronously.
             with self._sync_executor_lock:
                 if self._shutting_down:
-                    logger.warning(
-                        "Memory manager is shutting down; rejecting late %s task", kind
-                    )
+                    logger.warning("Memory manager is shutting down; rejecting late %s task", kind)
                     return
                 if executor is not None:
                     future = executor.submit(fn)
                     self._background_futures[future] = kind
         except RuntimeError:
             if self._shutting_down:
-                logger.warning(
-                    "Memory manager shut down during %s submission; task rejected", kind
-                )
+                logger.warning("Memory manager shut down during %s submission; task rejected", kind)
                 return
         if future is not None:
             future.add_done_callback(self._forget_background_future)
@@ -1137,10 +658,11 @@ class MemoryManager:
         self._each_provider("on_turn_start failed", _tick)
 
     def on_session_end(self, messages: list[dict[str, Any]]) -> None:
-        if self._fork_turn_hooks_suppressed() or not self._owner_allows("on_session_end"):
+        if (self._fork_turn_hooks_suppressed() or not self._cron_retention.admits_session_end(messages)
+                or not self._owner_allows("on_session_end")):
             return
-        messages = _redact_messages_for_egress(messages or [])
-        self._each_provider("on_session_end failed", lambda p: p.on_session_end(messages), level=logging.WARNING,
+        redacted = _redact_messages_for_egress(messages or []) or []
+        self._each_provider("on_session_end failed", lambda p: p.on_session_end(redacted), level=logging.WARNING,
                             exc_info=True)
 
     def commit_session_boundary_async(self, messages: list[dict[str, Any]], *, new_session_id: str,
@@ -1183,6 +705,8 @@ class MemoryManager:
         (``/undo``): same id, truncated transcript."""
         if not new_session_id or not self._owner_allows("on_session_switch"):
             return
+        if self._history is not None:
+            self._history.session_id = new_session_id
         if rewound:  # forward only when set so it never pollutes providers' **kwargs
             kwargs["rewound"] = True
         self._each_provider(
@@ -1221,8 +745,8 @@ class MemoryManager:
         parts = []
         checkpoint_succeeded = False
         messages, evidence_messages = _redact_for_provider(
-            _without_provider_invisible_display_data(messages or []),
-            _without_provider_invisible_display_data(evidence_messages),
+            provider_visible_messages(messages or []),
+            provider_visible_messages(evidence_messages),
         )
         for provider in self._providers:
             version = self._checkpoint_api_version(provider)
@@ -1294,27 +818,36 @@ class MemoryManager:
         return isinstance(result, dict) and result.get("success") is True and result.get("staged") is not True
 
     def notify_memory_tool_write(self, tool_result: Any, tool_args: dict[str, Any], *,
-                                 build_metadata: Optional[Callable[[], dict[str, Any]]] = None) -> None:
+                                 build_metadata: Optional[Callable[[], dict[str, Any]]] = None,
+                                 scope_version: Optional[str] = None) -> None:
         """Mirror a built-in memory tool call to external providers.
 
         Gates on a committed write, expands single-op and batched ``operations`` shapes, keeps only
-        mutating actions, and forwards ``old_text`` plus provenance from ``build_metadata``.
+        mutating actions, and forwards ``old_text`` plus provenance from ``build_metadata``. An add
+        the store reports as already present changed nothing and is not mirrored, so repeated
+        identical writes reach a provider once. ``scope_version`` is the target's committed content
+        version after the write (``MemoryStore.committed_version``).
         ``previous_content`` comes only from the committed store result, never the search
         argument: a partial provider registry cannot safely resolve that argument itself.
         """
         if not self._memory_tool_result_succeeded(tool_result):
             return
         result = json.loads(tool_result) if isinstance(tool_result, str) else tool_result
+        if result.get("unchanged") is True:
+            return
         target = str(tool_args.get("target") or "memory")
         operations = tool_args.get("operations")
         batched = isinstance(operations, list) and bool(operations)
+        unchanged = set(result.get("unchanged_operations") or ()) if batched else set()
         for index, op in enumerate(operations if batched else [tool_args], start=1):
             action = str(op.get("action") or "") if isinstance(op, dict) else ""
-            if action not in self._MIRRORED_MEMORY_ACTIONS:
+            if action not in self._MIRRORED_MEMORY_ACTIONS or index in unchanged:
                 continue
             try:
                 metadata = dict(build_metadata() if build_metadata else {})
                 metadata.pop("previous_content", None)
+                if scope_version:
+                    metadata["scope_version"] = scope_version
                 old_text = op.get("old_text")
                 if old_text:
                     metadata["old_text"] = str(old_text)
@@ -1343,41 +876,6 @@ class MemoryManager:
                 self.on_memory_write(mirrored_action, target, content, metadata=metadata)
             except Exception as e:
                 logger.debug("notify_memory_tool_write failed for op %s: %s", action, e)
-
-
-    def detect_memory_conflicts(
-        self, *, config: Optional[dict[str, Any]] = None
-    ) -> ConflictReport:
-        """Run conflict detection over the current memory corpus (#908).
-
-        This is the real consumer of :func:`agent.memory_conflicts.analyze_conflicts`:
-        it collects notes from the on-disk memory store (the same
-        :meth:`collect_notes` used by :meth:`check_staleness`) and flags pairs
-        of notes that claim different values for the same topic. Both notes
-        stay exactly as they are — this is analysis only, not a mutation —
-        so a caller can surface the disagreement (CLI report, system-prompt
-        note) instead of an agent silently trusting whichever entry it read
-        last.
-
-        Pass ``config`` to override the default similarity thresholds.
-        """
-        from agent.memory_conflicts import ConflictReport, analyze_conflicts
-
-        notes = self.collect_notes()
-        return analyze_conflicts(notes, config=config)
-
-    def render_memory_conflicts(
-        self, *, config: Optional[dict[str, Any]] = None
-    ) -> str:
-        """Run :meth:`detect_memory_conflicts` and render the result as markdown.
-
-        Convenience wrapper for the CLI ``hermes memory conflicts`` subcommand
-        and any caller that wants a human-readable string rather than the
-        structured :class:`~agent.memory_conflicts.ConflictReport`.
-        """
-        from agent.memory_conflicts import render_conflict_report
-
-        return render_conflict_report(self.detect_memory_conflicts(config=config))
 
     def on_delegation(self, task: str, result: str, *, child_session_id: str = "", **kwargs) -> None:
         if self._fork_turn_hooks_suppressed() or not self._owner_allows("on_delegation"):
@@ -1411,6 +909,9 @@ class MemoryManager:
     def shutdown_all(self) -> None:
         """Drain the background executor (bounded), then shut providers down in reverse order."""
         self._drain_sync_executor()
+        if self._history is not None:
+            self._history.session_id = ""
+            self._history = None
         self._each_provider("shutdown failed", lambda p: p.shutdown(), level=logging.WARNING,
                             providers=self._providers[::-1])
 
@@ -1477,9 +978,21 @@ class MemoryManager:
         self._bound_scope = bound_scope(kwargs["hermes_home"], kwargs.get("agent_identity"))
         _context = kwargs.get("agent_context")
         self._agent_context = _context if isinstance(_context, str) and _context.strip() else "primary"
+        self._cron_retention = CronRunRetention(self._agent_context)
         # One instance, one profile: never rebind an instance another profile's manager bound (#140058).
         for provider in [p for p in self._providers if p.name != "builtin"]:
             if not claim_instance(provider, kwargs["hermes_home"], manager=self):
                 self._drop_provider(provider)
+        if self._history is not None:
+            self._history.session_id = ""
+        self._history = (SessionHistory(session_id, kwargs["hermes_home"], _redact_for_provider)
+                         if self._agent_context == "primary" else None)
+        if self._history is not None:
+            store = SessionMemory(self._history.read)
+            observers: list[MemoryProvider] = [
+                p for p in self._providers
+                if getattr(type(p), "bind_store", MemoryProvider.bind_store) is not MemoryProvider.bind_store
+            ]
+            self._each_provider("history binding failed", lambda p: p.bind_store(store), providers=observers)
         self._each_provider("initialize failed", lambda p: p.initialize(session_id=session_id, **kwargs),
                             level=logging.WARNING)

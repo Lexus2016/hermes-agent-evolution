@@ -24,7 +24,7 @@ from cron.jobs import _ensure_cron_dir
 from pathlib import Path
 from typing import Any, Callable, Optional, TYPE_CHECKING
 
-from hermes_cli._subprocess_compat import windows_hide_flags
+from hermes_cli._subprocess_compat import agent_job_prefix, windows_hide_flags
 from hermes_cli._startup_fast import project_root_str
 
 if TYPE_CHECKING:
@@ -152,34 +152,6 @@ exec(code, main.__dict__)
 """
 
 
-def _installed_generation_python() -> Optional[Path]:
-    """A committed generation's interpreter, looked up across this data root's installs.
-
-    Snapshot checkouts (``<home>/cron/snapshots/<sha>``) are copies, not installs: they carry no
-    dependency state and no in-tree venv, so ``project_python`` names a path that never exists
-    there. The generation that installed the data root does exist.
-    """
-    import json
-
-    try:
-        from pm.environments import installs_root
-
-        for facts in sorted(installs_root().glob("*/facts.json")):
-            try:
-                data = json.loads(facts.read_text(encoding="utf-8-sig"))
-            except (OSError, ValueError):
-                continue
-            environment = ((data.get("packages") or {}).get("venv") or {}).get("environment")
-            if not environment:
-                continue
-            candidate = Path(environment) / "bin" / "python"
-            if candidate.is_file():
-                return candidate
-    except Exception:
-        pass
-    return None
-
-
 def _posix_cron_script_argv(script: Path) -> tuple[list[str], dict[str, str]]:
     """POSIX managed-store installs run cron ``.py`` scripts on the selected dependency venv's
     interpreter: the store Python has the repo and managed site-packages only on its in-process
@@ -198,8 +170,6 @@ def _posix_cron_script_argv(script: Path) -> tuple[list[str], dict[str, str]]:
     # project_python, not committed_venv as on Windows: a pre-PM venv selected before the first
     # commit runs on its OWN interpreter here, so there is no ABI mix (#122183).
     python = project_python(repo)
-    if not python.is_file():
-        python = _installed_generation_python() or python
     if not python.is_file():
         # The caller's interpreter is the bare store Python here — the #123044 failure mode.
         raise RuntimeError(f"dependency environment interpreter is missing: {python}")
@@ -397,7 +367,13 @@ def _resolve_script_path(script_path: str) -> tuple[Optional[Path], Optional[str
             f"Blocked: script path resolves outside the scripts directory "
             f"({scripts_dir_resolved}): {script_path!r}"
         )
-    if not path.exists():
+    try:
+        exists = path.exists()
+    except OSError:
+        # Before Python 3.14, Path.exists() raises ENAMETOOLONG instead of returning False — a script
+        # body stored as the path (#99988) then escaped every caller unprefixed, body included.
+        exists = False
+    if not exists:
         # Scripts resolve against THIS profile's scripts/ dir by design (profiles never share files),
         # which is the usual reason a copied job cannot find a script that exists elsewhere (#94821).
         return None, (
@@ -493,41 +469,12 @@ def _run_job_script(
         return False, refusal
     path, err = _resolve_script_path(script_path)
     if path is None:
-        return False, err
+        return False, err or "invalid script path"
     script_timeout = _get_script_timeout()
-    run_env = os.environ.copy()
-    _profile_dotenv: dict[str, str] = {}
-    try:
-        hermes_home = _sched._get_hermes_home()
-        run_env["HERMES_HOME"] = str(hermes_home)
-        _env_path = hermes_home / ".env"
-        # Load secrets from HERMES_HOME/.env so no_agent cron scripts can access
-        # API keys (OpenRouter, OpenAI, etc.) without hard-coding them.
-        # See issue #124. Import dotenv lazily (like load_dotenv below) so that
-        # merely importing cron.scheduler / cron.jobs does NOT require python-dotenv.
-        if _env_path.exists():
-            from dotenv import dotenv_values
-
-            _env_data = dotenv_values(_env_path)
-            for _k, _v in _env_data.items():
-                if _v is not None:
-                    run_env[_k] = _v
-                    _profile_dotenv[_k] = _v
-    except Exception:
-        pass
-
-    try:
-        from hermes_constants import get_subprocess_home
-
-        profile_home = get_subprocess_home()
-        if profile_home:
-            run_env["HOME"] = profile_home
-    except Exception:
-        pass
     try:
         argv, env_overlay, err = _script_argv(path, interpreter)
         if argv is None:
-            return False, err
+            return False, err or "invalid script command"
         from terminal_backends.local import build_subprocess_env
         # Lossy decode only: keep the platform-default (locale) encoding — gating ``encoding=``
         # to win32 was deliberate (#66566: unconditional UTF-8 leaked into POSIX) — but
@@ -556,21 +503,13 @@ def _run_job_script(
         # in terminal.env_passthrough from that scope (#114209). The factory snapshots the process
         # env itself — no raw copy at the spawn site (test_subprocess_env_guard).
         env = build_subprocess_env(strip_launch_profile=True)
-        # Owning-profile .env secrets for no_agent scripts (#124), applied after the
-        # launch-profile residue strip (#114209) so a routed job does not keep the
-        # launch profile's keys and still sees this home's API keys.
-        env.update(_profile_dotenv)
-        if run_env.get("HERMES_HOME"):
-            env["HERMES_HOME"] = run_env["HERMES_HOME"]
-        if run_env.get("HOME"):
-            env["HOME"] = run_env["HOME"]
         env.update(env_overlay)
         # Subprocess cwd only (default: scripts-dir parent). NEVER os.chdir() the process.
         # Use the job's workdir as the subprocess cwd when configured, otherwise default to the scripts-dir
         # parent (back-compat). NEVER mutate the Python process cwd — that would leak into concurrent
         # gateway sessions (#69396).
         proc = subprocess.Popen(
-            argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            [*agent_job_prefix(program=argv[0]), *argv], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             cwd=workdir or str(path.parent), env=env, **popen_kwargs)
         deadline = time.monotonic() + script_timeout
         while True:
@@ -624,14 +563,13 @@ def _run_job_script(
 
 def _start_heartbeat_thread(loop_fn, name: str, fail_log) -> Optional[threading.Thread]:
     """Start ``loop_fn`` on a daemon thread inside a copy of the current context (multiplexed
-    profile ContextVars). On failure calls ``fail_log()`` inside the except (traceback intact) and
-    returns None."""
+    profile ContextVars). On failure calls ``fail_log(exc)`` and returns None."""
     thread = threading.Thread(
         target=contextvars.copy_context().run, args=(loop_fn,), name=name, daemon=True)
     try:
         thread.start()
-    except Exception:
-        fail_log()
+    except Exception as exc:  # health: allow BLE001 -- RuntimeError or MemoryError: no heartbeat, so the caller must not run; fail_log logs the traceback
+        fail_log(exc)
         return None
     return thread
 
@@ -666,8 +604,8 @@ def _run_job_script_with_claim_heartbeat(
 
     heartbeat_thread = _start_heartbeat_thread(
         _heartbeat_loop, "cron-script-claim-heartbeat",
-        lambda: logger.debug(
-            "Job '%s': could not start script run_claim heartbeat", job_id, exc_info=True),
+        lambda exc: logger.debug(
+            "Job '%s': could not start script run_claim heartbeat", job_id, exc_info=exc),
     )
     if heartbeat_thread is None:
         return run()

@@ -82,10 +82,7 @@ def _pin_environment() -> None:
     socket.getaddrinfo = refuse  # type: ignore[assignment]
     # Third-party packages pick a native backend at import time from ``sys.platform``
     # (psutil loads ``_pslinux`` and its POSIX-only imports); load them for the real host first.
-    import importlib
-
-    importlib.import_module("psutil")
-    importlib.import_module("zoneinfo")
+    import psutil
     sys.platform = "linux"  # skills index ``platforms:`` gate
 
     import hermes_time
@@ -99,13 +96,6 @@ def _pin_environment() -> None:
     # The toolchain probe line reports the host's python/node/pip; it is environment, not code.
     from agent import environment_probe as env_probe
     env_probe.get_environment_probe_line = lambda **_k: ""  # type: ignore[assignment]
-    # The PEP 668 install hint embeds ``sys.executable`` (and the uv ``--python=`` flag), a machine
-    # path: it appears only where the base interpreter is externally managed, so it moved bytes.
-    from tools import python_install
-    python_install.get_install_hint = lambda: ""  # type: ignore[assignment]
-    # Stock-install prompt surface must not shift when a developer laptop has ACP binaries on PATH.
-    from agent.subagents import spawn as _subagent_spawn
-    _subagent_spawn._acp_binary_available = lambda _cmd=None: False  # type: ignore[assignment]
     # Workspace detection walks up from the cwd; the throwaway home sits under the host's temp
     # dir, whose ancestors (on Windows the real user profile, which may hold a package.json or
     # a git repo) are the host's, not the code's. Only roots inside the throwaway home count.

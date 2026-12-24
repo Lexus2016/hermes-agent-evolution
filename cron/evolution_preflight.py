@@ -110,7 +110,7 @@ def _halt_state_active(hermes_home: Optional[Path] = None) -> bool:
     except OSError:
         return False
     except Exception as exc:  # pragma: no cover - defense in depth
-        logger.debug("Halt-state check failed, treating as not halted: %s", exc)
+        logger.debug("Halt-state check failed, treating as not halted: %s", exc, exc_info=True)
         return False
 
 
@@ -139,6 +139,9 @@ def _preflight_timeout_seconds(cfg: Optional[Any] = None) -> float:
         try:
             cfg = load_config_readonly() or {}
         except Exception:
+            logger.debug(
+                "_preflight_timeout_seconds: using the fallback after an error", exc_info=True
+            )
             cfg = {}
     cron_cfg = cfg.get("cron", {}) if isinstance(cfg, dict) else {}
     if not isinstance(cron_cfg, dict):
@@ -159,6 +162,7 @@ def _preflight_enabled(cfg: Optional[Any] = None) -> bool:
         try:
             cfg = load_config_readonly() or {}
         except Exception:
+            logger.debug("_preflight_enabled: using the fallback after an error", exc_info=True)
             cfg = {}
     cron_cfg = cfg.get("cron", {}) if isinstance(cfg, dict) else {}
     if not isinstance(cron_cfg, dict):
@@ -209,7 +213,7 @@ def load_digest_as_fallback(
     try:
         text = path.read_text(encoding="utf-8-sig", errors="replace")
     except Exception as exc:
-        logger.warning("Could not read cached digest %s: %s", path, exc)
+        logger.warning("Could not read cached digest %s: %s", path, exc, exc_info=True)
         return None
     if len(text) > max_chars:
         text = text[:max_chars] + "\n\n[truncated: stale digest exceeded size limit]"
@@ -267,7 +271,7 @@ def preflight_provider(
             return _preflight_bedrock(runtime, timeout)
         return _preflight_openai_compatible(api_key, base_url, model, timeout, provider)
     except Exception as exc:
-        logger.debug("Pre-flight ping raised %s: %s", type(exc).__name__, exc)
+        logger.debug("Pre-flight ping raised %s: %s", type(exc).__name__, exc, exc_info=True)
         return f"pre-flight ping failed: {type(exc).__name__}: {exc}"
 
 
@@ -304,7 +308,7 @@ def _balance_state(hermes_home: Optional[Path] = None) -> dict[str, Any]:
             if isinstance(data, dict):
                 return data
     except Exception as exc:
-        logger.debug("Could not read balance cache: %s", exc)
+        logger.debug("Could not read balance cache: %s", exc, exc_info=True)
     return {}
 
 
@@ -356,7 +360,7 @@ def _set_provider_balance_verdict(
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(state, indent=2), encoding="utf-8")
     except Exception as exc:
-        logger.debug("Could not persist balance verdict: %s", exc)
+        logger.debug("Could not persist balance verdict: %s", exc, exc_info=True)
 
 
 def mark_provider_balance_low(
@@ -393,7 +397,7 @@ def clear_provider_balance_low(
             path = _balance_cache_path(hermes_home)
             path.write_text(json.dumps(state, indent=2), encoding="utf-8")
     except Exception as exc:
-        logger.debug("Could not clear balance verdict: %s", exc)
+        logger.debug("Could not clear balance verdict: %s", exc, exc_info=True)
 
 
 def preflight_provider_balance(
@@ -472,7 +476,7 @@ def _preflight_openai_compatible(
         try:
             client.close()
         except Exception:
-            pass
+            logger.debug("_preflight_openai_compatible: optional step failed", exc_info=True)
 
 
 def _is_http_status(exc: Exception, status: int) -> bool:
@@ -526,7 +530,7 @@ def _preflight_anthropic(
         try:
             client.close()
         except Exception:
-            pass
+            logger.debug("_preflight_anthropic: optional step failed", exc_info=True)
 
 
 def _preflight_bedrock(runtime: dict[str, Any], timeout: float) -> Optional[str]:

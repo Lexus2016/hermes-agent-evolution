@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from tools.gepa_reflector import Critique, VariantResult, reflect
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -83,7 +86,7 @@ def mutate(
         try:
             return llm(text, critiques)
         except Exception:  # pragma: no cover
-            pass
+            logger.debug("mutate: optional step failed", exc_info=True)
     return _deterministic_mutate(text, critiques)
 
 

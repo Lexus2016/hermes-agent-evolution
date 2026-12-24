@@ -28,10 +28,13 @@ Output:
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 from datetime import datetime, timezone, UTC
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 # Live web/research tools the research stage normally needs. If NONE are
 # exposed, the caller switches to the local-state fallback in this module.
@@ -361,6 +364,7 @@ def _run_with_durability(evolution_dir: Path, date: str) -> dict:
         result = backend.run(lambda: run_local_research(evolution_dir), checkpoint_id)
         return result
     except Exception:
+        logger.debug("_run_with_durability: using the fallback after an error", exc_info=True)
         return run_local_research(evolution_dir)
 
 

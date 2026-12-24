@@ -9,8 +9,6 @@ hermesNpmLib.buildPnpmPackage {
     "scripts/build/frontend-common.mjs"
   ];
 
-  npmFlags = [ "--legacy-peer-deps" ];
-
   doCheck = false;
 
   buildPhase = ''

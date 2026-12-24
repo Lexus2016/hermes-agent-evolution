@@ -11,7 +11,6 @@ from evolution.lib.mcp_cache import (
     MCPResultCache,
     get_global_mcp_cache,
 )
-from run_agent import AIAgent
 
 
 class TestMCPResultCache:
@@ -111,26 +110,3 @@ class TestMCPResultCache:
         res2 = cached_handler("lookup", {"val": 42})
         assert res2 == "lookup_42"
         assert call_count == 1
-
-
-class TestAIAgentMCPCacheIntegration:
-    def test_agent_cache_and_get_tool_result(self):
-        agent = AIAgent(
-            api_key="mock-key",
-            base_url="http://localhost:8080/v1",
-            model="test-model",
-            quiet_mode=True,
-            session_id="test_agent_mcp_sess",
-        )
-
-        params = {"resource_uri": "file:///docs/spec.md"}
-        agent.cache_tool_result(
-            "mcp_read_resource",
-            params,
-            {"body": "# Spec"},
-            ttl_ms=60000,
-            cache_scope="session",
-        )
-
-        res = agent.get_cached_tool_result("mcp_read_resource", params)
-        assert res == {"body": "# Spec"}

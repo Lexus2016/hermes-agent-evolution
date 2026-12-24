@@ -253,35 +253,6 @@ def _window_has_match(compiled: re.Pattern, text: str, start: int, end: int) -> 
     return False
 
 
-def scan_for_threat_spans(content: str, scope: str = "strict") -> list[tuple[int, int, str]]:
-    """Return ``(start, end, pattern_id)`` spans of every threat match in ``content``.
-
-    Reuses the SAME compiled pattern sets as :func:`scan_for_threats` so a caller
-    (the memory-guard ``strip`` action, issue #315) can excise the offending
-    substring at raw character offsets.
-    """
-    if not content:
-        return []
-    if (patterns := _COMPILED.get(scope)) is None:
-        raise ValueError(f"scan_for_threat_spans: unknown scope {scope!r}")
-
-    spans: list[tuple[int, int, str]] = []
-    exempt_indices: set[int] = set()
-    for match in EMOJI_TAG_SEQUENCE_RE.finditer(content):
-        exempt_indices.update(range(match.start(), match.end()))
-
-    for idx, ch in enumerate(content):
-        if idx not in exempt_indices and ch in INVISIBLE_CHARS:
-            spans.append((idx, idx + 1, f"invisible_unicode_U+{ord(ch):04X}"))
-
-    for compiled, pid in patterns:
-        for match in compiled.finditer(content):
-            spans.append((match.start(), match.end(), pid))
-
-    spans.sort(key=lambda s: (s[0], s[1]))
-    return spans
-
-
 def first_threat_message(content: str, scope: str = "strict") -> Optional[str]:
     """User-facing error for the first threat found, or None (block-on-first-hit paths)."""
     findings = scan_for_threats(content, scope=scope)
@@ -296,11 +267,4 @@ def first_threat_message(content: str, scope: str = "strict") -> Optional[str]:
             f"injection or exfiltration payloads.")
 
 
-__all__ = [
-    "EMOJI_TAG_SEQUENCE_RE",
-    "INVISIBLE_CHARS",
-    "MAX_SCAN_CHARS",
-    "first_threat_message",
-    "scan_for_threat_spans",
-    "scan_for_threats",
-]
+__all__ = ["EMOJI_TAG_SEQUENCE_RE", "INVISIBLE_CHARS", "MAX_SCAN_CHARS", "first_threat_message", "scan_for_threats"]

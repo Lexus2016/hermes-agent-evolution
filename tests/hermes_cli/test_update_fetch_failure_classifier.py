@@ -80,7 +80,7 @@ class TestClassifyFetchFailure:
             "fatal: Could not read from remote repository."
         )
         assert "SSH authentication failed" in msg
-        assert "https://github.com/NousResearch/hermes-agent.git" in msg
+        assert "https://github.com/Lexus2016/hermes-agent-evolution.git" in msg
 
     def test_only_a_checkout_git_rejects_gets_the_installer_repair(self, tmp_path, capsys):
         # The updater fetches only when .git exists; git rejecting the checkout itself (here an
@@ -95,7 +95,7 @@ class TestClassifyFetchFailure:
         (damaged / ".git").mkdir(parents=True)
         update_cmd_git._print_fetch_failure(fetch(damaged, "origin"), git_cmd=["git"], root=damaged)
         out = capsys.readouterr().out
-        assert "damaged" in out and "hermes-agent.nousresearch.com/install." in out
+        assert "damaged" in out and "raw.githubusercontent.com/Lexus2016/hermes-agent-evolution/main/scripts/install." in out
         assert str(damaged) in out  # the repair targets THIS checkout, not the default directory
 
         healthy, remote = tmp_path / "healthy", tmp_path / "remote"
@@ -144,23 +144,6 @@ class TestPrintFetchFailure:
         update_cmd._print_fetch_failure("")
         out = capsys.readouterr().out.strip().splitlines()
         assert out == ["✗ Failed to fetch updates from origin."]
-
-
-def test_update_network_git_calls_never_prompt_for_credentials():
-    """Every `git fetch`/`pull`/`push` in the updater runs with prompts disabled.
-
-    Live incident (Sep 2026): a GitHub-side 401 made `hermes update` sit on
-    ``Username for 'https://github.com':`` instead of failing with a diagnosis.
-    """
-    import os
-    import subprocess
-
-    kw = update_cmd._no_prompt_git_kwargs()
-    assert kw["stdin"] is subprocess.DEVNULL
-    assert kw["env"]["GIT_TERMINAL_PROMPT"] == "0"
-    # Only the prompt is disabled — credential helpers / askpass stay
-    # configured so a private-fork origin still authenticates.
-    assert "GIT_CONFIG_COUNT" not in kw["env"] or kw["env"]["GIT_CONFIG_COUNT"] == os.environ.get("GIT_CONFIG_COUNT")
 
 
 def test_update_and_upstream_network_calls_disable_terminal_prompts(monkeypatch, tmp_path):

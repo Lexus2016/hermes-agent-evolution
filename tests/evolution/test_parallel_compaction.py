@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
-import time
+import threading
 from typing import Any, Dict, List
 
 import pytest
@@ -14,6 +14,7 @@ from evolution.lib.parallel_compaction import (
     ParallelCompactionConfig,
     ParallelCompactor,
 )
+from tests.waiting import wait_until
 
 
 def test_config_headroom_and_early_trigger():
@@ -54,8 +55,10 @@ def test_async_compaction_and_safe_swap():
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
     compactor = ParallelCompactor(executor=executor)
 
+    release = threading.Event()
+
     def slow_summarizer(msgs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        time.sleep(0.05)
+        assert release.wait(timeout=10)
         return [{"role": "system", "content": "Summary of prior turns"}]
 
     initial_messages = [
@@ -77,10 +80,9 @@ def test_async_compaction_and_safe_swap():
         "content": "Response step 2 in parallel",
     })
 
-    # Wait for future to finish
-    time.sleep(0.1)
-    status = compactor.poll_status()
-    assert status == CompactionState.READY_TO_SWAP
+    # Let the summarizer finish and wait for the compactor to see it
+    release.set()
+    wait_until(lambda: compactor.poll_status() == CompactionState.READY_TO_SWAP)
 
     # Apply swap at safe boundary
     swapped = compactor.try_apply_swap(live_messages)
@@ -133,8 +135,7 @@ def test_failed_compaction_handling():
     msgs = [{"role": "user", "content": "test"}]
     compactor.start_async_compaction(msgs, 90000, failing_summarizer)
 
-    time.sleep(0.05)
-    assert compactor.poll_status() == CompactionState.FAILED
+    wait_until(lambda: compactor.poll_status() == CompactionState.FAILED)
     assert compactor.last_error is not None
     assert "quota exceeded" in compactor.last_error
 
@@ -143,52 +144,3 @@ def test_failed_compaction_handling():
     assert compactor.last_error is None
 
     executor.shutdown(wait=True)
-
-
-def test_context_compressor_parallel_compactor_wiring():
-    """Verify ContextCompressor instantiates and wires ParallelCompactor (#2495)."""
-    from agent.context_compressor import ContextCompressor
-    from agent.conversation_compression import maybe_apply_parallel_compaction
-
-    compressor = ContextCompressor(
-        model="gpt-4o",
-        config_context_length=128000,
-        quiet_mode=True,
-    )
-    assert compressor.parallel_compactor is not None
-    assert compressor.parallel_compactor.config.hard_token_limit == 128000
-
-    # Start parallel compaction via compressor helper
-    msgs = [
-        {"role": "user", "content": "Initial user message"},
-        {"role": "assistant", "content": "Initial assistant reply"},
-    ]
-
-    # Mock compress to avoid actual LLM calls
-    compressor.compress = lambda *args, **kwargs: [
-        {"role": "system", "content": "Compacted summary"}
-    ]
-
-    ok = compressor.start_parallel_compaction(msgs, current_tokens=115000)
-    assert ok is True
-    assert compressor.parallel_compactor.state == CompactionState.READY_TO_SWAP
-
-    # Apply swap via compressor
-    swapped = compressor.try_apply_parallel_swap(msgs)
-    assert swapped is not None
-    assert len(swapped) == 1
-    assert swapped[0]["content"] == "Compacted summary"
-
-
-def test_agent_parallel_compactor_property():
-    """Verify AIAgent exposes parallel_compactor property (#2495)."""
-    from run_agent import AIAgent
-
-    agent = AIAgent(
-        model="mock-model",
-        api_key="mock-key",
-        base_url="http://127.0.0.1:8000/v1",
-        quiet_mode=True,
-    )
-    assert agent.parallel_compactor is not None
-    assert agent.parallel_compactor.config.enabled is True

@@ -2,10 +2,10 @@
   "cli-code.claude": {
     "prompt_tokens": {
       "context": 134,
-      "stable": 2660,
-      "volatile": 1595
+      "stable": 2060,
+      "volatile": 1246
     },
-    "tool_tokens": 10922,
+    "tool_tokens": 10456,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -13,16 +13,14 @@
       "clarify",
       "delegate_task",
       "execute_code",
+      "manage_connections",
       "memory",
       "patch",
       "read_file",
-      "repo_map",
       "search_files",
       "skill_manage",
       "skill_view",
       "skills_list",
-      "team_message",
-      "team_task",
       "terminal",
       "tool_call",
       "tool_describe",
@@ -36,10 +34,10 @@
   "cli.claude": {
     "prompt_tokens": {
       "context": 0,
-      "stable": 2049,
-      "volatile": 1595
+      "stable": 1449,
+      "volatile": 1246
     },
-    "tool_tokens": 10922,
+    "tool_tokens": 10456,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -47,16 +45,14 @@
       "clarify",
       "delegate_task",
       "execute_code",
+      "manage_connections",
       "memory",
       "patch",
       "read_file",
-      "repo_map",
       "search_files",
       "skill_manage",
       "skill_view",
       "skills_list",
-      "team_message",
-      "team_task",
       "terminal",
       "tool_call",
       "tool_describe",
@@ -70,10 +66,10 @@
   "cli.gemini": {
     "prompt_tokens": {
       "context": 0,
-      "stable": 2471,
-      "volatile": 1594
+      "stable": 1871,
+      "volatile": 1245
     },
-    "tool_tokens": 10922,
+    "tool_tokens": 10456,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -81,16 +77,14 @@
       "clarify",
       "delegate_task",
       "execute_code",
+      "manage_connections",
       "memory",
       "patch",
       "read_file",
-      "repo_map",
       "search_files",
       "skill_manage",
       "skill_view",
       "skills_list",
-      "team_message",
-      "team_task",
       "terminal",
       "tool_call",
       "tool_describe",
@@ -104,10 +98,10 @@
   "cli.gpt": {
     "prompt_tokens": {
       "context": 0,
-      "stable": 3244,
-      "volatile": 1592
+      "stable": 2644,
+      "volatile": 1243
     },
-    "tool_tokens": 11002,
+    "tool_tokens": 10537,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -115,16 +109,14 @@
       "clarify",
       "delegate_task",
       "execute_code",
+      "manage_connections",
       "memory",
       "patch",
       "read_file",
-      "repo_map",
       "search_files",
       "skill_manage",
       "skill_view",
       "skills_list",
-      "team_message",
-      "team_task",
       "terminal",
       "tool_call",
       "tool_describe",
@@ -138,10 +130,10 @@
   "cli.hermes": {
     "prompt_tokens": {
       "context": 0,
-      "stable": 2049,
-      "volatile": 1595
+      "stable": 1449,
+      "volatile": 1246
     },
-    "tool_tokens": 10922,
+    "tool_tokens": 10456,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -149,16 +141,14 @@
       "clarify",
       "delegate_task",
       "execute_code",
+      "manage_connections",
       "memory",
       "patch",
       "read_file",
-      "repo_map",
       "search_files",
       "skill_manage",
       "skill_view",
       "skills_list",
-      "team_message",
-      "team_task",
       "terminal",
       "tool_call",
       "tool_describe",
@@ -172,10 +162,10 @@
   "cron.claude": {
     "prompt_tokens": {
       "context": 0,
-      "stable": 2076,
-      "volatile": 1596
+      "stable": 1018,
+      "volatile": 1247
     },
-    "tool_tokens": 10922,
+    "tool_tokens": 10456,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -183,16 +173,14 @@
       "clarify",
       "delegate_task",
       "execute_code",
+      "manage_connections",
       "memory",
       "patch",
       "read_file",
-      "repo_map",
       "search_files",
       "skill_manage",
       "skill_view",
       "skills_list",
-      "team_message",
-      "team_task",
       "terminal",
       "tool_call",
       "tool_describe",
@@ -206,10 +194,10 @@
   "desktop.claude": {
     "prompt_tokens": {
       "context": 0,
-      "stable": 2319,
-      "volatile": 1596
+      "stable": 1756,
+      "volatile": 1247
     },
-    "tool_tokens": 11577,
+    "tool_tokens": 11112,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -217,17 +205,15 @@
       "clarify",
       "delegate_task",
       "execute_code",
+      "manage_connections",
       "memory",
       "patch",
       "react_to_message",
       "read_file",
-      "repo_map",
       "search_files",
       "skill_manage",
       "skill_view",
       "skills_list",
-      "team_message",
-      "team_task",
       "terminal",
       "tool_call",
       "tool_describe",
@@ -241,10 +227,10 @@
   "discord.claude": {
     "prompt_tokens": {
       "context": 0,
-      "stable": 2068,
-      "volatile": 1596
+      "stable": 1469,
+      "volatile": 1247
     },
-    "tool_tokens": 10922,
+    "tool_tokens": 10456,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -252,16 +238,14 @@
       "clarify",
       "delegate_task",
       "execute_code",
+      "manage_connections",
       "memory",
       "patch",
       "read_file",
-      "repo_map",
       "search_files",
       "skill_manage",
       "skill_view",
       "skills_list",
-      "team_message",
-      "team_task",
       "terminal",
       "tool_call",
       "tool_describe",
@@ -275,10 +259,10 @@
   "telegram.claude": {
     "prompt_tokens": {
       "context": 0,
-      "stable": 2155,
-      "volatile": 1597
+      "stable": 1555,
+      "volatile": 1248
     },
-    "tool_tokens": 10922,
+    "tool_tokens": 10456,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -286,16 +270,14 @@
       "clarify",
       "delegate_task",
       "execute_code",
+      "manage_connections",
       "memory",
       "patch",
       "read_file",
-      "repo_map",
       "search_files",
       "skill_manage",
       "skill_view",
       "skills_list",
-      "team_message",
-      "team_task",
       "terminal",
       "tool_call",
       "tool_describe",

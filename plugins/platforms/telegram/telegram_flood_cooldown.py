@@ -18,7 +18,6 @@ clamped, never a long silence.
 import asyncio
 import json
 import logging
-import math
 import time
 from typing import Any, Optional
 
@@ -119,17 +118,11 @@ class TelegramFloodCooldownMixin:
         closed locally (same ``flood_control:<s>`` result, so ledger recognition and redelivery timing are
         unchanged) instead of firing more requests into a penalty Telegram lengthens while it is hammered."""
         from plugins.platforms.telegram.adapter import _flood_cap_result
-        try:
-            seconds = float(wait)
-        except (TypeError, ValueError):
-            return SendResult(success=False, error="Flood control exceeded")
-        if not math.isfinite(seconds) or seconds <= 0:
-            return SendResult(success=False, error="Flood control exceeded")
         until = _windows(self)
         until[str(normalize_telegram_chat_id(chat_id))] = (
-            asyncio.get_running_loop().time() + max(1.0, min(seconds, _MAX_WINDOW_SECONDS)))
+            asyncio.get_running_loop().time() + max(1.0, min(float(wait), _MAX_WINDOW_SECONDS)))
         _schedule_persist(self)
-        return _flood_cap_result(seconds)
+        return _flood_cap_result(wait)
 
     def _send_flood_cooldown_remaining(self, chat_id: Any) -> Optional[float]:
         """Seconds left in this chat's flood window, or ``None`` when sends may go out."""
@@ -143,9 +136,3 @@ class TelegramFloodCooldownMixin:
             return remaining
         until.pop(key, None)
         return None
-
-    def _clear_send_flood_cooldown(self, chat_id: Any) -> None:
-        """Drop this chat's flood window after a send lands and persist if removed."""
-        until = self.__dict__.get("_telegram_send_cooldown_until")
-        if isinstance(until, dict) and until.pop(str(normalize_telegram_chat_id(chat_id)), None) is not None:
-            _schedule_persist(self)

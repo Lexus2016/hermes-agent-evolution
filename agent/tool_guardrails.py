@@ -16,118 +16,28 @@ import hashlib
 import json
 from collections import deque
 from dataclasses import asdict, dataclass, field, fields
-from typing import TYPE_CHECKING, Any, Mapping
+from typing import Any, Mapping
 
 from utils import safe_json_loads
 from tools.results import (
     GUARDRAIL_REFUSAL_KEY, shape_failure_error, file_mutation_result_landed, has_failure_marker, is_guardrail_refusal, is_rate_limited,
-    tool_may_have_side_effect)
+    is_user_decline, tool_may_have_side_effect)
 from agent.tool_dispatch_helpers import _append_subdir_hint_to_multimodal
 from session_rules.turns import _is_multimodal_tool_result
 
-if TYPE_CHECKING:  # avoid a circular import; policy_interceptors imports this module
-    from agent.policy_interceptors import PolicyInterceptorRegistry
-    from agent.recheck_suppression import RecheckController
 
-IDEMPOTENT_TOOL_NAMES = frozenset(
-    {
-        "read_file",
-        "search_files",
-        "web_search",
-        "web_extract",
-        "session_search",
-        "skill_view",
-        "skills_list",
-        "browser_snapshot",
-        "browser_console",
-        "browser_get_images",
-        # Deferred-tool bridge lookups: a deterministic catalog query that always "succeeds", so only
-        # the no-progress detector can see a search re-issued for a capability the catalog lacks.
-        "tool_search",
-        "tool_describe",
-        "mcp_filesystem_read_file",
-        "mcp_filesystem_read_text_file",
-        "mcp_filesystem_read_multiple_files",
-        "mcp_filesystem_list_directory",
-        "mcp_filesystem_list_directory_with_sizes",
-        "mcp_filesystem_directory_tree",
-        "mcp_filesystem_get_file_info",
-        "mcp_filesystem_search_files",
-    }
-)
-
-MUTATING_TOOL_NAMES = frozenset(
-    {
-        "terminal",
-        "execute_code",
-        "write_file",
-        "patch",
-        "todo",
-        "todo_list",
-        "memory",
-        "skill_manage",
-        "browser_click",
-        "browser_type",
-        "browser_press",
-        "browser_scroll",
-        "browser_navigate",
-        "send_message",
-        "cronjob",
-        "cronjob_manage",
-        "delegate_task",
-        "process",
-        "process_manage",
-    }
-)
-
-# #974/#969/#970 — tools whose retry spirals are the system's largest failure sources.
-_SPIRAL_PRONE_TOOLS = frozenset({
-    "terminal",
-    "execute_code",
-    "read_file",
-    "process",
-    "process_manage",
-    "search_files",
-    "tool_call",
-    "tool_describe",
-    "memory",
-    "patch",
-    "write_file",
+IDEMPOTENT_TOOL_NAMES = frozenset({
+    "read_file", "search_files", "web_search", "web_extract", "session_search", "skill_view", "skills_list",
+    "browser_snapshot", "browser_console", "browser_get_images",
+    # Deferred-tool bridge lookups: a deterministic catalog query that always "succeeds", so only
+    # the no-progress detector can see a search re-issued for a capability the catalog lacks.
+    "tool_search", "tool_describe",
 })
 
-_SUCCESSES_TO_DECAY = 2
-_READ_ONLY_SUCCESSES_TO_DECAY = 1
-_READ_ONLY_DECAY_TOOLS = frozenset({"read_file", "search_files"})
-
-
-def _successes_needed_to_decay(tool_name: str) -> int:
-    if tool_name in _READ_ONLY_DECAY_TOOLS:
-        return _READ_ONLY_SUCCESSES_TO_DECAY
-    return _SUCCESSES_TO_DECAY
-
-# Tools that are legitimately re-invoked with identical arguments and may
-# legitimately return an unchanged result while waiting on external progress —
-# background-process management and job pollers. The identical-call loop
-# notice (agent.stall_guards) never fires for these, so polling patterns like
-# ``process(action="poll")`` or repeatedly checking a generation job stay
-# unannotated.
-STALL_GUARD_REPEATABLE_TOOLS = frozenset(
-    {
-        "process_manage",
-    }
-)
-
-# Poller naming conventions (e.g. ``<vendor>_get_result``) used by generated /
-# MCP tool surfaces. Matched as suffixes so vendor-prefixed pollers are exempt
-# without enumerating every vendor.
-_STALL_GUARD_REPEATABLE_SUFFIXES = (
-    "_get_result",
-    "_poll",
-)
-
-# The notice fires on the Nth consecutive identical call (same tool, same
-# canonical args, same result). 3 tolerates one legitimate double-check while
-# catching the observed re-issue loops (3x/4x identical calls in eval traces).
+# Pollers: legitimately re-invoked with identical args; the identical-call NOTICE never fires.
+STALL_GUARD_REPEATABLE_TOOLS = frozenset({"process_manage"})
+_STALL_GUARD_REPEATABLE_SUFFIXES = ("_get_result", "_poll")  # generated / MCP poller conventions
+# Nth consecutive identical (tool, args, result) call that fires the notice; 3 tolerates one double-check.
 STALL_GUARD_IDENTICAL_CALL_THRESHOLD = 3
 # Repeating multi-call cycles (A,B,A,B,... with identical args AND results) defeat the
 # consecutive streak above — every alternation resets it, so a model replaying the same
@@ -141,51 +51,22 @@ _STALL_GUARD_CYCLE_HISTORY = 64
 # From the 2nd byte-identical repeat the duplicate payload becomes a reference stub; smaller results
 # aren't worth it, errors never are. The args preview keeps WHAT was called if compression evicts the original.
 IDENTICAL_RESULT_STUB_MIN_CHARS = 512
-
-# How much of the canonical args JSON the stub carries so the model still
-# knows WHAT the referenced call was even if context compression later
-# evicts the referenced result (cheap dangling-reference mitigation).
 _RESULT_STUB_ARGS_PREVIEW_CHARS = 120
 
+# Tools whose "failure" is normal work output (red test run, empty grep, page timeout).
+# same_tool_failure (DIFFERENT commands) never halts these; only an exact-args replay with
+# no intervening change, or an identical-result streak, can.
+FAILURE_TOLERANT_TOOL_NAMES = frozenset({
+    "terminal", "execute_code", "process_manage", "process", "browser_navigate", "web_extract",
+})
 
-# Tools whose "failure" is a normal, informative outcome of legitimate work:
-# a red test run, a grep with no matches, a failing build during a fix loop, a
-# page that times out. Hard stops never fire on these from failure counts of
-# DIFFERENT commands (same_tool_failure) — only an exact-args replay with NO
-# intervening change, or an identical-result streak, can halt them.
-FAILURE_TOLERANT_TOOL_NAMES = frozenset(
-    {
-        "terminal",
-        "execute_code",
-        "process_manage",
-        "process",
-        "browser_navigate",
-        "web_extract",
-    }
-)
-
-PROGRESS_RESET_TOOL_NAMES = frozenset(
-    {
-        "write_file",
-        "patch",
-        "terminal",
-        "execute_code",
-        "browser_click",
-        "browser_type",
-        "browser_press",
-        "browser_navigate",
-        "process_manage",
-        "process",
-        "delegate_task",
-        "send_message",
-        "cronjob",
-        "cronjob_manage",
-        "todo",
-        "todo_list",
-        "memory",
-        "skill_manage",
-    }
-)
+# A successful call to one of these marks progress for every failing signature still counted
+# this turn: the next retry is a new experiment (edit -> re-run), not a replay.
+PROGRESS_RESET_TOOL_NAMES = frozenset({
+    "write_file", "patch", "terminal", "execute_code", "browser_click", "browser_type", "browser_press",
+    "browser_navigate", "process_manage", "process", "delegate_task", "send_message", "cronjob",
+    "cronjob_manage", "todo", "todo_list", "memory", "skill_manage",
+})
 
 # ``action`` values that only read state: an identical-args call that succeeds with a changing
 # result is observation (``delegate_task(action="list")``, ``cronjob(action="status")``), not a
@@ -205,6 +86,12 @@ _THRESHOLD_SOURCES: dict[str, tuple[str, str]] = {
     "no_progress_block_after": ("hard_stop_after", "idempotent_no_progress"),
 }
 
+# Per-turn caps on runaway-prone tools (counters reset in reset_for_turn).
+_DEFAULT_MAX_WEB_SEARCHES_PER_TURN = 50
+_DEFAULT_MAX_SUBAGENTS_PER_TURN = 50
+
+# Interactive surfaces plus bounded supervised task loops (subagent stopped by its parent;
+# api_server has a live client) doing real edit -> re-run work keep the warn-only default.
 _ATTENDED_PLATFORMS = frozenset({"cli", "tui", "desktop", "acp", "subagent", "api_server"})
 
 
@@ -213,33 +100,17 @@ def is_stall_guard_repeatable(tool_name: str) -> bool:
     return tool_name in STALL_GUARD_REPEATABLE_TOOLS or tool_name.endswith(_STALL_GUARD_REPEATABLE_SUFFIXES)
 
 
-# Default session-wide caps, matching Claude Code's v2.1.212 runaway-loop
-# Per-turn (per-agent-loop) caps on runaway-prone tool calls. Counts reset at
-# the start of every agent loop (reset_for_turn), so the limit is "within a
-# single turn" rather than cumulative over the whole session. A single loop
-# issuing dozens of web searches or spawning dozens of subagents is already
-# pathological, so the defaults are deliberately low.
-_DEFAULT_MAX_WEB_SEARCHES_PER_TURN = 50
-_DEFAULT_MAX_SUBAGENTS_PER_TURN = 50
+def _is_non_interactive_platform(platform: str | None) -> bool:
+    """True for gateway/cron sessions where tool loops are unattended."""
+    if not isinstance(platform, str) or not platform.strip():
+        return False
+    return platform.strip().lower() not in _ATTENDED_PLATFORMS
 
 
 @dataclass(frozen=True)
 class LoopCapConfig:
-    """Per-turn caps on runaway-prone tool calls.
-
-    Inspired by Claude Code v2.1.212 (Week 29, July 2026), which added caps on
-    WebSearch calls and subagent spawns to stop runaway search / delegation
-    loops. Here the caps count *within a single agent loop* (one turn): the
-    counters reset in ``reset_for_turn`` at the start of every
-    ``run_conversation``, so a legitimate multi-turn session is never starved,
-    but a single turn that spirals into an unbounded search / delegation loop
-    is stopped.
-
-    Semantics differ from the per-turn loop *detector* above (which keys on
-    repeated identical/failing calls): these caps are a hard ceiling on the
-    total count of a tool within the turn and fire regardless of
-    ``hard_stop_enabled``. A value of ``0`` disables the cap (unlimited).
-    """
+    """Per-turn hard ceilings on web_search calls / subagent spawns; count total calls (not
+    repeats), fire regardless of ``hard_stop_enabled``; ``0`` disables a cap."""
 
     max_web_searches: int = _DEFAULT_MAX_WEB_SEARCHES_PER_TURN
     max_subagents: int = _DEFAULT_MAX_SUBAGENTS_PER_TURN
@@ -249,34 +120,7 @@ class LoopCapConfig:
         """Build config from the ``tool_loop_guardrails.loop_caps`` section."""
         if not isinstance(data, Mapping):
             return cls()
-        defaults = cls()
-        return cls(
-            max_web_searches=_non_negative_int(
-                data.get("max_web_searches"), defaults.max_web_searches
-            ),
-            max_subagents=_non_negative_int(
-                data.get("max_subagents"), defaults.max_subagents
-            ),
-        )
-
-
-_INTERACTIVE_PLATFORMS = frozenset({"cli", "tui", "desktop", "acp"})
-
-# Platforms that are not chat gateways but whose work is a bounded, supervised
-# task loop: a subagent inherits its parent's budget and is stopped by the
-# parent; api_server runs have a live client holding the request. Both do
-# real edit -> re-run work, so they keep the interactive (warn-only) default.
-_SUPERVISED_TASK_PLATFORMS = frozenset({"subagent", "api_server"})
-
-
-def _is_non_interactive_platform(platform: str | None) -> bool:
-    """Return true for gateway/cron sessions where tool loops are unattended."""
-    if not isinstance(platform, str) or not platform.strip():
-        return False
-    key = platform.strip().lower()
-    if key in _INTERACTIVE_PLATFORMS or key in _SUPERVISED_TASK_PLATFORMS:
-        return False
-    return True
+        return cls(**{f.name: _int_at_least(data.get(f.name), f.default, 0) for f in fields(cls)})
 
 
 @dataclass(frozen=True)
@@ -295,18 +139,7 @@ class ToolCallGuardrailConfig:
     same_tool_failure_halt_after: int = 8
     no_progress_warn_after: int = 2
     no_progress_block_after: int = 5
-    browser_failure_cap: int = 3
-    spiral_failure_cap: int = 5
-    per_tool_failure_caps: dict[str, int] = field(
-        default_factory=lambda: {
-            "memory": 3,
-            "read_file": 10,
-            "search_files": 10,
-        }
-    )
-    spiral_prone_tools: frozenset[str] = field(default_factory=lambda: _SPIRAL_PRONE_TOOLS)
     idempotent_tools: frozenset[str] = field(default_factory=lambda: IDEMPOTENT_TOOL_NAMES)
-    mutating_tools: frozenset[str] = field(default_factory=lambda: MUTATING_TOOL_NAMES)
     loop_caps: LoopCapConfig = field(default_factory=LoopCapConfig)
 
     @classmethod
@@ -316,74 +149,18 @@ class ToolCallGuardrailConfig:
         """Build config from `tool_loop_guardrails`; nested ``warn_after`` / ``hard_stop_after`` win over flat legacy keys."""
         if not isinstance(data, Mapping):
             data = {}
+        d = cls()
+        flags = {name: _as_bool(data.get(name), getattr(d, name)) for name in _BOOL_FIELDS}
+        if flags["non_interactive_hard_stop_enabled"] and _is_non_interactive_platform(platform):
+            flags["hard_stop_enabled"] = True
 
-        warn_after = data.get("warn_after")
-        if not isinstance(warn_after, Mapping):
-            warn_after = {}
-        hard_stop_after = data.get("hard_stop_after")
-        if not isinstance(hard_stop_after, Mapping):
-            hard_stop_after = {}
+        def threshold(name: str, section_name: str, key: str) -> int:
+            section = data.get(section_name)
+            nested = section.get(key, data.get(name)) if isinstance(section, Mapping) else data.get(name)
+            return _int_at_least(nested, getattr(d, name), 1)
 
-        defaults = cls()
-        hard_stop_enabled = _as_bool(data.get("hard_stop_enabled"), defaults.hard_stop_enabled)
-        non_interactive_hard_stop_enabled = _as_bool(
-            data.get("non_interactive_hard_stop_enabled"),
-            defaults.non_interactive_hard_stop_enabled,
-        )
-        if _is_non_interactive_platform(platform) and non_interactive_hard_stop_enabled:
-            hard_stop_enabled = True
-
-        return cls(
-            warnings_enabled=_as_bool(data.get("warnings_enabled"), defaults.warnings_enabled),
-            hard_stop_enabled=hard_stop_enabled,
-            non_interactive_hard_stop_enabled=non_interactive_hard_stop_enabled,
-            exact_failure_warn_after=_positive_int(
-                warn_after.get("exact_failure", data.get("exact_failure_warn_after")),
-                defaults.exact_failure_warn_after,
-            ),
-            same_tool_failure_warn_after=_positive_int(
-                warn_after.get(
-                    "same_tool_failure", data.get("same_tool_failure_warn_after")
-                ),
-                defaults.same_tool_failure_warn_after,
-            ),
-            no_progress_warn_after=_positive_int(
-                warn_after.get(
-                    "idempotent_no_progress", data.get("no_progress_warn_after")
-                ),
-                defaults.no_progress_warn_after,
-            ),
-            exact_failure_block_after=_positive_int(
-                hard_stop_after.get(
-                    "exact_failure", data.get("exact_failure_block_after")
-                ),
-                defaults.exact_failure_block_after,
-            ),
-            same_tool_failure_halt_after=_positive_int(
-                hard_stop_after.get(
-                    "same_tool_failure", data.get("same_tool_failure_halt_after")
-                ),
-                defaults.same_tool_failure_halt_after,
-            ),
-            no_progress_block_after=_positive_int(
-                hard_stop_after.get(
-                    "idempotent_no_progress", data.get("no_progress_block_after")
-                ),
-                defaults.no_progress_block_after,
-            ),
-            browser_failure_cap=_non_negative_int(
-                data.get("browser_failure_cap"),
-                defaults.browser_failure_cap,
-            ),
-            spiral_failure_cap=_non_negative_int(
-                data.get("spiral_failure_cap"),
-                defaults.spiral_failure_cap,
-            ),
-            per_tool_failure_caps=_merge_per_tool_caps(
-                data.get("per_tool_failure_caps"), defaults.per_tool_failure_caps
-            ),
-            loop_caps=LoopCapConfig.from_mapping(data.get("loop_caps")),
-        )
+        thresholds = {name: threshold(name, *src) for name, src in _THRESHOLD_SOURCES.items()}
+        return cls(loop_caps=LoopCapConfig.from_mapping(data.get("loop_caps")), **flags, **thresholds)
 
 
 @dataclass(frozen=True)
@@ -411,7 +188,7 @@ class ToolCallSignature:
 
     def to_metadata(self) -> dict[str, str]:
         """Return public metadata without raw argument values."""
-        return {"tool_name": self.tool_name, "args_hash": self.args_hash}
+        return asdict(self)
 
 
 @dataclass(frozen=True)
@@ -424,11 +201,6 @@ class ToolGuardrailDecision:
     tool_name: str = ""
     count: int = 0
     signature: ToolCallSignature | None = None
-    # #744/#785 — structured fallback guidance for non-retryable failures.
-    # Populated on warn/halt decisions arising from repeated tool failures so
-    # the agent loop (or a policy interceptor) can surface a concrete
-    # alternative action instead of only a free-text message.
-    fallback_directive: str = ""
 
     @property
     def allows_execution(self) -> bool:
@@ -439,92 +211,43 @@ class ToolGuardrailDecision:
         return self.action in {"block", "halt"}
 
     def to_metadata(self) -> dict[str, Any]:
-        data: dict[str, Any] = {
-            "action": self.action,
-            "code": self.code,
-            "message": self.message,
-            "tool_name": self.tool_name,
-            "count": self.count,
-        }
-        if self.signature is not None:
-            data["signature"] = self.signature.to_metadata()
-        if self.fallback_directive:
-            data["fallback_directive"] = self.fallback_directive
+        data = asdict(self)
+        if data["signature"] is None:
+            del data["signature"]
         return data
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
 
 
 def canonical_tool_args(args: Mapping[str, Any]) -> str:
     """Return sorted compact JSON for parsed tool arguments."""
     if not isinstance(args, Mapping):
         raise TypeError(f"tool args must be a mapping, got {type(args).__name__}")
-    return json.dumps(
-        args,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-        default=str,
-    )
+    return _canonical_json(args)
 
 
 def classify_tool_failure(tool_name: str, result: str | None) -> tuple[bool, str]:
-    """Safety-fallback classifier used only when callers don't pass ``failed``.
-
-    Mirrors ``agent.display._detect_tool_failure`` exactly so the guardrail
-    never disagrees with the CLI's user-visible ``[error]`` tag. Production
-    callers in ``run_agent.py`` always pass an explicit ``failed=`` derived
-    from ``_detect_tool_failure``; this function exists so standalone callers
-    (tests, tooling) still get consistent behavior.
-    """
-    if result is None:
-        return False, ""
-    if file_mutation_result_landed(tool_name, result):
+    """Fallback classifier used only when callers don't pass ``failed``; mirrors
+    ``agent.display._detect_tool_failure`` so the guardrail never disagrees with the CLI's ``[error]`` tag."""
+    if result is None or file_mutation_result_landed(tool_name, result):
         return False, ""
 
     # A harness REFUSAL of a redundant call (repeated identical read/search) carries
     # ``"error"`` for the model's benefit -- exactly what the substring test below keys
     # on -- but nothing failed; counting it lets the cheap refusal feed the streak that
     # fires the next, harder one. Mirrored in ``agent.display._detect_tool_failure``.
-    if is_guardrail_refusal(result):
+    if is_guardrail_refusal(result) or is_user_decline(result):
         return False, ""
 
-    # Terminal and process: non-zero exit code is the canonical failure
-    # signal. The process tool (action=poll/log/wait) returns a JSON dict
-    # with exit_code but no "error" key when the background process exits
-    # non-zero — without this check those results are misclassified as
-    # successes and the spiral cap never fires (#1839).
-    if tool_name in ("terminal", "process", "process_manage"):
+    if tool_name == "terminal":
         data = safe_json_loads(result)
-        if isinstance(data, dict):
-            exit_code = data.get("exit_code")
-            if exit_code is not None and exit_code != 0:
-                return True, f" [exit {exit_code}]"
-            # #2241 — process-specific failure patterns that don't carry an
-            # exit_code.  process_registry returns {"status": "not_found",
-            # "error": "No process with ID …"} for session-not-found,
-            # {"status": "error", "error": str(e)} for action failures, and
-            # {"success": False, "error": …} for write/submit rejections.
-            # Without these checks the early ``return False`` above swallows
-            # them, the streak counter never accumulates, and the spiral cap
-            # never fires — regressing to 18-deep (#2241).
-            if tool_name in ("process", "process_manage"):
-                status = data.get("status")
-                if status in ("not_found", "error", "already_exited"):
-                    return True, f" [{status}]"
-                if data.get("success") is False:
-                    return True, " [failed]"
-                if data.get("error") and not data.get("output"):
-                    return True, " [error]"
-        return False, ""
+        exit_code = data.get("exit_code") if isinstance(data, dict) else None
+        return (True, f" [exit {exit_code}]") if exit_code is not None and exit_code != 0 else (False, "")
 
-    # #1188 — mirror the bot_detection_warning check from _detect_tool_failure
-    # so the fallback classifier never disagrees with the production path.
     data = safe_json_loads(result)
     if isinstance(data, dict):
-        if (
-            data.get("success") is True
-            and isinstance(data.get("bot_detection_warning"), str)
-        ):
-            return True, " [bot detection]"
         failed = data.get("success") is False
         if tool_name == "memory" and failed and "exceed the limit" in data.get("error", ""):
             return True, " [full]"
@@ -613,45 +336,10 @@ _LOOP_CAPS: dict[str, tuple[str, str, str]] = {
 
 
 class ToolCallGuardrailController:
-    """Per-turn controller for repeated failed/non-progressing tool calls.
+    """Per-turn controller for repeated failed/non-progressing tool calls."""
 
-    Optionally evaluates a pluggable :class:`PolicyInterceptorRegistry` (passed
-    as ``policy_registry``) *before* the loop/limit checks. Policy denials are
-    hard constraints independent of ``hard_stop_enabled`` — that flag only
-    governs the loop-limit circuit breaker, not user-authored policies.
-    """
-
-    def __init__(
-        self,
-        config: ToolCallGuardrailConfig | None = None,
-        policy_registry: PolicyInterceptorRegistry | None = None,
-        recheck_controller: RecheckController | None = None,
-    ):
+    def __init__(self, config: ToolCallGuardrailConfig | None = None):
         self.config = config or ToolCallGuardrailConfig()
-        self.policy_registry = policy_registry
-        # #1041 — optional recheck-suppression controller. When present and
-        # enabled it can suppress a single redundant read-only recheck in
-        # ``before_call``; None (the default) is a full no-op.
-        self.recheck_controller = recheck_controller
-        # Cross-turn failure streaks — NOT reset by reset_for_turn so that
-        # one-failing-call-per-turn spirals (the common pattern: the model
-        # calls the same failing tool once per API turn) accumulate across
-        # turns and trigger the cap.  reset_for_turn only clears per-turn
-        # bookkeeping (exact-failure, no-progress, halt_decision).
-        self._cross_turn_tool_failure_counts: dict[str, int] = {}
-        # #1585 — track consecutive successes per spiral-prone tool so we
-        # only drain the failure streak after a SUSTAINED recovery (multiple
-        # successes in a row), not on a single interspersed success. Without
-        # this, the fail→diagnostic-success→fail pattern (the production
-        # spiral) nets 0 per cycle and the cap is unreachable.
-        self._cross_turn_success_streaks: dict[str, int] = {}
-        # #1826 — session-level permanent hard-stop set. Once a spiral-prone
-        # tool's cross-turn streak reaches the cap, the tool is added here and
-        # ALL subsequent calls are permanently blocked for the session. This is
-        # the unconditional ceiling that does NOT depend on error classification
-        # and CANNOT be decayed by interspersed successes. reset_for_turn does
-        # NOT clear this — it survives the entire session by design.
-        self._session_hard_stopped: set[str] = set()
         self.reset_for_turn()
 
     def reset_for_turn(self) -> None:
@@ -659,7 +347,6 @@ class ToolCallGuardrailController:
         # tool -> DISTINCT failing signatures this turn. An identical repeat is the exact-failure
         # steer's job, never this halt's, so repeats add nothing here (#96247).
         self._same_tool_failure_sigs: dict[str, set[ToolCallSignature]] = {}
-        self._same_tool_failure_counts: dict[str, int] = {}
         # signature -> a mutating call succeeded since its last failure
         self._progress_since_failure: dict[ToolCallSignature, bool] = {}
         self._no_progress: dict[ToolCallSignature, tuple[str, int]] = {}
@@ -671,19 +358,14 @@ class ToolCallGuardrailController:
         self._successful_streak_result = ""
         self._successful_streak_count = 0
         self._halt_decision: ToolGuardrailDecision | None = None
-        # #1041 — last executed call, for immediate-recheck detection.
-        self._last_signature: ToolCallSignature | None = None
-        self._last_call_succeeded: bool = False
-        if self.policy_registry is not None:
-            self.policy_registry.reset_for_turn()
+        # Identical-call streak: CONSECUTIVE identical (tool, args, result) calls; any different call or
+        # result resets it, so re-reads after edits and varied polling are never flagged.
         # Identical-call loop-breaker state (agent.stall_guards): tracks the CONSECUTIVE streak of identical
-        # (tool, canonical args) calls whose results were also identical. Per-turn, like everything else here.
+        # (tool, canonical args) calls whose results were also identical. Per-turn, like everything else
+        # here.
         self._identical_streak_sig: ToolCallSignature | None = None
         self._identical_streak_result_hash: str = ""
         self._identical_streak_count: int = 0
-        # tool_call_id of the FIRST call in the current streak, so a
-        # result-reference stub can point at the message that carries the
-        # full payload.
         self._identical_streak_first_call_id: str = ""
         # Batch-cycle loop breaker (port of can1357/oh-my-pi#10521): sequence of
         # (signature, result_hash, repeatable) for every observed call this turn, so a repeating
@@ -691,9 +373,6 @@ class ToolCallGuardrailController:
         self._call_history: deque[tuple[ToolCallSignature, str, bool]] = deque(maxlen=_STALL_GUARD_CYCLE_HISTORY)
         # tool_call_id -> spillover path, so a stub referencing a persisted-output preview can't dangle.
         self._persisted_result_paths: dict[str, str] = {}
-        # Per-turn runaway-loop cap counters. Reset every turn (this method
-        # runs at the start of each run_conversation), so the caps bound a
-        # single agent loop rather than accumulating across the session.
         self._turn_web_search_count = 0
         self._turn_subagent_count = 0
 
@@ -713,194 +392,48 @@ class ToolCallGuardrailController:
             self._halt_decision = decision
         return decision
 
-    def before_call(
-        self, tool_name: str, args: Mapping[str, Any] | None
-    ) -> ToolGuardrailDecision:
-        # Policy interceptors run first and apply regardless of hard_stop_enabled:
-        # a denied policy is a deterministic user rule, not a loop limit.
-        if self.policy_registry is not None and self.policy_registry.enabled:
-            policy_decision = self.policy_registry.evaluate(tool_name, args)
-            if not policy_decision.allows_execution:
-                self._halt_decision = policy_decision
-                return policy_decision
-
-        coerced_args = _coerce_args(args)
-        signature = ToolCallSignature.from_call(tool_name, coerced_args)
+    def before_call(self, tool_name: str, args: Mapping[str, Any] | None) -> ToolGuardrailDecision:
+        args = _coerce_args(args)
+        signature = ToolCallSignature.from_call(tool_name, args)
         allow = ToolGuardrailDecision(tool_name=tool_name, signature=signature)
+
+        if signature != self._successful_streak_sig:
+            self._successful_streak_sig = None
+            self._successful_streak_count = 0
+        # Argument-only replay protection: the (block_after+1)-th identical successful call never runs.
+        # Steers (every surface) refuse the replay and count it, so a model that ignores the steer
+        # reads a rising count; the turn goes on and the iteration budget is the backstop.
+        elif (
+            self._tracks_successful_replay(tool_name, args)
+            and self._successful_streak_count >= self.config.no_progress_block_after
+        ):
+            self._successful_streak_count += 1
+            return self._steer("repeated_successful_call_steer", tool_name, self._successful_streak_count, signature)
 
         # A mutation since this call last failed makes the retry a new experiment.
         exact_count = 0 if self._progress_since_failure.get(signature) else self._exact_failure_counts.get(signature, 0)
         if exact_count >= self.config.exact_failure_block_after:
             self._exact_failure_counts[signature] = exact_count + 1
             return self._steer("repeated_exact_failure_steer", tool_name, exact_count + 1, signature)
-
-        # #1826 — session-level permanent hard-stop.
-        if tool_name in self._session_hard_stopped:
-            directive = _fallback_directive_for(tool_name)
-            code = (
-                "browser_tool_failure_cap"
-                if (_is_browser_tool(tool_name) and tool_name not in self.config.spiral_prone_tools)
-                else "session_hard_stop"
-            )
-            decision = ToolGuardrailDecision(
-                action="block",
-                code=code,
-                message=(
-                    f"Blocked {tool_name}: it has been permanently halted for this "
-                    f"session after reaching the retry cap. This failure pattern is "
-                    "deterministic — retrying will not fix it. Use the fallback "
-                    "directive below."
-                ),
-                tool_name=tool_name,
-                count=self._cross_turn_tool_failure_counts.get(tool_name, 0),
-                signature=signature,
-                fallback_directive=directive,
-            )
-            self._halt_decision = decision
-            return decision
-
-        # Cross-turn spiral enforcement (#1109..#1112).
-        cross_turn_count = self._cross_turn_tool_failure_counts.get(tool_name, 0)
-        effective_spiral_cap = self._effective_cap_for(tool_name)
-        if cross_turn_count >= 1 and (
-            (
-                effective_spiral_cap >= 1
-                and tool_name in self.config.spiral_prone_tools
-                and tool_name not in FAILURE_TOLERANT_TOOL_NAMES
-                and cross_turn_count >= effective_spiral_cap
-            )
-            or (
-                self.config.browser_failure_cap >= 1
-                and _is_browser_tool(tool_name)
-                and cross_turn_count >= self.config.browser_failure_cap
-            )
-        ):
-            directive = _fallback_directive_for(tool_name)
-            if _is_browser_tool(tool_name) and tool_name not in self.config.spiral_prone_tools:
-                code, cap = "browser_tool_failure_cap", self.config.browser_failure_cap
-            else:
-                code, cap = "spiral_prone_tool_failure_cap", effective_spiral_cap
-            decision = ToolGuardrailDecision(
-                action="block",
-                code=code,
-                message=(
-                    f"Blocked {tool_name}: it has failed {cross_turn_count} times across "
-                    f"recent turns, reaching the retry cap ({cap}). This failure pattern "
-                    "is deterministic — retrying the same way will not fix it. "
-                    "Use the fallback directive below."
-                ),
-                tool_name=tool_name,
-                count=cross_turn_count,
-                signature=signature,
-                fallback_directive=directive,
-            )
-            self._halt_decision = decision
-            return decision
-
-        # #1041 — recheck suppression.
-        if (
-            self.recheck_controller is not None
-            and self.recheck_controller.enabled
-            and self._is_idempotent(tool_name)
-        ):
-            is_immediate_repeat = (
-                self._last_signature is not None
-                and signature == self._last_signature
-                and self._last_call_succeeded
-            )
-            suppress, _result = self.recheck_controller.decide(
-                tool_name,
-                is_idempotent=True,
-                is_immediate_repeat=is_immediate_repeat,
-                prior_succeeded=self._last_call_succeeded,
-            )
-            if suppress:
-                return ToolGuardrailDecision(
-                    action="suppress",
-                    code="recheck_suppressed",
-                    message=(
-                        f"Suppressed {tool_name}: this read-only call is an immediate "
-                        "repeat of one that just succeeded with identical arguments. "
-                        "Reuse the previous result instead of re-verifying it."
-                    ),
-                    tool_name=tool_name,
-                    count=0,
-                    signature=signature,
-                )
-
-        if signature != self._successful_streak_sig:
-            self._successful_streak_sig = None
-            self._successful_streak_count = 0
-        # Argument-only replay protection: the (block_after+1)-th identical successful call never runs.
-        elif (
-            self._tracks_successful_replay(tool_name, coerced_args)
-            and self._successful_streak_count >= self.config.no_progress_block_after
-        ):
-            self._successful_streak_count += 1
-            return self._steer("repeated_successful_call_steer", tool_name, self._successful_streak_count, signature)
-
         record = self._no_progress.get(signature) if self._is_idempotent(tool_name) else None
         if record is not None and record[1] >= self.config.no_progress_block_after:
             self._no_progress[signature] = (record[0], record[1] + 1)
             return self._steer("idempotent_no_progress_steer", tool_name, record[1] + 1, signature)
         # Loop caps apply regardless of hard_stop_enabled.
-        return self._check_loop_cap(tool_name, coerced_args, signature) or allow
+        return self._check_loop_cap(tool_name, args, signature) or allow
 
     def _steer(self, code: str, tool_name: str, count: int, signature: ToolCallSignature, **fmt: Any) -> ToolGuardrailDecision:
         return self._decide("steer", code, tool_name, count, signature, **fmt)
 
-    def _check_browser_failure_cap(
-        self,
-        tool_name: str,
-        signature: ToolCallSignature,
-        effective_streak: int,
-    ) -> ToolGuardrailDecision | None:
-        if (
-            self.config.browser_failure_cap < 1
-            or not _is_browser_tool(tool_name)
-            or effective_streak < self.config.browser_failure_cap
-        ):
-            return None
-        self._session_hard_stopped.add(tool_name)
-        decision = ToolGuardrailDecision(
-            action="halt",
-            code="browser_tool_failure_cap",
-            message=(
-                f"Stopped {tool_name}: it failed {effective_streak} times, "
-                f"reaching the browser retry cap ({self.config.browser_failure_cap}). "
-                "Browser retries are expensive and this failure is deterministic — "
-                "stop re-driving the browser and use the fallback."
-            ),
-            tool_name=tool_name,
-            count=effective_streak,
-            signature=signature,
-            fallback_directive=_fallback_directive_for(tool_name),
-        )
-        self._halt_decision = decision
-        return decision
-
     def after_call(
-        self,
-        tool_name: str,
-        args: Mapping[str, Any] | None,
-        result: str | None,
-        *,
-        failed: bool | None = None,
+        self, tool_name: str, args: Mapping[str, Any] | None, result: str | None,
+        *, failed: bool | None = None,
     ) -> ToolGuardrailDecision:
         args = _coerce_args(args)
         signature = ToolCallSignature.from_call(tool_name, args)
         if failed is None:
             failed, _ = classify_tool_failure(tool_name, result)
-
-        # #1041 — record the last executed call so the next before_call can
-        # detect an immediate identical recheck of a successful read-only call.
-        self._last_signature = signature
-        self._last_call_succeeded = not failed
-
-        # Feed the per-turn observation ledger so ordering-aware policy
-        # interceptors (e.g. read-before-write) can see prior calls.
-        if self.policy_registry is not None and self.policy_registry.enabled:
-            self.policy_registry.record_observation(tool_name, args, failed=failed)
+        warnings = self.config.warnings_enabled
 
         if failed:
             self._successful_streak_sig = None
@@ -917,188 +450,42 @@ class ToolCallGuardrailController:
             exact_count = self._exact_failure_counts[signature] = self._exact_failure_counts.get(signature, 0) + 1
             failing_sigs = self._same_tool_failure_sigs.setdefault(tool_name, set())
             failing_sigs.add(signature)
-            self._no_progress.pop(signature, None)
-
             same_count = len(failing_sigs)
-
-            # Cross-turn accumulation: the same tool failing once per turn
-            # is the dominant spiral pattern.  The per-turn counter resets
-            # each API turn, so without this cross-turn tracker the cap
-            # only catches rare within-turn spirals (multiple calls in one
-            # tool batch).  Here we carry the streak forward.
-            cross_turn_count = (
-                self._cross_turn_tool_failure_counts.get(tool_name, 0) + 1
-            )
-            self._cross_turn_tool_failure_counts[tool_name] = cross_turn_count
-            # #1585 — a failure breaks the consecutive-success chain, so the
-            # sustained-recovery counter restarts from zero.
-            self._cross_turn_success_streaks.pop(tool_name, None)
-
-            # Effective streak is the max of per-turn and cross-turn counts.
-            # Within-turn spirals (5 calls in one batch) still trip the cap
-            # via the per-turn count; cross-turn spirals (1 call/turn for 5
-            # turns) trip it via the cross-turn count.
-            effective_streak = max(same_count, cross_turn_count)
-
-            # #745 — browser tools get an always-on per-tool failure cap that
-            # halts REGARDLESS of ``hard_stop_enabled``. Browser retries are
-            # expensive and their deterministic failures (CDP down, nav timeout,
-            # missing tool) do not recover on a blind retry, so bound the spiral
-            # even in the default hard-stop-off mode. This mirrors the per-URL
-            # cap in ``tools/browser_navigate_fallback`` and does NOT change the
-            # generic hard_stop circuit breaker for native tools below.
-            if browser_halt := self._check_browser_failure_cap(tool_name, signature, effective_streak):
-                return browser_halt
-
-            # #974/#969/#970 — terminal, execute_code, and read_file are the
-            # system's largest failure sources. Their retry spirals persist
-            # because the loop_guard's fallback_directive is advisory (the
-            # agent ignores it and retries). This always-on cap halts the
-            # turn after N consecutive same-tool failures REGARDLESS of
-            # ``hard_stop_enabled``, mirroring the browser_failure_cap pattern.
-            # The fallback_directive gives the agent a concrete alternative.
+            self._no_progress.pop(signature, None)
+            # same_tool_failure counts DISTINCT args on one tool, so identical repeats (and a model
+            # following the steer's "different arguments" advice) never end the turn; for
+            # failure-tolerant tools a run of distinct red commands is diagnosis — warn, never halt.
             if (
-                self._effective_cap_for(tool_name) >= 1
-                and tool_name in self.config.spiral_prone_tools
-                and effective_streak >= self._effective_cap_for(tool_name)
-            ):
-                _cap = self._effective_cap_for(tool_name)
-                # When hard_stop_enabled is True on unattended platforms, distinct commands
-                # of failure-tolerant tools warn instead of halting (Teknium Sep 2026).
-                if self.config.hard_stop_enabled and tool_name in FAILURE_TOLERANT_TOOL_NAMES and exact_count < self.config.exact_failure_block_after:
-                    pass
-                else:
-                    self._session_hard_stopped.add(tool_name)
-                    directive = _fallback_directive_for(tool_name)
-                    decision = ToolGuardrailDecision(
-                        action="halt",
-                        code="spiral_prone_tool_failure_cap",
-                        message=(
-                            f"Stopped {tool_name}: it failed {effective_streak} times, "
-                            f"reaching the retry cap ({_cap}). "
-                            "This failure pattern is deterministic — retrying the same way "
-                            "will not fix it. Use the fallback directive below."
-                        ),
-                        tool_name=tool_name,
-                        count=effective_streak,
-                        signature=signature,
-                        fallback_directive=directive,
-                    )
-                    self._halt_decision = decision
-                    return decision
-
-            same_tool_halt_eligible = tool_name not in FAILURE_TOLERANT_TOOL_NAMES
-            if (
+                # Hard-stop widening (#89069 / #100849 bundle): the per-turn no-progress BLOCK above only
+                # covers tools in idempotent_tools, so a model replaying the same successful
+                # `terminal`/`skill_view` call with a byte-identical result ran until the iteration budget.
+                # The consecutive-identical streak is tool-agnostic; when hard stops are enabled, halt at
+                # the same idempotent_no_progress threshold. Pollers stay exempt (an unchanged poll is
+                # progress).
                 self.config.hard_stop_enabled
-                and same_tool_halt_eligible
+                and tool_name not in FAILURE_TOLERANT_TOOL_NAMES
                 and same_count >= self.config.same_tool_failure_halt_after
             ):
-                decision = ToolGuardrailDecision(
-                    action="halt",
-                    code="same_tool_failure_halt",
-                    message=(
-                        f"Stopped {tool_name}: it failed {same_count} times. "
-                        "Stop retrying the same failing tool path and choose a different approach."
-                    ),
-                    tool_name=tool_name,
-                    count=same_count,
-                    signature=signature,
-                    fallback_directive=_fallback_directive_for(tool_name),
-                )
-                self._halt_decision = decision
-                return decision
-
-            if (
-                self.config.warnings_enabled
-                and not throttled
-                and exact_count >= self.config.exact_failure_warn_after
-            ):
-                return ToolGuardrailDecision(
-                    action="warn",
-                    code="repeated_exact_failure_warning",
-                    message=(
-                        f"{tool_name} has failed {exact_count} times with identical arguments. "
-                        "This looks like a loop; inspect the error and change strategy "
-                        "instead of retrying it unchanged."
-                    ),
-                    tool_name=tool_name,
-                    count=exact_count,
-                    signature=signature,
-                    fallback_directive=_fallback_directive_for(tool_name),
-                )
-
-            if (
-                self.config.warnings_enabled
-                and same_count >= self.config.same_tool_failure_warn_after
-            ):
-                return ToolGuardrailDecision(
-                    action="warn",
-                    code="same_tool_failure_warning",
+                return self._decide("halt", "same_tool_failure_halt", tool_name, same_count, signature)
+            if warnings and not throttled and exact_count >= self.config.exact_failure_warn_after:
+                return self._decide("warn", "repeated_exact_failure_warning", tool_name, exact_count, signature)
+            if warnings and same_count >= self.config.same_tool_failure_warn_after:
+                return self._decide(
+                    "warn", "same_tool_failure_warning", tool_name, same_count, signature,
                     message=_tool_failure_recovery_hint(tool_name, same_count),
-                    tool_name=tool_name,
-                    count=same_count,
-                    signature=signature,
-                    fallback_directive=_fallback_directive_for(tool_name),
                 )
+            return ToolGuardrailDecision(tool_name=tool_name, count=exact_count, signature=signature)
 
-            return ToolGuardrailDecision(
-                tool_name=tool_name, count=exact_count, signature=signature
-            )
-
-        return self._record_success_after_call(tool_name, signature, result, args=args)
-
-    def _record_success_after_call(
-        self,
-        tool_name: str,
-        signature: ToolCallSignature,
-        result: str | None,
-        *,
-        args: Mapping[str, Any] | None = None,
-    ) -> ToolGuardrailDecision:
-        """Update failure-decay, mutation-progress, and idempotent-repeat state on success."""
         self._exact_failure_counts.pop(signature, None)
-        self._same_tool_failure_counts.pop(tool_name, None)
         self._same_tool_failure_sigs.pop(tool_name, None)
-        if tool_name in self._cross_turn_tool_failure_counts:
-            current = self._cross_turn_tool_failure_counts[tool_name]
-            is_spiral_prone = tool_name in self.config.spiral_prone_tools
-            if tool_name in self._session_hard_stopped:
-                pass
-            elif is_spiral_prone:
-                succ = self._cross_turn_success_streaks.get(tool_name, 0) + 1
-                if succ >= _successes_needed_to_decay(tool_name):
-                    if current <= 1:
-                        self._cross_turn_tool_failure_counts.pop(tool_name, None)
-                    else:
-                        self._cross_turn_tool_failure_counts[tool_name] = current - 1
-                    self._cross_turn_success_streaks.pop(tool_name, None)
-                else:
-                    self._cross_turn_success_streaks[tool_name] = succ
-            elif current <= 1:
-                self._cross_turn_tool_failure_counts.pop(tool_name, None)
-            else:
-                self._cross_turn_tool_failure_counts[tool_name] = current - 1
-
-        if tool_name in {"patch", "write_file"} or file_mutation_result_landed(tool_name, result):
+        # A successful mutation is progress for every failing signature still counted
+        # this turn. Pure loops never mutate between attempts, so the replay detector keeps its teeth.
+        if tool_name in PROGRESS_RESET_TOOL_NAMES or file_mutation_result_landed(tool_name, result):
             self._progress_since_failure.update(dict.fromkeys(self._exact_failure_counts, True))
-            self._same_tool_failure_counts.clear()
             self._same_tool_failure_sigs.clear()
+            # The state reads observe may have moved, so a read refused as unchanged runs again.
             self._no_progress.clear()
-            self._cross_turn_tool_failure_counts.pop("terminal", None)
-            self._cross_turn_tool_failure_counts.pop("execute_code", None)
-        elif _is_browser_tool(tool_name) and tool_name != "browser_navigate":
-            self._progress_since_failure.update(dict.fromkeys(self._exact_failure_counts, True))
-            self._same_tool_failure_counts.clear()
-            self._same_tool_failure_sigs.clear()
-            self._no_progress.clear()
-            self._cross_turn_tool_failure_counts.pop("browser_navigate", None)
-        elif tool_name in PROGRESS_RESET_TOOL_NAMES:
-            self._progress_since_failure.update(dict.fromkeys(self._exact_failure_counts, True))
-            self._same_tool_failure_counts.clear()
-            self._same_tool_failure_sigs.clear()
-            self._no_progress.clear()
-
-        replay_hash = _replay_result_hash(result) if self._tracks_successful_replay(tool_name, args or {}) else None
+        replay_hash = _replay_result_hash(result) if self._tracks_successful_replay(tool_name, args) else None
         if replay_hash is None:
             self._successful_streak_sig = None
             self._successful_streak_count = 0
@@ -1113,55 +500,23 @@ class ToolCallGuardrailController:
 
         result_hash = _result_hash(result, tool_name)
         previous = self._no_progress.get(signature)
-        repeat_count = 1
-        if previous is not None and previous[0] == result_hash:
-            repeat_count = previous[1] + 1
+        repeat_count = previous[1] + 1 if previous is not None and previous[0] == result_hash else 1
         self._no_progress[signature] = (result_hash, repeat_count)
-
-        if (
-            self.config.warnings_enabled
-            and repeat_count >= self.config.no_progress_warn_after
-        ):
-            return ToolGuardrailDecision(
-                action="warn",
-                code="idempotent_no_progress_warning",
-                message=(
-                    f"{tool_name} returned the same result {repeat_count} times. "
-                    "Use the result already provided or change the query instead of "
-                    "repeating it unchanged."
-                ),
-                tool_name=tool_name,
-                count=repeat_count,
-                signature=signature,
-            )
-
-        return ToolGuardrailDecision(
-            tool_name=tool_name, count=repeat_count, signature=signature
-        )
+        if warnings and repeat_count >= self.config.no_progress_warn_after:
+            return self._decide("warn", "idempotent_no_progress_warning", tool_name, repeat_count, signature)
+        return ToolGuardrailDecision(tool_name=tool_name, count=repeat_count, signature=signature)
 
     def _is_idempotent(self, tool_name: str) -> bool:
-        if tool_name in self.config.mutating_tools:
-            return False
         return tool_name in self.config.idempotent_tools
 
-    def _effective_cap_for(self, tool_name: str) -> int:
-        """Return the effective spiral-failure cap for *tool_name*."""
-        caps = self.config.per_tool_failure_caps
-        if tool_name in caps and caps[tool_name] >= 1:
-            return caps[tool_name]
-        return self.config.spiral_failure_cap
-
-    def observe_identical_call(
-        self,
-        tool_name: str,
-        args: Mapping[str, Any] | None,
-        result: str | None,
-    ) -> str | None:
-        """Back-compat wrapper around :meth:`observe_call` for callers wanting only the notice."""
-        return self.observe_call(tool_name, args, result).notice
-
     def _tracks_successful_replay(self, tool_name: str, args: Mapping[str, Any]) -> bool:
-        """Whether an identical-args success counts toward the successful-replay streak."""
+        """Whether an identical-args success counts toward the successful-replay streak.
+
+        Read-only tools (the idempotent set, or no side effect such as ``read_terminal``) have the
+        result-based detectors; execution/navigation tools,
+        pollers and read-only ``action`` calls legitimately re-run while their subject moves, so
+        only identical-result evidence may stop them.
+        """
         action = args.get("action")
         return not (
             self._is_idempotent(tool_name)
@@ -1173,58 +528,28 @@ class ToolCallGuardrailController:
         )
 
     def observe_call(
-        self,
-        tool_name: str,
-        args: Mapping[str, Any] | None,
-        result: str | None,
-        *,
-        tool_call_id: str = "",
-        failed: bool = False,
+        self, tool_name: str, args: Mapping[str, Any] | None, result: str | None,
+        *, tool_call_id: str = "", failed: bool = False,
     ) -> IdenticalCallObservation:
         """Track consecutive identical calls; return notice + dedupe stub info.
 
-        Two independent outputs from the same consecutive-streak tracker:
-
-        - ``notice``: the compact loop-breaker notice, fired when the SAME
-          tool is called with identical canonical arguments AND returns an
-          identical result for the ``STALL_GUARD_IDENTICAL_CALL_THRESHOLD``-th
-          (and every subsequent) consecutive time within the turn. Purely
-          observational — never blocks the call. Allowlisted pollers
-          (``is_stall_guard_repeatable``) are exempt from the NOTICE.
-        - ``stub``: a short reference replacement for the CURRENT result,
-          produced from the 2nd consecutive identical call whose fresh result
-          is byte-identical to the previous one. The tool still executed —
-          only the context representation is deduplicated, so polling
-          semantics are preserved (a changed result flows through whole and
-          resets the streak). Pollers are NOT exempt from stubbing: for a
-          poller, an identical result means nothing changed, which is exactly
-          when the stub saves the most context and loses nothing. Results
-          under ``IDENTICAL_RESULT_STUB_MIN_CHARS`` and failed/error results
-          are never stubbed, and only plain-string results are considered.
-
-        Any intervening different call or changed result resets the streak.
-        Callers substitute/append at tool RESULT construction time, which is
-        cache-safe: tool results are append-only and never mutate
-        already-sent context.
+        ``notice`` fires from the threshold-th consecutive identical (tool, args, result) call
+        (observational, pollers exempt). ``stub`` replaces the CURRENT result from the 2nd byte-identical
+        repeat — the tool still executed, only the context representation is deduplicated, so polling
+        semantics survive; pollers are NOT exempt here since an unchanged poll is where it saves most.
         """
         is_plain_str = isinstance(result, str)
         signature = ToolCallSignature.from_call(tool_name, _coerce_args(args))
         result_hash = _result_hash(result, tool_name) if is_plain_str else ""
 
-        if (
-            is_plain_str
-            and self._identical_streak_sig == signature
-            and self._identical_streak_result_hash == result_hash
-        ):
+        if is_plain_str and (signature, result_hash) == (self._identical_streak_sig, self._identical_streak_result_hash):
             self._identical_streak_count += 1
         else:
-            # New streak (or non-string result, which never forms a streak —
-            # multimodal content lists pass through untouched).
+            # New streak; non-string (multimodal) results never form one.
             self._identical_streak_sig = signature if is_plain_str else None
             self._identical_streak_result_hash = result_hash
             self._identical_streak_count = 1 if is_plain_str else 0
             self._identical_streak_first_call_id = tool_call_id or ""
-
         count = self._identical_streak_count
 
         notice = kind = None
@@ -1260,12 +585,7 @@ class ToolCallGuardrailController:
             kind = "identical_success_streak"
 
         stub = None
-        if (
-            is_plain_str
-            and count >= 2
-            and not failed
-            and len(result) >= IDENTICAL_RESULT_STUB_MIN_CHARS
-        ):
+        if is_plain_str and count >= 2 and not failed and len(result) >= IDENTICAL_RESULT_STUB_MIN_CHARS:
             stub = self._build_result_reference_stub(tool_name, args)
         if steer is not None:
             notice = toolguard_note(steer)  # the steer supersedes the advisory notice it escalates
@@ -1306,28 +626,13 @@ class ToolCallGuardrailController:
         return None
 
     def record_persisted_result(self, tool_call_id: str, file_path: str) -> None:
-        """Remember the spillover path a persisted result was saved to.
-
-        When the first occurrence of a result entered context as a
-        persisted-output preview, a later reference stub must carry the
-        spillover file path so the reference can't dangle.
-        """
+        """Remember the spillover path a persisted result was saved to."""
         if tool_call_id and file_path:
             self._persisted_result_paths[tool_call_id] = file_path
 
-    def _build_result_reference_stub(
-        self, tool_name: str, args: Mapping[str, Any] | None
-    ) -> str:
-        """Build the reference stub replacing a byte-identical duplicate result.
-
-        Carries the tool name + a canonical-args preview so that even if
-        context compression later evicts the referenced result, the model
-        still knows WHAT the call was (cheap dangling-reference mitigation).
-        """
-        try:
-            args_preview = canonical_tool_args(_coerce_args(args))
-        except TypeError:
-            args_preview = "{}"
+    def _build_result_reference_stub(self, tool_name: str, args: Mapping[str, Any] | None) -> str:
+        """Reference stub for a byte-identical duplicate result (tool + args preview)."""
+        args_preview = canonical_tool_args(_coerce_args(args))
         if len(args_preview) > _RESULT_STUB_ARGS_PREVIEW_CHARS:
             args_preview = args_preview[:_RESULT_STUB_ARGS_PREVIEW_CHARS] + "…"
         first_id = self._identical_streak_first_call_id
@@ -1339,92 +644,39 @@ class ToolCallGuardrailController:
         )
         spill_path = self._persisted_result_paths.get(first_id) if first_id else None
         if spill_path:
-            stub += (
-                f"\n[The referenced result was persisted to: {spill_path} — "
-                "page through it with read_file if you need the full content.]"
-            )
+            stub += f"\n[The referenced result was persisted to: {spill_path} — page through it with read_file if you need the full content.]"
         return stub
 
     def _check_loop_cap(
-        self,
-        tool_name: str,
-        args: Mapping[str, Any],
-        signature: ToolCallSignature,
+        self, tool_name: str, args: Mapping[str, Any], signature: ToolCallSignature,
     ) -> ToolGuardrailDecision | None:
-        """Enforce and advance the per-turn runaway-loop counters.
-
-        Returns a ``block`` decision when the cap is already reached, otherwise
-        increments the relevant counter for the allowed call and returns
-        ``None``. A cap of 0 disables that limit entirely. Counters reset each
-        turn via ``reset_for_turn``.
-        """
-        caps = self.config.loop_caps
-
-        if tool_name == "web_search":
-            cap = caps.max_web_searches
-            if cap and self._turn_web_search_count >= cap:
-                decision = ToolGuardrailDecision(
-                    action="block",
-                    code="loop_web_search_cap",
-                    message=(
-                        f"Blocked web_search: this turn has already made {cap} "
-                        "web searches, the per-turn limit. This looks like a "
-                        "runaway search loop. Work with the results you already "
-                        "have and give the user your answer."
-                    ),
-                    tool_name=tool_name,
-                    count=self._turn_web_search_count,
-                    signature=signature,
-                )
-                self._halt_decision = decision
-                return decision
-            self._turn_web_search_count += 1
+        """Block once a per-turn cap is reached (BEFORE the call, so the (cap+1)-th is refused), else advance
+        the counter and return None. delegate_task control actions spawn nothing and keep working after the cap."""
+        spec = _LOOP_CAPS.get(tool_name)
+        if spec is None:
             return None
-
-        if tool_name == "delegate_task":
-            cap = caps.max_subagents
-            if not cap:
-                return None
-            spawn_count = _subagent_spawn_count(args)
-            if spawn_count == 0:
-                # Control action (list/steer/stop) — spawns nothing. Never
-                # block: once the spawn cap is hit, steering/stopping the
-                # existing children is exactly what should still work.
-                return None
-            if self._turn_subagent_count >= cap:
-                decision = ToolGuardrailDecision(
-                    action="block",
-                    code="loop_subagent_cap",
-                    message=(
-                        f"Blocked delegate_task: this turn has already spawned "
-                        f"{self._turn_subagent_count} subagents (limit {cap}). "
-                        "This looks like a runaway delegation loop. Finish the "
-                        "work with the results you have and answer the user."
-                    ),
-                    tool_name=tool_name,
-                    count=self._turn_subagent_count,
-                    signature=signature,
-                )
-                self._halt_decision = decision
-                return decision
-            self._turn_subagent_count += spawn_count
-            return None
-
+        cap_field, count_attr, code = spec
+        cap, count = getattr(self.config.loop_caps, cap_field), getattr(self, count_attr)
+        increment = 1 if tool_name == "web_search" else (_subagent_spawn_count(args) if cap else 0)
+        if increment and cap and count >= cap:
+            return self._decide("block", code, tool_name, count, signature, cap=cap)
+        setattr(self, count_attr, count + increment)
         return None
 
 
 def toolguard_synthetic_result(decision: ToolGuardrailDecision) -> str:
-    """Build a synthetic role=tool content string for a blocked or steered tool call."""
+    """Build a synthetic role=tool content string for a blocked or steered tool call. A steer is a
+    harness refusal (nothing failed), so failure classifiers never count it."""
     body: dict[str, Any] = {"error": decision.message, "guardrail": decision.to_metadata()}
     if decision.action == "steer":
         body.update({"error": toolguard_note(decision), GUARDRAIL_REFUSAL_KEY: True})
-    if decision.fallback_directive:
-        body["fallback_directive"] = decision.fallback_directive
     return json.dumps(body, ensure_ascii=False)
 
 
 def append_tool_result_note(result: Any, note: str) -> Any:
-    """Append ``note`` as its own paragraph to a tool result in its own shape."""
+    """Append ``note`` as its own paragraph to a tool result in its own shape: a string gets it
+    concatenated, a multimodal envelope on its text part (image blocks untouched), a content-part
+    list as a new text part. Any other value is returned unchanged rather than raising."""
     if _is_multimodal_tool_result(result):
         _append_subdir_hint_to_multimodal(result, "\n\n" + note)
         return result
@@ -1438,10 +690,7 @@ def append_tool_result_note(result: Any, note: str) -> Any:
 def toolguard_note(decision: ToolGuardrailDecision) -> str:
     """The bracketed guidance line a warn/steer/halt decision adds to a tool result."""
     label = {"halt": "Tool loop hard stop", "steer": "Tool loop steer"}.get(decision.action, "Tool loop warning")
-    note = f"[{label}: {decision.code}; count={decision.count}; {decision.message}]"
-    if decision.fallback_directive:
-        note += f"\n[Fallback directive: {decision.fallback_directive}]"
-    return note
+    return f"[{label}: {decision.code}; count={decision.count}; {decision.message}]"
 
 
 def append_toolguard_guidance(result: Any, decision: ToolGuardrailDecision) -> Any:
@@ -1449,25 +698,6 @@ def append_toolguard_guidance(result: Any, decision: ToolGuardrailDecision) -> A
     if decision.action not in {"warn", "halt"} or not decision.message:
         return result
     return append_tool_result_note(result, toolguard_note(decision))
-
-
-def append_non_retryable_notice(result: str, notice: str) -> str:
-    """Attach a non-retryable diagnostic without splitting a JSON tool result."""
-    if not isinstance(result, str) or not notice or "Non-retryable:" in result:
-        return result
-    text = result
-    stripped = text.strip()
-    payload = safe_json_loads(stripped) if stripped.startswith("{") else None
-    if isinstance(payload, dict):
-        error = payload.get("error")
-        if isinstance(error, str):
-            payload["error"] = f"{error}{notice}"
-        elif not error:
-            payload["error"] = notice.strip()
-        else:
-            payload["non_retryable"] = notice.strip()
-        return json.dumps(payload, ensure_ascii=False)
-    return text + notice
 
 
 def _tool_failure_recovery_hint(tool_name: str, count: int) -> str:
@@ -1490,81 +720,8 @@ def _tool_failure_recovery_hint(tool_name: str, count: int) -> str:
     )
 
 
-# #744/#785 — concise, structured fallback directives keyed by tool name.
-# Unlike _tool_failure_recovery_hint (which is a free-text nudge), these are
-# short imperative phrases suitable for structured consumption by the agent
-# loop or policy interceptors: "use <alternative> instead".
-_TOOL_FALLBACK_DIRECTIVE: dict[str, str] = {
-    "read_file": "use search_files to locate the file, or vision_analyze for binary/image files",
-    "terminal": "run a read-only diagnostic (pwd, ls) before retrying, or switch to read_file/patch; for timeouts, use background=true with notify_on_complete=true instead of retrying in foreground",
-    "execute_code": "install missing packages via terminal, or verify the interpreter/venv first",
-    "web_search": "try web_extract on a known URL, or refine the query terms",
-    "web_extract": "try web_search to find alternative URLs, or use the browser tool",
-    "search_files": "no results found repeatedly — switch strategy: (a) use target=files mode instead of content, (b) broaden the directory path, (c) try a different glob pattern instead of regex, or (d) ask the user for the correct path",
-    "patch": "use read_file to verify the exact text before patching, or use write_file",
-    "write_file": "verify the directory exists with terminal, or use patch for targeted edits; for parse-errors, fix the syntax in the content argument — the same malformed content will fail identically on retry",
-    "process": "use process action=list to find the correct session_id before retrying",
-    "process_manage": "use process_manage action=list to find the correct session_id before retrying",
-    "todo": "use todo action=list to check current items before retrying",
-    "todo_list": "use todo_list action=list to check current items before retrying",
-    "cronjob": "use cronjob action=list to inspect scheduled jobs before retrying",
-    "cronjob_manage": "use cronjob_manage action=list to inspect scheduled jobs before retrying",
-    "tour": "use tour action=list to inspect available tour steps",
-    "gui_tour": "use gui_tour action=list to inspect available tour steps",
-    "tip": "verify tip identifier or category before retrying",
-    "show_tip": "verify tip identifier or category before retrying",
-    # #739 — media tools: a failed visual call is usually a bad path/format or an
-    # unavailable provider, not something a blind retry fixes. Route to a check
-    # or a text fallback instead of spiraling on the same call.
-    "vision_analyze": "verify the image path exists and is a supported format (png/jpg/webp) with read_file, or proceed from a text description instead of retrying",
-    "image_generate": "report the visual blocker and supply a text description/placeholder instead of retrying, or verify the prompt and image-provider configuration",
-    "video_analyze": "verify the video path and format with read_file, or work from a text summary of the video instead of retrying",
-    "video_generate": "report the visual blocker and supply a text placeholder instead of retrying, or verify the prompt and video-provider configuration",
-    # #745 — browser tools: a deterministic browser failure (backend down, nav
-    # timeout, stale ref) does not recover on a blind retry. Route to the
-    # web_extract/web_search text fallback or a fresh snapshot instead of
-    # re-driving the browser.
-    "browser_navigate": "use web_extract or web_search for this URL instead of re-navigating; the page-text fallback is in the last result",
-    "browser_click": "re-run browser_snapshot to refresh element refs, or extract the page text with web_extract instead of retrying the same ref",
-    "browser_type": "re-run browser_snapshot to refresh element refs, or extract the page text with web_extract instead of retrying the same ref",
-    "browser_console": "the JS eval failed deterministically; read values via browser_snapshot or extract the page with web_extract instead of re-evaluating",
-    # #1185 — tool_call (deferred-tool invocation) failures spiral because the
-    # agent retries the same failing deferred call (wrong args schema, tool
-    # unavailable, provider rejection) instead of switching strategy. Route
-    # to a search/describe refresh or a core tool rather than blind-retrying.
-    "tool_call": "do not retry the same deferred tool with the same args — run tool_search for an alternative, use tool_describe to validate the schema first, or invoke a core tool (terminal/read_file/search_files) instead",
-    # #1187 — tool_describe is the middle step of the search→describe→call
-    # chain; when it fails the agent has no schema to invoke the deferred tool.
-    # Re-running tool_search refreshes the catalog; retrying the same name is
-    # deterministic and won't recover.
-    "tool_describe": "the schema lookup is not resolving — re-run tool_search to refresh the catalog, verify the exact tool name/spelling from the search results, and do not keep describing the same failing name",
-    # #1186 — memory failures (94/21 sessions, 11-deep) regressed from
-    # #1135/#1136. The store may be busy/locked (transient) or genuinely
-    # failed; blind retries don't recover. Distinguish transient from hard
-    # failure, retry once if busy, else skip-and-continue.
-    "memory": "memory operation failed repeatedly — distinguish busy/locked (transient, retry once) from genuine failure (non-retryable); if not transient, memory tools are unavailable this session — proceed without them and log the unmet persistence need",
-}
-
-# #745 — generic fallback for any browser_* tool not explicitly listed above.
-_BROWSER_FALLBACK_DIRECTIVE = (
-    "stop re-driving the browser; use web_extract/web_search on the target URL, "
-    "or work from the page text already retrieved, instead of retrying"
-)
-
-
-def _is_browser_tool(tool_name: str) -> bool:
-    """Whether ``tool_name`` is a browser tool subject to the browser retry cap."""
-    return tool_name.startswith("browser_")
-
-
-def _fallback_directive_for(tool_name: str) -> str:
-    """Return a concise fallback directive for a failing tool, or empty string."""
-    directive = _TOOL_FALLBACK_DIRECTIVE.get(tool_name)
-    if directive is not None:
-        return directive
-    if _is_browser_tool(tool_name):
-        return _BROWSER_FALLBACK_DIRECTIVE
-    return ""
+def _ordinal(count: int) -> str:
+    return f"{count}{'th' if 11 <= count % 100 <= 13 else {1: 'st', 2: 'nd', 3: 'rd'}.get(count % 10, 'th')}"
 
 
 def _drives_live_ui(tool_name: str) -> bool:
@@ -1575,28 +732,6 @@ def _drives_live_ui(tool_name: str) -> bool:
 
 def _coerce_args(args: Mapping[str, Any] | None) -> Mapping[str, Any]:
     return args if isinstance(args, Mapping) else {}
-
-
-def _merge_per_tool_caps(raw: Any, defaults: dict[str, int]) -> dict[str, int]:
-    """Parse the ``per_tool_failure_caps`` config section (#1825).
-
-    Accepts a mapping of ``{tool_name: cap}`` from config.yaml and merges it
-    over the defaults. Invalid entries (non-int, negative) are silently
-    dropped so a typo in config doesn't crash the agent loop.
-    """
-    if not isinstance(raw, Mapping):
-        return dict(defaults)
-    merged = dict(defaults)
-    for key, value in raw.items():
-        if not isinstance(key, str):
-            continue
-        try:
-            parsed = int(value)
-        except (TypeError, ValueError):
-            continue
-        if parsed >= 1:
-            merged[key] = parsed
-    return merged
 
 
 # execute_code reports per-call kernel bookkeeping — a running `kernel.execution_count` and wall-clock
@@ -1614,23 +749,8 @@ def _without_execute_code_metadata(parsed: Any) -> Any:
     return cleaned
 
 
-def _canonical_json(value: Any) -> str:
-    """Return sorted compact JSON for parsed tool output."""
-    return json.dumps(
-        value,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-        default=str,
-    )
-
-
-def _ordinal(count: int) -> str:
-    return f"{count}{'th' if 11 <= count % 100 <= 13 else {1: 'st', 2: 'nd', 3: 'rd'}.get(count % 10, 'th')}"
-
-
-# Keys whose values a repeated state-changing call legitimately refreshes;
-# everything else in its result must match for the call to count as a replay.
+# Keys whose values a repeated state-changing call legitimately refreshes (the new resource's id,
+# link or timestamp); everything else in its result must match for the call to count as a replay.
 _IDENTIFIER_KEYS = frozenset({"id", "ids", "uuid", "guid", "url", "uri", "href", "link", "etag", "timestamp", "created", "updated"})
 _IDENTIFIER_KEY_SUFFIXES = ("_id", "_ids", "_url", "_uri", "_at", "_ts", "Id", "Ids", "Url", "At")
 
@@ -1648,7 +768,9 @@ def _without_identifiers(value: Any) -> Any:
 
 
 def _replay_result_hash(result: Any) -> str:
-    """Fingerprint of a successful result for the successful-replay streak."""
+    """Fingerprint of a successful result for the successful-replay streak: identifier fields
+    (``comment_id``, ``url``, ``created_at``) are dropped, so a re-posted comment still matches
+    while a poll whose progress or state changed does not."""
     parsed = result if isinstance(result, (dict, list)) else safe_json_loads(result or "")
     if parsed is None:
         return _sha256(str(result or ""))
@@ -1668,67 +790,31 @@ _BOOL_WORDS = {w: True for w in ("1", "true", "yes", "on", "enabled")} | {w: Fal
 
 
 def _as_bool(value: Any, default: bool) -> bool:
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
+    if isinstance(value, (bool, int, float)):
         return bool(value)
     if isinstance(value, str):
-        lowered = value.strip().lower()
-        if lowered in {"1", "true", "yes", "on", "enabled"}:
-            return True
-        if lowered in {"0", "false", "no", "off", "disabled"}:
-            return False
+        return _BOOL_WORDS.get(value.strip().lower(), default)
     return default
 
 
-def _positive_int(value: Any, default: int) -> int:
-    if value is None:
-        return default
+def _int_at_least(value: Any, default: int, minimum: int) -> int:
+    """junk/None/below-minimum fall back to default (caps use minimum 0 so 0 = disabled)."""
     try:
         parsed = int(value)
     except (TypeError, ValueError):
         return default
-    return parsed if parsed >= 1 else default
-
-
-def _non_negative_int(value: Any, default: int) -> int:
-    """Parse a session-cap value. 0 is a valid (disable) value; negatives and
-    junk fall back to the default. Used for caps where 0 means DISABLE (e.g.
-    the browser failure cap), unlike ``_positive_int``."""
-    if value is None:
-        return default
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError):
-        return default
-    return parsed if parsed >= 0 else default
+    return parsed if parsed >= minimum else default
 
 
 def _subagent_spawn_count(args: Mapping[str, Any]) -> int:
-    """How many subagents a single delegate_task call spawns.
-
-    delegate_task runs in one of two modes: a batch (``tasks`` is a non-empty
-    list, one child per item) or a single task (``goal``). Count the batch size
-    when present, otherwise 1, so the session subagent cap reflects real spawns
-    rather than delegate_task invocations. Control actions (list/steer/stop)
-    spawn nothing and must not consume the cap.
-    """
-    action = ""
-    if isinstance(args, Mapping):
-        action = str(args.get("action") or "").strip().lower()
-    if action in {"list", "steer", "stop"}:
+    """Subagents one delegate_task call spawns: ``len(tasks)`` for a non-empty batch, else 1; control actions 0."""
+    if str(args.get("action") or "").strip().lower() in ("list", "steer", "stop"):
         return 0
-    tasks = args.get("tasks") if isinstance(args, Mapping) else None
-    if isinstance(tasks, list) and tasks:
-        return len(tasks)
-    return 1
+    tasks = args.get("tasks")
+    return len(tasks) if isinstance(tasks, list) and tasks else 1
 
 
 def _sha256(value: str) -> str:
-    # surrogatepass: tool results scraped from the web can carry unpaired
-    # UTF-16 surrogates (e.g. half of a mathematical-bold pair); a strict
-    # encode raises and takes down the whole conversation loop. The hash only
-    # needs deterministic bytes, not valid UTF-8.
+    # surrogatepass: web-scraped results can carry unpaired UTF-16 surrogates; a
+    # strict encode would raise and take down the conversation loop.
     return hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()

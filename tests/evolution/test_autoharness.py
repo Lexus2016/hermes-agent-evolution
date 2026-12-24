@@ -423,3 +423,26 @@ def test_run_autoharness_loop_multi_cycle() -> None:
     assert results[1].accepted is True
     assert results[1].cycle_index == 2
     assert results[1].candidate_report.passed is True
+
+
+def test_llm_synthesizer_is_called_and_its_spec_used() -> None:
+    prompts: list[str] = []
+
+    def synthesizer(prompt: str) -> str:
+        prompts.append(prompt)
+        return json.dumps({
+            "skill_name": "from_llm",
+            "test_cases": [{
+                "test_id": "llm_1", "name": "n", "input_data": {}, "expected_behavior": "b",
+                "assertions": [],
+            }],
+        })
+
+    spec = synthesize_harness_spec(
+        {"name": "x", "description": "does a thing"},
+        llm_synthesizer=synthesizer,
+        context={"cycle": 7},
+    )
+
+    assert spec.skill_name == "from_llm"
+    assert '"cycle": 7' in prompts[0]

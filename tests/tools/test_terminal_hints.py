@@ -95,28 +95,6 @@ class TestBoundedScan:
             assert annotate_failure("x", 1, "boom") is None
 
 
-class TestTerminalIntegration:
-    """The hint lands in the terminal result dict under 'hint'."""
-
-    def test_hint_field_wired(self):
-        # Exercise the wiring path shape without a live environment: the
-        # result assembly guards on returncode != 0 and no exit_note.
-        from tools import terminal_tool_result
-        # simulate: interpret gives None, hints give a value. Exit 127 now has a
-        # shell-level note (#1452); use a code with no semantic table entry.
-        note = terminal_tool_result._interpret_exit_code("python x.py", 3)
-        assert note is None
-        hint = annotate_failure("python x.py", 127, "bash: python: command not found")
-        assert hint and "python3" in hint
-
-    def test_exit_note_suppresses_pattern_hint(self):
-        # grep exit 1 is informational; annotate_failure must not be reached
-        # for it in the wiring (exit_note wins). Just verify the semantics
-        # table still covers it.
-        from tools import terminal_tool_result
-        assert terminal_tool_result._interpret_exit_code("grep foo bar.txt", 1) is not None
-
-
 class TestWrapperCdFailure:
     """A 126 from the session wrapper's own ``cd`` is a missing working directory, not chmod."""
 
@@ -144,6 +122,7 @@ class TestWrapperCdFailure:
     def test_other_126s_keep_the_not_executable_hints(self, out):
         hint = annotate_failure("./run.sh", 126, out) or ""
         assert "chmod" in hint or "Permission denied" in hint
+
 
 
 class TestMaskedSuccess:
@@ -175,6 +154,17 @@ class TestMaskedSuccess:
             "FAILED tests/test_x.py::test_y - AssertionError\n= 3 failed in 1.2s\n",
         )
         assert hint is not None
+
+    @pytest.mark.parametrize("failure", ["1 failed", "0 failed, 1 error", "0 failed, 1 file CRASHED"])
+    def test_runner_summary_survives_later_success(self, failure):
+        line = f"=== Summary: 2 files, 3 tests passed, {failure}; FAILED: 1 of 2 files (100% complete) in 0.5s (2 workers) ==="
+        cmd = "scripts/run_tests.sh tests/test_a.py; echo done"
+        hint = annotate_masked_success(cmd, "progress\n" * 600 + line + "\ndone")
+        assert hint and "reported" in hint and "exit_code" in hint
+        for quoted in ('bash "scripts/run_tests.sh" tests/a.py; echo done', "scripts/run_tests.sh; echo done"):
+            assert annotate_masked_success(quoted, line) == hint
+        assert not annotate_masked_success("cat test.log; echo done", line)
+        assert not annotate_masked_success(cmd, "=== Summary: 2 files, 3 tests passed, 0 failed (100% complete) in 0.5s (2 workers) ===")
 
     def test_bare_command_not_flagged(self):
         # No pipe, no ||: exit 0 with error-looking output is not our call.

@@ -19,12 +19,6 @@ class _BillErr(Exception):
         super().__init__("key limit exceeded")
         self.status_code = 403
 
-class _OverErr(Exception):
-    """503 overload error."""
-    def __init__(self):
-        super().__init__("Service overloaded")
-        self.status_code = 503
-
 def _agent(mx=10):
     with (patch("model_tools.get_tool_definitions", return_value=_td("terminal")),
           patch("model_tools.check_toolset_requirements", return_value={}),
@@ -42,8 +36,8 @@ def _agent(mx=10):
     return a
 
 def _fb():
-    return (patch("agent.conversation_loop.jittered_backoff", return_value=0.01),
-            patch("agent.conversation_loop.adaptive_rate_limit_backoff", side_effect=lambda r, **k: (0.01, None)))
+    return (patch("agent.retry_utils.jittered_backoff", return_value=0.01),
+            patch("agent.retry_utils.adaptive_rate_limit_backoff", side_effect=lambda r, **k: (0.01, None)))
 
 
 # #1264 — billing error with no fallback fails fast with billing guidance
@@ -57,19 +51,6 @@ def test_billing_error_no_fallback_fails():
     assert result["failed"] is True
     assert result["failure_reason"] == "billing"
     assert agent.client.chat.completions.create.call_count == 1
-
-
-# #1263 — overload breaker emits status when no fallback is available
-
-def test_overload_breaker_emits_status_no_fallback():
-    agent = _agent()
-    agent.client.chat.completions.create.side_effect = [_OverErr(), _OverErr(), _mr("done")]
-    msgs = []
-    jb, arb = _fb()
-    with jb, arb, patch.object(agent, "_buffer_status", side_effect=lambda m: msgs.append(m)), \
-         patch.object(agent, "_persist_session"), patch.object(agent, "_save_trajectory"), patch.object(agent, "_cleanup_task_resources"):
-        agent.run_conversation("hello")
-    assert any("circuit breaker" in s.lower() for s in msgs), f"Got: {msgs}"
 
 
 # #1265 — per-session refusal escalation

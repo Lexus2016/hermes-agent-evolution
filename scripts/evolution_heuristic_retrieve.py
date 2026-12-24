@@ -26,11 +26,14 @@ gates usefulness, rather than averaging with it.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
+
+logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = "1"
 
@@ -167,6 +170,7 @@ def retrieve(
                 score = max(0.0, min(1.0, float(raw)))
                 source = "judge"
             except Exception:
+                logger.debug("retrieve: using the fallback after an error", exc_info=True)
                 score = None
                 source = "evidence"
         if score is None:

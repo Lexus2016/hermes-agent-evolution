@@ -14,12 +14,7 @@ from typing import Any, Dict, List, Optional
 # See #81141.
 _PLACEHOLDER_GOAL_RE = re.compile(r"^(todo|task\s*\d+)$", re.IGNORECASE)
 _TEMPLATE_MARKER_RE = re.compile(
-    # Double-brace {{...}} is unambiguous template syntax (issue #139).
-    r"\{\{[A-Za-z][A-Za-z0-9]*(?:[ _-][A-Za-z0-9]+)*\}\}"
-    r"|<[A-Za-z][A-Za-z0-9]*(?:[ _-][A-Za-z0-9]+)+>"
-    r"|\{[A-Za-z][A-Za-z0-9]*(?:[ _-][A-Za-z0-9]+)+\}"
-    r"|[<{](?:date|current_date|today)[>}]",
-    re.IGNORECASE,
+    r"<[A-Za-z][A-Za-z0-9]*(?:[ _-][A-Za-z0-9]+)+>|\{[A-Za-z][A-Za-z0-9]*(?:[ _-][A-Za-z0-9]+)+\}"
 )
 _MIN_BATCH_GOAL_LEN = 10
 

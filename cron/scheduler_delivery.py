@@ -19,6 +19,7 @@ from typing import Any, List, Optional
 
 from gateway.inbound_reply_context import record_cron_delivery, recording_cron_delivery
 from gateway.outbound.targets import unknown_platform_error
+from gateway.session_context import mask_session_context
 from cron import inbox as _inbox
 
 
@@ -97,12 +98,6 @@ def _resolve_origin(job: dict) -> Optional[dict]:
     next tick re-loaded the same poisoned origin and crashed identically until the field was patched
     manually (#18722).
     """
-    try:
-        sched_resolve = getattr(_sched, "_resolve_origin", None)
-        if sched_resolve is not None and sched_resolve is not _resolve_origin:
-            return sched_resolve(job)
-    except NameError:
-        pass
     origin = job.get("origin")
     if isinstance(origin, dict) and origin.get("platform") and origin.get("chat_id"):
         # Jobs stamped before non-push origins stopped being captured (#69304): the api_server
@@ -803,9 +798,8 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
     None means the target's durable receipt is settled (or a failure notice was recorded as
     ``suppressed`` — a durable disposition, never a send — and flagged on the job); anything
     else is an explicit unverified status string so Optional[str] callers cannot misreport
-    admission as delivery. ``profile`` is ``""`` for the job's own profile. There is no
-    second-writer fallback: a target whose authority is not ready gets the payload parked under
-    the same delivery id (``cron.bot_chat_legacy.defer``) and admitted by a later tick.
+    admission as delivery. ``profile`` is ``""`` for the job's own profile. No second writer: a payload
+    nothing admitted is parked under its delivery id (``cron.bot_chat_legacy.park``) for a later tick.
     """
     import hashlib
     import json
@@ -815,6 +809,7 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
     from bots.live_delivery import (
         deliver_to_live_owner, find_canonical_live_owner, read_delivery_result,
     )
+    from cron.bot_chat_legacy import deferrable_failure, park
 
     job_id = job.get("id", "?")
     profile_label = profile or "(own)"
@@ -851,15 +846,16 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
             try:
                 owner = find_canonical_live_owner(home)
             except ValueError:  # the target's gateway is down or starting: not a disposition
-                from cron.bot_chat_legacy import defer
-                defer(key, job, content, home, for_failure=for_failure)
-                job.setdefault("_bot_chat_delivery_receipts", {})[target] = {"status": "queued", "delivery_id": key}
-                return f"{target} queued (receipt {key}): target profile not running; admitted once it is"
+                return park(job, key, content, home, target, for_failure=for_failure, why="target profile not running")
             if owner is None:
                 return f"bot-chat delivery to profile '{profile_label}' unverified: no canonical Bot Chat"
-            # A failure notice rides as ``diagnostic`` so the target's reply stays muted.
-            receipt = deliver_to_live_owner(home, owner, message, delivery_id=key,
-                **({"notification_category": "diagnostic"} if for_failure else {}))
+            try:  # A failure notice rides as ``diagnostic`` so the target's reply stays muted.
+                receipt = deliver_to_live_owner(home, owner, message, delivery_id=key, presentation="notice",
+                    **({"notification_category": "diagnostic"} if for_failure else {}))
+            except Exception as exc:
+                if (why := deferrable_failure(exc)) is None:
+                    raise  # possibly admitted: keeps the unverified outcome
+                return park(job, key, content, home, target, for_failure=for_failure, why=why)
         if (receipt["message"] != message
                 or receipt.get("notification_category", "result") != ("diagnostic" if for_failure else "result")):
             raise ValueError("delivery id already belongs to a different payload")
@@ -1127,16 +1123,17 @@ def _cron_delivery_notify_enabled(cfg: Optional[dict]) -> bool:
 
 
 def _record_delivery_verification(job: dict, unverified_targets: list) -> None:
-    """Persist ``last_delivery_unverified``: list of ``platform:chat_id[:thread_id]`` targets acked with no
-    evidence, or None, alongside queued Bot Chat receipts and ``last_delivery_reached_none`` (from the
-    transient ``_delivery_reached_none``: no target received a failed delivery). Never raises."""
+    """Persist targets acked without evidence, queued Bot Chat receipts and which execution
+    failed to reach any target, so a later manual run cannot inherit that result. Never raises."""
     new_value = list(unverified_targets) or None
     queued = {target: receipt for target, receipt in
               job.get("_bot_chat_delivery_receipts", {}).items()
               if receipt["status"] in ("queued", "claimed")} or None
+    reached_none = job.pop("_delivery_reached_none", None) or None
     values = {key: value for key, value in {
         "last_delivery_unverified": new_value, "last_delivery_queued": queued,
-        "last_delivery_reached_none": job.pop("_delivery_reached_none", None) or None,
+        "last_delivery_reached_none": reached_none,
+        "last_delivery_reached_none_execution_id": job.get("execution_id") if reached_none else None,
     }.items() if (job.get(key) or None) != value}
     if not values:
         return
@@ -1182,6 +1179,8 @@ class _TargetDelivery:
     # is not — so the queue gate keys on this flag, not on widening a string set.
     live_retryable: Optional[bool] = None
     standalone_in_flight: bool = False  # the standalone send may have delivered (timeout, lost answer, partial)
+    run_session_id: Optional[str] = None  # the agent run's own session when this send is its answer (#165500)
+    shared_routes: bool = False
 
     @property
     def is_relay(self) -> bool:
@@ -1216,17 +1215,17 @@ def _resolve_target_transport(
     from gateway.delivery import DeliveryTransport, resolve_delivery_transport
     target_adapters = adapters
     transport = None
-    if isinstance(adapters, _preflight.SharedRouteAdapters):
-        # Credentialless satellite: the primary adapter serves THIS target only when an exact
-        # primary route maps it to this profile; a miss fails closed below.
-        # See #101113.
+    if isinstance(adapters, _preflight.SharedRouteAdapters) and adapters.owns(platform):
+        # The profile's own bot on this platform: its own adapter and config, never the primary's.
+        own = adapters.get(platform)
+        target_adapters = {platform: own} if own is not None else {}
+    elif isinstance(adapters, _preflight.SharedRouteAdapters):
+        # Only an exact route lends a native bot (#101113); otherwise check Relay against this profile.
         shared = adapters.get(platform, target)
-        target_adapters = {platform: shared} if shared is not None else {}
+        target_adapters = {platform: shared} if shared is not None else adapters.relay_adapters()
         if shared is not None:
-            # The PRIMARY's route authorized this exact native adapter. The satellite's own
-            # ``platforms.<p>`` block describes a connector it never runs (no credential), so
-            # neither its absence nor ``enabled: false`` may veto the shared transport; only its
-            # non-credential settings (continuable surface, reply mode) are kept (#89302, #103701).
+            # Primary's route authorized this adapter; satellite's absent/disabled ``platforms.<p>``
+            # must not veto it — keep only its non-credential settings (#89302, #103701).
             from dataclasses import replace
             from gateway.config import PlatformConfig
             own = config.platforms.get(platform)
@@ -1315,25 +1314,23 @@ def _live_route_metadata(t: _TargetDelivery) -> tuple[Optional[str], dict, dict]
         }
         media_metadata = {"direct_messages_topic_id": str(thread_id), "notify": t.notify_delivery}
     else:
-        # Forum-style topic or non-topic target: message_thread_id.
-        # Put thread_id in *route_metadata* (not just the DeliveryTarget) deliberately — the
-        # DeliveryRouter's private-chat topic detection (gateway/delivery.py) demands a reply anchor when
-        # thread_id is absent from metadata; cron deliveries have no inbound reply anchor, so the metadata
-        # key bypasses that check and lets the adapter route via a plain message_thread_id. See #52060.
+        # Explicit thread_id bypasses the router's private-chat reply-anchor check: cron has none (#52060).
         route_thread_id = str(thread_id) if thread_id is not None else None
         route_metadata = {"job_id": job["id"], "notify": t.notify_delivery}
-        # A named private-DM topic stays on the target only: the router resolves the name
-        # (ensure_dm_topic) and refreshes it on "thread not found" only when metadata carries no
-        # thread routing key (#80483).
+        # Leave named DM topics on the target so the router can resolve and refresh them (#80483).
         if route_thread_id and _named_dm_topic(t) is None:
             route_metadata["thread_id"] = route_thread_id
         media_metadata = {"notify": t.notify_delivery}
         if thread_id:
             media_metadata["thread_id"] = thread_id
 
-    # Relay egress discriminators (scope_id / user_id) from the persisted origin: the adapter's caches are cold
-    # after a restart. See cron/scheduler_delivery_origin.py.
     _origin.stamp_origin_discriminators(t, route_metadata, media_metadata)
+    if t.is_relay and t.shared_routes:
+        # Replies belong to the job owner, not the last profile to use this chat.
+        from hermes_cli.profiles import get_active_profile_name
+        route_metadata["profile"] = media_metadata["profile"] = get_active_profile_name()
+    # Name the run's session: a channel keeping a transcript per delivery (mobile push) links it, not a copy.
+    route_metadata.update({"session_id": t.run_session_id} if t.run_session_id else {})
     return route_thread_id, route_metadata, media_metadata
 
 
@@ -1551,6 +1548,7 @@ def _seed_live_delivery_sessions(t: _TargetDelivery, delivered_message_id) -> No
         enabled=t.mirror_this_target and not thread_seeded and not inchannel_seeded)
 
 
+@mask_session_context()
 def _deliver_via_live_adapter(
     t: _TargetDelivery, cleaned_text: str, media_files: list, *, target_errors: list,
     delivery_errors: list, unverified_targets: list,
@@ -1579,12 +1577,9 @@ def _deliver_via_live_adapter(
                 unverified_targets=unverified_targets,
             )
 
-        # Send extracted media files as native attachments via the live adapter, using the same
-        # DM-topic-aware routing as the text send (#22773 — media previously used a bare thread_id and
-        # landed in the General lane for private DM topics). Skip on an in-flight confirmation timeout: the
-        # gateway loop is contended, so each media send would also block its 30s budget, and the text
-        # payload is already assumed delivered (#38922). Record the skipped attachments so the drop is
-        # visible rather than silently lost.
+        # Match the text send's DM-topic routing (#22773). After a confirmation timeout the
+        # contended loop would also stall each media send for 30s (#38922): assume the text
+        # landed, skip attachments and record the loss.
         if (topic_name := _named_dm_topic(t)) is not None and adapter_ok and not timed_out:
             adapter_ok = _resolve_named_dm_topic(
                 t, topic_name, media_metadata, delivery_errors, len(media_files), refresh=False) or bool(text_to_send)
@@ -1614,8 +1609,7 @@ def _deliver_via_live_adapter(
 def _deliver_standalone(
     t: _TargetDelivery, content: str, media_files: list, target_errors: list, delivery_errors: list,
 ) -> Optional[bool]:
-    """Standalone fallback for a target the live lane did not deliver; True once the text was sent,
-    in full or in part (a split send that failed after a chunk landed)."""
+    """True when the text landed (even partially), may have landed or is queued for replay."""
     job = t.job
     if t.is_relay:
         # Relay owns the destination and credential; a native retry could duplicate — fail closed.
@@ -1648,10 +1642,10 @@ def _deliver_standalone(
                 "Job '%s': NOT queueing %s for post-reconnect redelivery — the standalone "
                 "send may have delivered the payload; a replay could duplicate it",
                 job["id"], t.where)
-        else:
+        elif not (result or {}).get("permanent"):  # refused for good: a replay would only be refused again
             # A satellite profile's worker has no platform token, so standalone cannot stand in
             # for a live adapter that is only waiting to reconnect: keep the payload for that adapter.
-            _queue_for_live_reconnect(t, content, media_files, delivery_errors)
+            return _queue_for_live_reconnect(t, content, media_files, delivery_errors)
         # A partial send's head is on screen at this target, so the run did reach someone; so may
         # a send whose answer was lost (explicit ``uncertain``, or no result at all: timeout, raise).
         return partial or (t.standalone_in_flight and (result is None or result.get("delivery") == "uncertain"))
@@ -1776,6 +1770,7 @@ def _prepare_target_delivery(
         job=job, platform=platform, platform_name=platform_name, chat_id=chat_id,
         thread_id=thread_id, transport=transport, pconfig=pconfig, runtime_adapter=runtime_adapter,
         target_adapters=target_adapters, config=config, loop=loop, notify_delivery=notify_delivery,
+        shared_routes=isinstance(adapters, _preflight.SharedRouteAdapters),
         origin=origin, origin_target=origin_target, origin_user_id=origin_user_id,
         is_dm_target=is_dm_target, mirror_text=mirror_text, mirror_this_target=mirror_this_target,
         in_channel_surface=in_channel_surface, inchannel_continuable=inchannel_continuable,
@@ -1805,28 +1800,6 @@ def _unresolved_delivery_outcome(job: dict, for_failure: bool, skipped: list) ->
     return msg
 
 
-def _apply_job_delivery_verbosity(
-    job: dict, targets: list[dict], content: str, *, success: bool,
-) -> tuple[Any, Optional[str], bool]:
-    """Shape *content* per job/target verbosity; returns ``(user_cfg, content, suppressed)``."""
-    user_cfg = None
-    with contextlib.suppress(Exception):
-        user_cfg = _sched.load_config()
-    resolve_fn = getattr(_sched, "_resolve_delivery_verbosity", None)
-    apply_fn = getattr(_sched, "_apply_delivery_verbosity", None)
-    if resolve_fn and apply_fn:
-        verbosity = resolve_fn(job, [t.get("chat_id") for t in targets], user_cfg or {})
-        shaped = apply_fn(verbosity, content, success=success)
-        if shaped is None:
-            logger.info(
-                "Job '%s': delivery suppressed (delivery_verbosity=silent on success)",
-                job.get("name", job.get("id", "?")),
-            )
-            return user_cfg, None, True
-        content = shaped
-    return user_cfg, content, False
-
-
 def _should_wrap_cron_response(job: dict, user_cfg: Any) -> bool:
     """Whether to wrap delivered output in the cron header/footer. A bool per-job
     ``wrap_response`` overrides the global ``cron.wrap_response`` (read from the active
@@ -1841,22 +1814,12 @@ def _should_wrap_cron_response(job: dict, user_cfg: Any) -> bool:
 
 
 def _deliver_result(
-    job: dict,
-    content: str,
-    adapters=None,
-    loop=None,
-    *,
-    for_failure: bool = False,
-    success: Optional[bool] = None,
+    job: dict, content: str, adapters=None, loop=None, *, for_failure: bool = False
 ) -> Optional[str]:
     """Deliver job output to the configured target(s). With ``adapters``/``loop`` (gateway
     running) the live adapter is tried first (E2EE rooms can't use the standalone HTTP path), then
     standalone fallback. ``for_failure=True`` routes failure-category notices through the job's
     ``failure_deliver`` override when present (NS-788). Returns None on success, else an error."""
-    if success is not None:
-        for_failure = not success
-    else:
-        success = not for_failure
     job.pop("_bot_chat_delivery_receipts", None)
     job.pop("_notification_all_targets_suppressed", None)
     skipped: list = []
@@ -1867,20 +1830,19 @@ def _deliver_result(
         _record_delivery_verification(job, [])
         return outcome
 
-    # ── Delivery verbosity (issue #924) ──────────────────────────────────
-    # Error deliveries always pass untouched so silent/result_only never swallow alerts.
-    user_cfg, content, suppressed = _apply_job_delivery_verbosity(job, targets, content, success=success)
-    if suppressed or content is None:
-        return None
-
-    # Restart-safe workers have no live gateway adapters: hand the send back via durable queue.
+    # Restart-safe workers have no live gateway adapters: hand the send back through a durable
+    # queue so the current or replacement gateway performs it with relay/E2EE parity. The execution
+    # id is the idempotency key (the queue never retries an uncertain claimed send). Match on THIS
+    # job's own attempt: a worker's script may dispatch another job in-process (`hermes cron run`),
+    # and that nested delivery must not be keyed under the outer execution id.
     external_execution = os.environ.get("_HERMES_CRON_EXTERNAL_WORKER", "")
     if (external_execution and adapters is None
             and external_execution == str(job.get("execution_id") or "")
             and any(target["platform"] not in (BOT_CHAT_PLATFORM, ROOM_PLATFORM, _inbox.INBOX_PLATFORM) for target in targets)):
-        from cron.delivery_queue import enqueue_and_wait, get_status
+        from cron.delivery_queue import enqueue_worker_delivery, get_status
         _record_delivery_verification(job, [])
-        error = enqueue_and_wait(external_execution, job, content, for_failure=for_failure)
+        error = enqueue_worker_delivery(
+            external_execution, job, content, for_failure=for_failure, target_count=len(targets))
         delivery_status = get_status(external_execution)
         if delivery_status and delivery_status["status"] == "suppressed":
             job["_notification_all_targets_suppressed"] = True
@@ -1891,9 +1853,10 @@ def _deliver_result(
 
     from gateway.config import load_gateway_config
 
-    if user_cfg is None:
-        with contextlib.suppress(Exception):
-            user_cfg = _sched.load_config()
+    # user_cfg is loaded either way: the wrap decision and the delivery settings below reuse it.
+    user_cfg = None
+    with contextlib.suppress(Exception):
+        user_cfg = _sched.load_config()
     wrap_response = _should_wrap_cron_response(job, user_cfg)
     # Mark live sends FINAL so the platform pushes them (Telegram "important" mode mutes otherwise).
     notify_delivery = _cron_delivery_notify_enabled(user_cfg)
@@ -2005,12 +1968,11 @@ def _deliver_result(
         if t is None:
             continue
         t.force_document = "[[as_document]]" in content  # the job output, never the wrapped job name
+        t.run_session_id = None if for_failure else job.get("_run_session_id")  # a notice is not the run's text
         target_errors: list = []
         delivered = t.live_adapter_ready and _deliver_via_live_adapter(
-            t, cleaned_delivery_content, media_files,
-            target_errors=target_errors, delivery_errors=delivery_errors,
-            unverified_targets=unverified_targets,
-        )
+            t, cleaned_delivery_content, media_files, target_errors=target_errors,
+            delivery_errors=delivery_errors, unverified_targets=unverified_targets)
         reached += bool(delivered or _deliver_standalone(t, cleaned_delivery_content, media_files, target_errors, delivery_errors))
 
     # Filter-time drops apply to every target; report them once. A run whose every target was

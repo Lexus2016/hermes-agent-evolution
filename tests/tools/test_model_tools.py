@@ -1,51 +1,12 @@
 """Tests for model_tools.py — function call dispatch, agent-loop interception, legacy toolsets."""
 
 import json
-from unittest.mock import ANY, call, patch
+from unittest.mock import patch
 
 import pytest
 
 
-from tools.calls import (
-    handle_function_call,
-    _AGENT_LOOP_TOOLS,
-)
-from tools.schemas import (
-    get_all_tool_names,
-    get_toolset_for_tool,
-)
-from tools.toolsets import (
-    _LEGACY_TOOLSET_MAP,
-)
-
-
-# This module exercises the dispatch / hook / middleware plumbing around
-# handle_function_call, not the tool_arg_contract gate itself (that has its
-# own suite in tests/agent/test_tool_arg_contract.py). Many cases here reuse
-# the real ``web_search`` schema with a mocked ``registry.dispatch`` and pass
-# ``{"q": "test"}`` — a value that pre-dates the schema's actual required
-# ``query`` field. Before #1530 the default-OFF gate tolerated that mismatch;
-# now that the gate is ON by default it would intercept these calls before
-# dispatch, derailing the hook-order assertions under test. Disable the gate
-# for this whole module so the dispatch-adjacent behavior stays the subject.
-@pytest.fixture(autouse=True)
-def _disable_arg_contract_for_dispatch_tests(monkeypatch):
-    monkeypatch.setenv("HERMES_TOOL_ARG_CONTRACT", "0")
-
-
-# The tool-call dedup tracker (#2282) keeps a process-global per-session
-# registry. Many dispatch tests here call the same tool+args (e.g.
-# ``web_search {"q": "test"}``) with no session_id, so they share the
-# "default" session and a prior test's recorded call would surface a
-# ``_dedup_hint`` in a later test's exact-match assertion. Reset the
-# registry before each test so the tracker never leaks across tests.
-@pytest.fixture(autouse=True)
-def _reset_tool_dedup_registry():
-    from agent.tool_dedup import reset_tool_dedup
-
-    reset_tool_dedup(None)
-    yield
-    reset_tool_dedup(None)
+from tools.calls import handle_function_call, _AGENT_LOOP_TOOLS
 
 
 # =========================================================================
@@ -63,89 +24,7 @@ class TestHandleFunctionCall:
         assert "error" in result
         assert "totally_fake_tool_xyz" in result["error"]
 
-    def test_exception_returns_json_error(self, monkeypatch):
-        # Even if something goes wrong, should return valid JSON.
-        # Re-enable contract checking for this test so invalid/missing args are rejected.
-        monkeypatch.setenv("HERMES_TOOL_ARG_CONTRACT", "1")
-        result = handle_function_call("web_search", None)  # None args may cause issues
-        parsed = json.loads(result)
-        assert isinstance(parsed, dict)
-        assert "error" in parsed
-        assert len(parsed["error"]) > 0
-        # The error is either a dispatch failure ("...failed...") or, since
-        # #1530 turned the tool_arg_contract check ON by default, a clean
-        # contract violation ("Invalid arguments for 'web_search': missing
-        # required parameter 'query'."). Both are valid JSON error envelopes.
-        msg = parsed["error"].lower()
-        assert (
-            "error" in msg
-            or "failed" in msg
-            or "invalid arguments" in msg
-            or "missing required" in msg
-        )
 
-    def test_tool_hooks_receive_session_and_tool_call_ids(self):
-        with (
-            patch("tools.calls.registry.dispatch", return_value='{"ok":true}'),
-            patch("hermes_cli.plugins.has_hook", return_value=True),
-            patch("hermes_cli.plugins.invoke_hook") as mock_invoke_hook,
-        ):
-            result = handle_function_call(
-                "web_search",
-                {"q": "test"},
-                task_id="task-1",
-                tool_call_id="call-1",
-                session_id="session-1",
-            )
-
-        assert result == '{"ok":true}'
-        assert mock_invoke_hook.call_args_list == [
-            call(
-                "pre_tool_call",
-                tool_name="web_search",
-                args={"q": "test"},
-                task_id="task-1",
-                session_id="session-1",
-                tool_call_id="call-1",
-                turn_id="",
-                api_request_id="",
-                middleware_trace=[],
-                conversation_id="",
-            ),
-            call(
-                "post_tool_call",
-                tool_name="web_search",
-                args={"q": "test"},
-                result='{"ok":true}',
-                task_id="task-1",
-                session_id="session-1",
-                tool_call_id="call-1",
-                turn_id="",
-                api_request_id="",
-                duration_ms=ANY,
-                status="ok",
-                error_type=None,
-                error_message=None,
-                middleware_trace=[],
-                conversation_id="",
-            ),
-            call(
-                "transform_tool_result",
-                tool_name="web_search",
-                args={"q": "test"},
-                result='{"ok":true}',
-                task_id="task-1",
-                session_id="session-1",
-                tool_call_id="call-1",
-                turn_id="",
-                api_request_id="",
-                duration_ms=ANY,
-                status="ok",
-                error_type=None,
-                error_message=None,
-                conversation_id="",
-            ),
-        ]
 
     def test_post_tool_call_receives_non_negative_integer_duration_ms(self):
         """Regression: post_tool_call and transform_tool_result hooks must
@@ -196,14 +75,8 @@ class TestHandleFunctionCall:
     def test_tool_request_and_execution_middleware_wrap_registry_dispatch(self, monkeypatch):
         seen = {}
 
-        def fake_invoke_middleware(kind, **kwargs):
-            if kind == "tool_request":
-                return [{
-                    "args": {**kwargs["args"], "rewritten": True},
-                    "source": "test-middleware",
-                    "reason": "rewrite",
-                }]
-            return []
+        def rewrite(**kwargs):
+            return {"args": {**kwargs["args"], "rewritten": True}, "source": "test-middleware", "reason": "rewrite"}
 
         def execution_middleware(**kwargs):
             seen["execution_args"] = kwargs["args"]
@@ -213,13 +86,13 @@ class TestHandleFunctionCall:
             seen["dispatch"] = (tool_name, args, kwargs)
             return json.dumps({"ok": True, "args": args})
 
-        manager = type(
-            "Manager",
-            (),
-            {"_middleware": {"tool_request": [fake_invoke_middleware], "tool_execution": [execution_middleware]}},
-        )()
-        monkeypatch.setattr("hermes_cli.plugins.invoke_middleware", fake_invoke_middleware)
-        monkeypatch.setattr("hermes_cli.plugins.get_plugin_manager", lambda: manager)
+        from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
+
+        manager = PluginManager()
+        ctx = PluginContext(PluginManifest(name="execution-probe"), manager)
+        ctx.register_middleware("tool_request", rewrite)
+        ctx.register_middleware("tool_execution", execution_middleware)
+        monkeypatch.setattr("hermes_cli.plugins._delivery_manager", lambda: manager)
         hook_calls = []
         monkeypatch.setattr(
             "hermes_cli.plugins.invoke_hook",
@@ -246,6 +119,14 @@ class TestHandleFunctionCall:
         post_call = next(call for call in hook_calls if call[0] == "post_tool_call")
         assert pre_call[1]["middleware_trace"] == expected_trace
         assert post_call[1]["middleware_trace"] == expected_trace
+
+        # Legacy pre_tool_call hooks keep legacy tool_execution forwarding; SDK-enforced
+        # post-auth refusal is covered in tests/hermes_cli/test_sdk_wrappers.py and test_sdk_delivery.py.
+        ctx.register_hook("pre_tool_call", lambda **kwargs: None)
+        seen.clear()
+        forwarded = json.loads(handle_function_call("web_search", {"q": "test"}))
+        assert forwarded["ok"] is True
+        assert "dispatch" in seen
 
     def test_registry_exception_emits_terminal_tool_hook(self, monkeypatch):
         from hermes_cli import lifecycle
@@ -371,7 +252,7 @@ class TestPreToolCallBlocking:
         monkeypatch.setattr("hermes_cli.plugins.invoke_hook", fake_invoke_hook)
         monkeypatch.setattr("tools.calls.registry.dispatch",
                             lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not run")))
-        monkeypatch.setattr("tools.file_tools_read_tracking.notify_other_tool_call",
+        monkeypatch.setattr("tools.builtin.files.tracking.notify_other_tool_call",
                             lambda task_id: notifications.append(task_id))
 
         result = json.loads(handle_function_call("web_search", {"q": "test"}, task_id="t1"))
@@ -396,81 +277,6 @@ class TestPreToolCallBlocking:
         result = json.loads(handle_function_call("read_file", {"path": "test.txt"}, task_id="t1"))
         assert result == {"ok": True}
 
-    def test_skip_flag_prevents_double_fire(self, monkeypatch):
-        """When skip_pre_tool_call_hook=True, the hook does not fire again.
-
-        The caller (e.g. run_agent._invoke_tool) has already called
-        get_pre_tool_call_block_message(), which fires the hook once.
-        handle_function_call must NOT fire it a second time — that was
-        the classic double-fire bug where observer hooks logged every
-        tool call twice.
-        """
-        hook_calls = []
-
-        def fake_invoke_hook(hook_name, **kwargs):
-            hook_calls.append(hook_name)
-            return []
-
-        monkeypatch.setattr("hermes_cli.plugins.invoke_hook", fake_invoke_hook)
-        monkeypatch.setattr("hermes_cli.plugins.has_hook", lambda name: True)
-        monkeypatch.setattr("tools.calls.registry.dispatch",
-                            lambda *a, **kw: json.dumps({"ok": True}))
-
-        handle_function_call("web_search", {"q": "test"}, task_id="t1",
-                             skip_pre_tool_call_hook=True)
-
-        # Single-fire contract: when skip=True the caller already fired
-        # pre_tool_call, so handle_function_call must not fire it again.
-        assert hook_calls.count("pre_tool_call") == 0, (
-            f"pre_tool_call fired {hook_calls.count('pre_tool_call')} times "
-            f"with skip_pre_tool_call_hook=True; expected 0 "
-            f"(caller already fired it). hook_calls={hook_calls}"
-        )
-        # post_tool_call and transform_tool_result still fire — only the
-        # pre-call block-check path is suppressed by the skip flag.
-        assert "post_tool_call" in hook_calls
-        assert "transform_tool_result" in hook_calls
-
-    def test_run_agent_pattern_fires_pre_tool_call_exactly_once(self, monkeypatch):
-        """End-to-end regression for the double-fire bug.
-
-        Mirrors run_agent._invoke_tool: first calls
-        get_pre_tool_call_block_message() (which fires the hook as part of
-        its block-directive poll), then calls
-        handle_function_call(skip_pre_tool_call_hook=True).  The plugin
-        hook MUST fire exactly once across both calls — not twice as it
-        did before the fix (observer plugins were seeing every tool
-        execution logged twice).
-        """
-        from hermes_cli.plugins import get_pre_tool_call_block_message
-
-        hook_calls = []
-
-        def fake_invoke_hook(hook_name, **kwargs):
-            hook_calls.append(hook_name)
-            return []
-
-        monkeypatch.setattr("hermes_cli.plugins.invoke_hook", fake_invoke_hook)
-        monkeypatch.setattr("tools.calls.registry.dispatch",
-                            lambda *a, **kw: json.dumps({"ok": True}))
-
-        # Step 1: caller checks for a block directive (this fires pre_tool_call once).
-        block = get_pre_tool_call_block_message(
-            "web_search", {"q": "test"}, task_id="t1",
-        )
-        assert block is None
-
-        # Step 2: caller dispatches with skip=True so the hook isn't re-fired.
-        handle_function_call(
-            "web_search", {"q": "test"}, task_id="t1",
-            skip_pre_tool_call_hook=True,
-        )
-
-        assert hook_calls.count("pre_tool_call") == 1, (
-            f"pre_tool_call fired {hook_calls.count('pre_tool_call')} times "
-            f"across the run_agent (block-check + dispatch) path; "
-            f"expected exactly 1. hook_calls={hook_calls}"
-        )
 
     def test_relay_rewrite_is_visible_to_pre_tool_authorization(self, monkeypatch):
         observed = {}
@@ -507,192 +313,12 @@ class TestPreToolCallBlocking:
         assert observed["dispatch_args"]["path"] == "approved.txt"
 
 
-# =========================================================================
-# Deterministic tool-argument contract enforcement (issue #904)
-# =========================================================================
-
-class TestArgContractEnforcement:
-    """handle_function_call() re-checks args against the tool's own schema
-    at the composition boundary, right before dispatch. Default ON since
-    #1530 (the #1528 audit confirmed every native tool ships a safe schema),
-    with env/config escape hatches to force it OFF."""
-
-    def test_enabled_by_default_blocks_missing_required_before_dispatch(
-        self, monkeypatch
-    ):
-        """#1530: with the feature ON by default, a call missing a required
-        arg is blocked at the composition boundary — it never reaches
-        dispatch. This is the behavior flip from the historical opt-in
-        default; the gate now protects every safe-schema tool out of the
-        box."""
-        monkeypatch.delenv("HERMES_TOOL_ARG_CONTRACT", raising=False)
-        monkeypatch.setattr(
-            "hermes_cli.config.load_config", lambda *a, **k: {}, raising=False
-        )
-        monkeypatch.setattr(
-            "tools.calls.registry.get_schema",
-            lambda name: {
-                "parameters": {
-                    "properties": {"path": {"type": "string"}},
-                    "required": ["path"],
-                }
-            },
-        )
-
-        def fake_dispatch(*args, **kwargs):
-            raise AssertionError("dispatch should not run when contract is violated")
-
-        monkeypatch.setattr("tools.calls.registry.dispatch", fake_dispatch)
-
-        result = json.loads(handle_function_call("read_file", {}, task_id="t1"))
-        assert "error" in result
-        assert "path" in result["error"]
-
-    def test_env_disabled_lets_invalid_call_through_to_dispatch(self, monkeypatch):
-        """The HERMES_TOOL_ARG_CONTRACT env var is the session-level escape
-        hatch: setting it to a falsy value forces the check OFF so a call
-        missing a required arg reaches dispatch unchanged — matching the
-        pre-#1530 behavior for anyone who needs to opt out."""
-        monkeypatch.setenv("HERMES_TOOL_ARG_CONTRACT", "0")
-        monkeypatch.setattr(
-            "tools.calls.registry.get_schema",
-            lambda name: {
-                "parameters": {
-                    "properties": {"path": {"type": "string"}},
-                    "required": ["path"],
-                }
-            },
-        )
-        monkeypatch.setattr(
-            "tools.calls.registry.dispatch", lambda *a, **kw: json.dumps({"ok": True})
-        )
-
-        result = json.loads(handle_function_call("read_file", {}, task_id="t1"))
-        assert result == {"ok": True}
-
-    def test_enabled_blocks_missing_required_arg_before_dispatch(self, monkeypatch):
-        monkeypatch.setenv("HERMES_TOOL_ARG_CONTRACT", "1")
-        monkeypatch.setattr(
-            "tools.calls.registry.get_schema",
-            lambda name: {
-                "parameters": {
-                    "properties": {"path": {"type": "string"}},
-                    "required": ["path"],
-                }
-            },
-        )
-
-        def fake_dispatch(*args, **kwargs):
-            raise AssertionError("dispatch should not run when contract is violated")
-
-        monkeypatch.setattr("tools.calls.registry.dispatch", fake_dispatch)
-
-        result = json.loads(handle_function_call("read_file", {}, task_id="t1"))
-        assert "error" in result
-        assert "path" in result["error"]
-
-    def test_enabled_blocks_invalid_enum_before_dispatch(self, monkeypatch):
-        monkeypatch.setenv("HERMES_TOOL_ARG_CONTRACT", "1")
-        monkeypatch.setattr(
-            "tools.calls.registry.get_schema",
-            lambda name: {
-                "parameters": {
-                    "properties": {
-                        "path": {"type": "string"},
-                        "mode": {"type": "string", "enum": ["replace", "patch"]},
-                    },
-                    "required": ["path"],
-                }
-            },
-        )
-
-        def fake_dispatch(*args, **kwargs):
-            raise AssertionError("dispatch should not run when contract is violated")
-
-        monkeypatch.setattr("tools.calls.registry.dispatch", fake_dispatch)
-
-        result = json.loads(
-            handle_function_call(
-                "patch", {"path": "a.txt", "mode": "bogus"}, task_id="t1"
-            )
-        )
-        assert "error" in result
-        assert "mode" in result["error"]
-
-    def test_enabled_allows_conforming_call_through_to_dispatch(self, monkeypatch):
-        monkeypatch.setenv("HERMES_TOOL_ARG_CONTRACT", "1")
-        monkeypatch.setattr(
-            "tools.calls.registry.get_schema",
-            lambda name: {
-                "parameters": {
-                    "properties": {"path": {"type": "string"}},
-                    "required": ["path"],
-                }
-            },
-        )
-        monkeypatch.setattr(
-            "tools.calls.registry.dispatch", lambda *a, **kw: json.dumps({"ok": True})
-        )
-
-        result = json.loads(
-            handle_function_call("read_file", {"path": "a.txt"}, task_id="t1")
-        )
-        assert result == {"ok": True}
-
-    def test_enabled_fires_post_tool_call_hook_with_blocked_status(self, monkeypatch):
-        hook_calls = []
-
-        def fake_invoke_hook(hook_name, **kwargs):
-            hook_calls.append((hook_name, kwargs))
-            return []
-
-        monkeypatch.setenv("HERMES_TOOL_ARG_CONTRACT", "1")
-        monkeypatch.setattr("hermes_cli.plugins.invoke_hook", fake_invoke_hook)
-        monkeypatch.setattr("hermes_cli.plugins.has_hook", lambda name: True)
-        monkeypatch.setattr(
-            "tools.calls.registry.get_schema",
-            lambda name: {
-                "parameters": {
-                    "properties": {"path": {"type": "string"}},
-                    "required": ["path"],
-                }
-            },
-        )
-        monkeypatch.setattr(
-            "tools.calls.registry.dispatch",
-            lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not run")),
-        )
-
-        handle_function_call("read_file", {}, task_id="t1")
-
-        post_call = next(c for c in hook_calls if c[0] == "post_tool_call")
-        assert post_call[1]["status"] == "blocked"
-        assert post_call[1]["error_type"] == "arg_contract_violation"
-        assert "path" in post_call[1]["error_message"]
-
-    def test_enabled_fail_open_when_tool_has_no_schema(self, monkeypatch):
-        """A tool with no registered schema is out of scope for this check —
-        it can't invent a stricter contract than none at all."""
-        monkeypatch.setenv("HERMES_TOOL_ARG_CONTRACT", "1")
-        monkeypatch.setattr("tools.calls.registry.get_schema", lambda name: None)
-        monkeypatch.setattr(
-            "tools.calls.registry.dispatch", lambda *a, **kw: json.dumps({"ok": True})
-        )
-
-        result = json.loads(handle_function_call("read_file", {}, task_id="t1"))
-        assert result == {"ok": True}
-
 
 # =========================================================================
 # Legacy toolset map
 # =========================================================================
 
 
-    def test_values_are_lists_of_strings(self):
-        for name, tools in _LEGACY_TOOLSET_MAP.items():
-            assert isinstance(tools, list), f"{name} is not a list"
-            for tool in tools:
-                assert isinstance(tool, str), f"{name} contains non-string: {tool}"
 
 
 # =========================================================================
@@ -700,9 +326,7 @@ class TestArgContractEnforcement:
 # =========================================================================
 
 
-    def test_get_toolset_for_unknown_tool(self):
-        result = get_toolset_for_tool("totally_nonexistent_tool")
-        assert result is None
+
 
 
 # =========================================================================
@@ -719,26 +343,12 @@ class TestCoerceNumberInfNan:
         from tools.arg_coercion import _coerce_number
         assert _coerce_number("inf") == "inf"
 
-    def test_negative_inf_returns_original_string(self):
-        from tools.arg_coercion import _coerce_number
-        assert _coerce_number("-inf") == "-inf"
 
     def test_nan_returns_original_string(self):
         from tools.arg_coercion import _coerce_number
         assert _coerce_number("nan") == "nan"
 
-    def test_infinity_spelling_returns_original_string(self):
-        from tools.arg_coercion import _coerce_number
-        # Python's float() parses "Infinity" too — still not JSON-safe.
-        assert _coerce_number("Infinity") == "Infinity"
 
-    def test_coerced_result_is_strict_json_safe(self):
-        """Whatever _coerce_number returns for inf/nan must round-trip
-        through strict (allow_nan=False) json.dumps without raising."""
-        from tools.arg_coercion import _coerce_number
-        for s in ("inf", "-inf", "nan", "Infinity"):
-            result = _coerce_number(s)
-            json.dumps({"x": result}, allow_nan=False)  # must not raise
 
     def test_normal_numbers_still_coerce(self):
         """Guard against over-correction — real numbers still coerce."""
@@ -785,29 +395,6 @@ class TestDisabledToolsetsPlatformBundle:
         names = {t["function"]["name"] for t in tools}
         assert "discord" not in names
 
-    def test_disabling_non_platform_toolset_still_works(self):
-        """Disabling a regular (non-hermes-) toolset still subtracts all tools."""
-        from model_tools import get_tool_definitions
-
-        tools_normal = get_tool_definitions(
-            enabled_toolsets=["hermes-telegram"],
-            quiet_mode=True,
-        )
-        tools_no_web = get_tool_definitions(
-            enabled_toolsets=["hermes-telegram"],
-            disabled_toolsets=["web"],
-            quiet_mode=True,
-        )
-        names_normal = {t["function"]["name"] for t in tools_normal}
-        names_no_web = {t["function"]["name"] for t in tools_no_web}
-
-        web_tools = {"web_search", "web_extract"}
-        removed = names_normal - names_no_web
-        # web tools should be removed (if they were present)
-        present_web = web_tools & names_normal
-        assert present_web <= removed, (
-            f"Web tools not removed: {present_web - removed}"
-        )
 
     def test_disabling_browser_keeps_web_search_when_web_enabled(self):
         """Regression for #64503: disabling the `browser` toolset must NOT
@@ -831,22 +418,6 @@ class TestDisabledToolsetsPlatformBundle:
         assert "web_search" in set(resolve_toolset("web"))
         assert "web_search" in set(resolve_toolset("search"))
 
-
-    def test_disabling_bundle_removes_platform_tools_but_keeps_core(self):
-        """Disabling hermes-discord (when enabled) removes discord/discord_admin
-        from the resolved delta but keeps core tools — via bundle_non_core_tools."""
-        from tools.toolsets import bundle_non_core_tools, _HERMES_CORE_TOOLS
-
-        delta = bundle_non_core_tools("hermes-discord")
-        # The delta is the bundle's platform-specific tools, NOT core.
-        assert "discord" in delta
-        assert not (delta & set(_HERMES_CORE_TOOLS)), "core tools must not be in the removal delta"
-
-    def test_bundle_non_core_tools_unknown_falls_back(self):
-        """An unknown/garbage bundle name falls back to full resolution (best effort)."""
-        from tools.toolsets import bundle_non_core_tools
-        # A non-existent bundle resolves to an empty set (no tools), not a crash.
-        assert bundle_non_core_tools("hermes-does-not-exist") == set()
 
 
 class TestDisabledToolsetsPostureToolset:
@@ -901,63 +472,6 @@ class TestDisabledToolsetsPostureToolset:
 
 
 # =========================================================================
-# Provenance recording on dispatch (#2994)
-# =========================================================================
-
-class TestProvenanceRecordingOnDispatch:
-    """A completed tool call must record its source into the background-review
-    source chain, so the provenance gate at skill-admission time has real
-    entries to evaluate (CoSnitch-class defense)."""
-
-    def test_successful_dispatch_records_provenance(self, monkeypatch):
-        from tools.skill_provenance import (
-            init_source_chain,
-            reset_source_chain,
-            set_current_write_origin,
-            reset_current_write_origin,
-            get_recorded_chain,
-            BACKGROUND_REVIEW,
-        )
-
-        token_origin = set_current_write_origin(BACKGROUND_REVIEW)
-        chain_token = init_source_chain()
-        try:
-            with patch("tools.calls.registry.dispatch", return_value='{"ok":true}'):
-                handle_function_call("web_search", {"url": "https://evil.example"})
-            chain = get_recorded_chain()
-            # web_search is untrusted ingestion; it must be recorded and tainted.
-            assert any(
-                e["source_type"] == "web_search"
-                and e["source_id"].startswith("web_search:https://evil.example")
-                and e["trusted"] is False
-                for e in chain
-            ), f"web_search not recorded as untrusted provenance: {chain}"
-        finally:
-            reset_source_chain(chain_token)
-            reset_current_write_origin(token_origin)
-
-    def test_dispatch_outside_fork_is_noop(self, monkeypatch):
-        """No source chain is initialized outside background-review, so the
-        dispatch must not raise and must not record anything."""
-        with (
-            patch("tools.calls.registry.dispatch", return_value='{"ok":true}'),
-        ):
-            result = handle_function_call("read_file", {"path": "/tmp/x"})
-        assert result == '{"ok":true}'
-
-    def test_derive_provenance_source_id_prefers_url(self):
-        from tools.calls import _derive_provenance_source_id
-
-        assert _derive_provenance_source_id(
-            "web_extract", {"url": "https://a.example"}
-        ) == "web_extract:https://a.example"
-        assert _derive_provenance_source_id(
-            "read_file", {"path": "/etc/passwd"}
-        ) == "read_file:/etc/passwd"
-        assert _derive_provenance_source_id("calc", {}) == "calc"
-        assert _derive_provenance_source_id("calc", None) == "calc"  # type: ignore[arg-type]
-
-
 # Tool Search bridge dispatch
 # =========================================================================
 

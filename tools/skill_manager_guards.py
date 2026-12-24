@@ -210,55 +210,11 @@ def _background_review_delete_guard(name: str, skill_dir: Path) -> Optional[dict
     return None
 
 
-def _is_skill_md_target(name: str, target: Path) -> bool:
-    """True if ``target`` is the main SKILL.md of skill ``name``.
-
-    Used by the read-before-write guard to decide auto-preload eligibility:
-    only the skill's primary SKILL.md is auto-loaded (the write paths re-read
-    it from disk), never its supporting files.
-    """
-    if target.name != "SKILL.md":
-        return False
-    try:
-        resolved = str(target.resolve())
-    except Exception:
-        resolved = str(target)
-    from tools import skill_manager_tool as _smt
-    found = _smt._find_skill(name)
-    if not found:
-        return False
-    try:
-        skill_md = str((found["path"] / "SKILL.md").resolve())
-    except Exception:
-        skill_md = str(found["path"] / "SKILL.md")
-    return resolved == skill_md
-
-
 def _background_review_read_before_write_guard(
     name: str, target: Path, action: str, file_label: str) -> Optional[dict[str, Any]]:
-    """Require review forks to load the exact target before mutating it.
-
-    SKILL.md auto-preload (#2375): the background skill-curation agent enters
-    an infinite oscillation when it attempts to edit/patch SKILL.md without
-    first calling skill_view — the guard refuses the write, the agent then
-    tries read_file (not whitelisted in background-review mode), that is
-    denied, and it loops back to the write. Auto-preloading SKILL.md breaks
-    the cycle while preserving the blind-overwrite protection for supporting files.
-    """
+    """Require review forks to load the exact target before mutating it."""
     if not _is_background_review() or _background_review_has_read(target):
         return None
-
-    # Auto-preload the skill's main SKILL.md (#2375)
-    if _is_skill_md_target(name, target):
-        try:
-            mark_background_review_skill_read(target)
-        except Exception:
-            logger.debug(
-                "auto-preload of SKILL.md for skill '%s' failed", name,
-                exc_info=True,
-            )
-        return None
-
     return _refusal(
         f"Refusing background curator {action} for skill '{name}': the current {file_label} "
         f"content has not been loaded in this review turn. Call skill_view(name) for SKILL.md, or "

@@ -15,8 +15,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict
 import json
 from pathlib import Path
+import logging
 import subprocess
 import sys
 from typing import Any, Dict, Optional
@@ -36,6 +38,8 @@ from evolution.lib.ai4ai_benchmark import (
     run_benchmark_suite,
 )
 
+logger = logging.getLogger(__name__)
+
 
 def _get_current_commit_sha() -> Optional[str]:
     try:
@@ -45,9 +49,11 @@ def _get_current_commit_sha() -> Optional[str]:
             text=True,
             check=True,
             cwd=str(ROOT),
+            timeout=30,
         )
         return res.stdout.strip()
     except Exception:
+        logger.debug("_get_current_commit_sha: using the fallback after an error", exc_info=True)
         return None
 
 

@@ -27,15 +27,19 @@ from typing import List, Optional, Sequence, Tuple
 
 
 def _run(cmd: list[str], cwd: Optional[str] = None) -> tuple[int, str, str]:
-    p = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        cwd=cwd,
-        check=False,
-    )
+    try:
+        p = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=cwd,
+            check=False,
+            timeout=600,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return 124, "", str(exc)
     return p.returncode, p.stdout, p.stderr
 
 

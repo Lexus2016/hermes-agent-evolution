@@ -50,6 +50,7 @@ matching the rest of the ``evolution_*`` script family.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 from dataclasses import dataclass
@@ -63,6 +64,8 @@ from evolution_funnel import (
     load_records,
     summarize,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _resolve_repo_dir() -> Optional[Path]:
@@ -197,6 +200,7 @@ def read_current_value(
     except (OSError, ValueError):
         return None
     except Exception:
+        logger.debug("read_current_value: using the fallback after an error", exc_info=True)
         return None
     section = data.get(param.section)
     if not isinstance(section, dict):

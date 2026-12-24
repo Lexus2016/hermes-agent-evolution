@@ -13,16 +13,30 @@ from typing import Any, Iterator
 # "Never set here" (falls back to os.environ for CLI/cron) vs "" = explicitly cleared (no fallback).
 _UNSET: Any = object()
 
-# Process-level latch: has set_session_vars() ever bound a session?  When engaged, the subprocess
-# env bridge treats ContextVars as authoritative and an _UNSET var as "no session in THIS task".
+# Once engaged, the subprocess env bridge treats ContextVars as authoritative and an
+# _UNSET var as "no session in THIS task".
 _session_context_engaged: bool = False
 
 
+def engage_session_context() -> None:
+    """Mark this process as a session host before a turn can write the shared env mirror."""
+    global _session_context_engaged
+    _session_context_engaged = True
+
+
 def session_context_engaged() -> bool:
-    """True if any session has been bound via set_session_vars in this process."""
+    """Whether unbound readers must ignore the process-wide session mirror."""
     return _session_context_engaged
 
 
+# --- Per-task session variables: bound by set_session_vars / cleared to "" by clear_session_vars;
+# tuple ORDER is the positional order of ``values`` in set_session_vars (zipped).
+# * SCOPE_ID: platform-neutral scope (guild / workspace / Matrix server) so async producers can
+#   persist a completion's full routing origin (relay egress guards need it).
+# * UI_SESSION_ID: in-process UI tab id, separate from the durable SESSION_ID, so a stale/rotated
+#   durable key is not consumed by the wrong poller.
+# * MESSAGE_ID: reply anchor keeping notifications inside the originating Telegram topic.
+# * CRON_SESSION: tri-state — _UNSET = legacy env fallback; "1" = cron; "" = non-cron, masks env.
 _SESSION_VARS = (
     _SESSION_PLATFORM, _SESSION_SOURCE, _SESSION_CHAT_ID, _SESSION_CHAT_TYPE,
     _SESSION_CHAT_NAME, _SESSION_THREAD_ID, _SESSION_USER_ID, _SESSION_USER_ID_ALT,
@@ -61,17 +75,11 @@ _CRON_AUTO_DELIVER_PLATFORM = ContextVar("HERMES_CRON_AUTO_DELIVER_PLATFORM", de
 _CRON_AUTO_DELIVER_CHAT_ID = ContextVar("HERMES_CRON_AUTO_DELIVER_CHAT_ID", default=_UNSET)
 _CRON_AUTO_DELIVER_THREAD_ID = ContextVar("HERMES_CRON_AUTO_DELIVER_THREAD_ID", default=_UNSET)
 
-# Per-job approval-mode override for cron jobs (#611).  Empty string means
-# "no override — fall back to global approvals.cron_mode".
-_CRON_APPROVAL_MODE: ContextVar = ContextVar(
-    "HERMES_CRON_APPROVAL_MODE", default=_UNSET
-)
-
 # Legacy env-var name -> ContextVar for get_session_env (_SESSION_ASYNC_DELIVERY deliberately
 # absent: it is a bool capability, read via async_delivery_supported).
 _VAR_MAP = {var.name: var for var in (
     *_SESSION_VARS, _CRON_AUTO_DELIVER_PLATFORM, _CRON_AUTO_DELIVER_CHAT_ID,
-    _CRON_AUTO_DELIVER_THREAD_ID, _CRON_APPROVAL_MODE,
+    _CRON_AUTO_DELIVER_THREAD_ID,
 )}
 
 
@@ -96,6 +104,18 @@ def set_current_session_id(session_id: str) -> None:
     except Exception:
         pass
     os.environ["HERMES_SESSION_ID"] = session_id
+
+
+@contextmanager
+def mask_session_context() -> Iterator[None]:
+    """Hide the asking turn and stale env fallback during delivery, keeping the profile."""
+    engage_session_context()
+    tokens = [var.set("") for var in _VAR_MAP.values() if var is not _SESSION_PROFILE]
+    try:
+        yield
+    finally:
+        for token in reversed(tokens):
+            token.var.reset(token)
 
 
 @contextmanager
@@ -172,8 +192,7 @@ def set_session_vars(
     ``""`` / omitted (default-deny, #98619).  ``None`` leaves the var at ``_UNSET`` ("never
     declared"), which ``session_history_delivery_supported()`` treats as NOT capable — an omitted declaration
     cannot grant wake authority."""
-    global _session_context_engaged
-    _session_context_engaged = True
+    engage_session_context()
     values = (
         platform, source, chat_id, chat_type, chat_name, thread_id, user_id, user_id_alt,
         user_name, scope_id, session_key, session_id, ui_session_id, message_id, profile,
@@ -230,6 +249,21 @@ def bound_turn_origin() -> str | None:
     managed worker, cron, the CLI or a plugin's slash command bind no event)."""
     event = _SESSION_TURN_EVENT.get()
     return event.turn_origin() if event is not None else None
+
+
+def bound_turn_client() -> dict[str, Any] | None:
+    """``MessageEvent.turn_client`` override recorded when a steer/redirect joined this turn."""
+    event = _SESSION_TURN_EVENT.get()
+    reader = getattr(event, "turn_client", None)
+    return reader() if callable(reader) else None
+
+
+def bound_webhook_delivery_platforms() -> tuple[str, ...] | None:
+    """``MessageEvent.webhook_delivery_platforms`` of the turn this context runs, ``None`` with no
+    turn bound or for a turn no webhook route produced."""
+    event = _SESSION_TURN_EVENT.get()
+    reader = getattr(event, "webhook_delivery_platforms", None)
+    return reader() if callable(reader) else None
 
 
 def bound_session_env(name: str) -> str:
@@ -293,20 +327,3 @@ def session_history_delivery_supported() -> bool:
 
     Fail closed on omitted bindings; never borrow authority from the environment."""
     return _SESSION_HISTORY_DELIVERY.get() == "1"
-
-
-@contextmanager
-def scoped_current_session_id(session_id: str | None = None) -> Iterator[None]:
-    """Bind a task-local session id and restore the prior value on exit.
-
-    With ``session_id=None`` this acts as a save/restore boundary around code
-    that may call :func:`set_current_session_id` itself (notably delegated
-    ``AIAgent`` construction).  It intentionally never mutates ``os.environ``.
-    """
-    previous = _SESSION_ID.get()
-    if session_id is not None:
-        _SESSION_ID.set(session_id)
-    try:
-        yield
-    finally:
-        _SESSION_ID.set(previous)

@@ -45,6 +45,12 @@ def _glm_5_2_reasoning_effort(reasoning_config: dict | None, *, model: str | Non
 class ZaiProfile(ProviderProfile):
     """Z.AI / GLM — extra_body.thinking on/off + GLM-5.2 reasoning_effort."""
 
+    def runtime_base_url(self, *, api_key: str, default: str, env_url: str) -> str:
+        if env_url or not api_key:
+            return env_url or default
+        from hermes_cli.auth_zai_kimi import detect_cached_zai_base_url
+        return detect_cached_zai_base_url(api_key, default)
+
     def build_api_kwargs_extras(
         self, *, reasoning_config: dict | None = None, model: str | None = None, **context
     ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -74,15 +80,7 @@ zai = ZaiProfile(
     name="zai", aliases=("glm", "z-ai", "z.ai", "zhipu"),
     env_vars=("GLM_API_KEY", "ZAI_API_KEY", "Z_AI_API_KEY"), display_name="Z.AI (GLM)",
     description="Z.AI / GLM — Zhipu AI models", signup_url="https://z.ai/",
-    fallback_models=(
-        "glm-5.3",
-        "glm-5.3-flash",
-        "glm-5.2",
-        "glm-5.1",
-        "glm-5",
-        "glm-4-9b",
-    ),
-    base_url="https://api.z.ai/api/paas/v4",
+    fallback_models=("glm-5.2", "glm-5", "glm-4-9b"), base_url="https://api.z.ai/api/paas/v4",
     default_aux_model="glm-4.5-flash",
 )
 

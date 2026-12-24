@@ -196,45 +196,6 @@ def _span_attrs(ev: dict[str, Any]) -> dict[str, Any]:
     kind = ev.get("event")
     attrs: dict[str, Any] = {"hermes.event": kind or "unknown"}
     attrs.update(_allowlisted_attrs(ev, _KEEP_BY_KIND.get(kind, ())))  # type: ignore[arg-type]
-    # Per-action cost attribution: surface numeric token/latency/cost usage and
-    # cost-anomaly signals (redundant calls, retry loops) on the span. Both are
-    # content-free and fail-closed (return {} on any error), preserving the
-    # no-content, never-block invariant.
-    try:
-        from agent.monitoring.cost_attribution import (
-            anomaly_attributes,
-            cost_attributes,
-            detect_cost_anomaly,
-        )
-
-        attrs.update(cost_attributes(ev))
-        attrs.update(anomaly_attributes(detect_cost_anomaly(ev)))
-    except Exception:
-        pass
-    # Process-level quality metrics + experience-reuse audit (#2661): surface
-    # normalized phase scores (solution framing / execution / feedback control)
-    # and a bounded reuse counter. Content-free and fail-closed, same invariant.
-    try:
-        from agent.monitoring.process_metrics import (
-            audit_experience_reuse,
-            process_attributes,
-            reuse_attributes,
-        )
-
-        attrs.update(process_attributes(ev))
-        attrs.update(reuse_attributes(audit_experience_reuse(ev)))
-    except Exception:
-        pass
-    if kind == "execute_tool":
-        # OTel MCP semantic conventions: mcp.method.name, mcp.session.id,
-        # mcp.protocol.version on execute_tool spans. Fail-closed on the
-        # hot path like every other attribute enrichment.
-        try:
-            from agent.monitoring.mcp_tracing import mcp_span_attrs
-
-            attrs.update(mcp_span_attrs(ev))
-        except Exception:
-            pass
     return attrs
 
 

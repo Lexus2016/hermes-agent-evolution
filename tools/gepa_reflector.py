@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
@@ -138,7 +139,7 @@ def _llm_critiques(
             return [_default_critique(r) for r in results]
         return critiques
     except Exception as exc:
-        logger.warning("reflector: LLM critique generation failed (%s) — falling back", exc)
+        logger.warning("reflector: LLM critique generation failed (%s) — falling back", exc, exc_info=True)
         return [_default_critique(r) for r in results]
 
 
@@ -182,8 +183,6 @@ def store_critiques(
     Each critique is written as one JSON line so the mutation step (Slice B)
     can read them back later.
     """
-    import os
-
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     with open(path, "a", encoding="utf-8") as fh:
         fh.writelines(json.dumps(c.to_dict()) + "\n" for c in critiques)

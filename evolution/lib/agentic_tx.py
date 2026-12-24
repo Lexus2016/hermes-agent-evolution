@@ -62,7 +62,7 @@ class CompensationRegistry:
             try:
                 self._compensations[key]()
             except Exception as exc:
-                logger.warning("compensation for %r failed: %s", key, exc)
+                logger.warning("compensation for %r failed: %s", key, exc, exc_info=True)
         self._compensations.clear()
 
     def __len__(self) -> int:

@@ -284,7 +284,7 @@ class TestNonStationaryAuditBar:
             },
         )
         assert main([]) == 0
-        capsys.readouterr().out
+        capsys.readouterr()
 
         # "main" collapses to inert (keep -> remove): drift. "tiny" vanishes:
         # disappearance drift. "giant" appears: new drift until accepted.
@@ -302,7 +302,7 @@ class TestNonStationaryAuditBar:
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         self._sidecar(tmp_path, {"main": _rec(use=100, last=_now())})
         assert main([]) == 0
-        capsys.readouterr().out
+        capsys.readouterr()
         assert main(["--bar-prompt"]) == 0
         out = capsys.readouterr().out
         assert "NON-STATIONARY AUDIT BAR" in out

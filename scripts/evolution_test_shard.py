@@ -39,10 +39,13 @@ Prints JSON and exits 0 when a shard is found, 1 when nothing maps.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+logger = logging.getLogger(__name__)
 
 
 def _split_path_parts(path: str) -> list[str]:
@@ -241,6 +244,7 @@ def _find_changed_files(git_root: Path) -> list[str]:
             timeout=30,
         )
     except Exception:
+        logger.debug("_find_changed_files: using the fallback after an error", exc_info=True)
         return []
     if proc.returncode != 0:
         return []

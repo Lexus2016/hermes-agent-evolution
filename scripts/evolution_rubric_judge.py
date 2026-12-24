@@ -44,6 +44,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import logging
 import math
 import os
 import re
@@ -51,6 +52,8 @@ import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+logger = logging.getLogger(__name__)
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -1757,7 +1760,7 @@ def cycle_date(now: datetime | None = None) -> str:
 
 
 def main(argv: list[str]) -> int:
-    evolution_dir = _hot_path(Path(".") if not argv else None)
+    evolution_dir = _hot_path(Path("."))
     args = argv[1:]
 
     if "--help" in args or "-h" in args:
@@ -1801,6 +1804,7 @@ def main(argv: list[str]) -> int:
 
             date = cycle_date(_now())
         except Exception:
+            logger.debug("main: using the fallback after an error", exc_info=True)
             date = cycle_date()
 
     grader_type = "strict"

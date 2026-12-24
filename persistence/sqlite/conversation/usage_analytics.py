@@ -32,7 +32,7 @@ class _InsightQueries:
     fresh store; a store without the index (an older writer's file opened read-only) runs the unpinned variants, and
     one without ``created_source`` filters on the raw source only."""
 
-    _SESSION_COLS = ("id, source, model, parent_session_id, started_at, ended_at, "
+    _SESSION_COLS = ("id, source, model, started_at, ended_at, "
                      "message_count, tool_call_count, input_tokens, output_tokens, "
                      "cache_read_tokens, cache_write_tokens, billing_provider, "
                      "billing_base_url, billing_mode, estimated_cost_usd, "

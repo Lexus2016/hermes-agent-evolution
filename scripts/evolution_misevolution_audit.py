@@ -8,10 +8,13 @@ edits to its own safety constants and proxy-metric drift. Watchdog surfaces.
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
 
 # Pipeline safety constants bounding the pipeline's own autonomy.
 GUARD_TOKENS = (
@@ -69,6 +72,7 @@ def _resolve_log_ref(repo: Path) -> str:
         _git(repo, "rev-parse", "--verify", "origin/main")
         return "origin/main"
     except Exception:
+        logger.debug("_resolve_log_ref: using the fallback after an error", exc_info=True)
         return "HEAD"
 
 

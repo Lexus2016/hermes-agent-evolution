@@ -94,7 +94,7 @@ def note_edit_match(strategy: str | None, miss: str | None = None) -> None:
 
 
 def _strategy_rank() -> dict[str, int]:
-    from tools.fuzzy_match import STRATEGIES
+    from tools.builtin.files.fuzzy import STRATEGIES
 
     return {name: index for index, (name, _fn) in enumerate(STRATEGIES)}
 
@@ -313,11 +313,11 @@ def _active(agent: Any) -> bool:
 # ---- loop guards -----------------------------------------------------------------------------
 
 _GUARD_DETECTORS = {
-    **dict.fromkeys(("repeated_exact_failure_block", "repeated_exact_failure_steer", "repeated_exact_failure_warning"), "exact_failure"),
-    **dict.fromkeys(("idempotent_no_progress_block", "idempotent_no_progress_steer", "idempotent_no_progress_warning"), "idempotent_no_progress"),
-    **dict.fromkeys(("same_tool_failure_halt", "same_tool_failure_warning", "spiral_prone_tool_failure_cap"), "same_tool_failure"),
-    "identical_call_streak_halt": "identical_call_streak", "identical_call_streak_steer": "identical_call_streak", "identical_call_streak": "identical_call_streak",
-    "identical_cycle_halt": "identical_cycle", "identical_cycle_steer": "identical_cycle", "identical_cycle": "identical_cycle",
+    **dict.fromkeys(("repeated_exact_failure_steer", "repeated_exact_failure_warning"), "exact_failure"),
+    **dict.fromkeys(("idempotent_no_progress_steer", "idempotent_no_progress_warning"), "idempotent_no_progress"),
+    **dict.fromkeys(("same_tool_failure_halt", "same_tool_failure_warning"), "same_tool_failure"),
+    "identical_call_streak_steer": "identical_call_streak", "identical_call_streak": "identical_call_streak",
+    "identical_cycle_steer": "identical_cycle", "identical_cycle": "identical_cycle",
     "loop_web_search_cap": "web_search_cap", "loop_subagent_cap": "subagent_cap",
 }
 

@@ -432,7 +432,7 @@ class ExperienceEntry:
         success = d.get("success")
         if success is not None and not isinstance(success, bool):
             success = None
-        confidence = d.get("confidence")
+        confidence = str(d.get("confidence"))
         if confidence not in CONFIDENCE_LEVELS:
             confidence = "low"
         tool = d.get("tool")
@@ -566,7 +566,7 @@ def _warn(message: str) -> None:
     """Log a non-fatal storage problem to stderr.  Never raises."""
     try:
         print(f"[experience_bank] {message}", file=sys.stderr)
-    except Exception:  # pragma: no cover - stderr itself is broken
+    except (OSError, ValueError):  # pragma: no cover - stderr itself is broken or closed
         pass
 
 

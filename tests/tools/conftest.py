@@ -8,6 +8,7 @@ depend on the registry being populated should use it explicitly or via
 ``@pytest.mark.usefixtures("web_registry_populated")``.
 """
 
+import sys
 from unittest.mock import patch
 
 import pytest
@@ -32,6 +33,14 @@ def _no_host_browser_use_cli():
         bu_cli._find_cli_unpatched = bu_cli._find_cli
     with patch.object(bu_cli, "_find_cli", lambda: None):
         yield
+
+
+@pytest.fixture(autouse=True)
+def _no_refused_bearers_across_tests():
+    """A fake gateway's 401 refuses its fixture bearer for the process; the next test starts clean."""
+    yield
+    if (gateway := sys.modules.get("tools.managed_tool_gateway")) is not None:
+        gateway._REFUSED_BEARERS.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -92,7 +101,7 @@ def _materialize_mcp_sdk_symbols():
     can never clobber a patched flag mid-test (it no-ops once attempted).
     """
     try:
-        from tools.mcp import client as mcp_tool
+        from tools.mcp import connection as mcp_tool
         mcp_tool._ensure_mcp_sdk()
     except Exception:
         pass
@@ -172,50 +181,23 @@ def web_registry_populated():
     yield
     from agent.web_search_registry import _reset_for_tests
     _reset_for_tests()
-@pytest.fixture
-def disable_lazy_stt_install():
-    """Disarm the runtime lazy-install probe so static ``_HAS_FASTER_WHISPER``
-    patches accurately simulate 'faster-whisper not installed'.
-
-    Without this, ``_try_lazy_install_stt()`` calls
-    ``importlib.util.find_spec("faster_whisper")``, which returns truthy
-    whenever the package is installed in the dev / CI environment —
-    defeating the test's ``_HAS_FASTER_WHISPER=False`` patch.
-
-    Opt in at module scope with
-    ``pytestmark = pytest.mark.usefixtures("disable_lazy_stt_install")``.
-    """
-    with (
-        patch("speech.transcription.transcriber._try_lazy_install_stt", return_value=False),
-        patch("speech.transcription.local._try_lazy_install_stt", return_value=False),
-    ):
-        yield
 
 
 @pytest.fixture(autouse=True)
-def _reset_mcp_circuit_breaker():
-    """Isolate the MCP circuit-breaker state between tests.
+def _isolate_file_tool_state():
+    """Give each test in tests/tools/ a clean FileLedger, ops cache, and read tracker."""
+    from agent import redact
+    from tools.builtin.files import state as file_state, tool as file_tools, tracking as file_tools_read_tracking
 
-    ``tools.mcp.client`` keeps consecutive-failure counts in module-level dicts
-    keyed by server name, and virtually every MCP test uses the same
-    ``"test-server"`` name. A test that deliberately exercises an error path
-    therefore leaves the breaker armed for whichever test runs next: once three
-    such failures accumulate, following tests get "server unreachable" instead
-    of their expected result. That made outcomes depend on file order, so the
-    same tests passed alone and failed in a suite (and passed or failed
-    depending on how CI sharded them).
-
-    Cleared before and after each test so neither inherited nor leaked state
-    can influence a result.
-    """
-    try:
-        from tools.mcp import client as mcp_client
-    except Exception:  # pragma: no cover - mcp.client import is optional here
-        yield
-        return
-
-    mcp_client._server_error_counts.clear()
-    mcp_client._server_breaker_opened_at.clear()
-    yield
-    mcp_client._server_error_counts.clear()
-    mcp_client._server_breaker_opened_at.clear()
+    ledger = file_state.FileLedger()
+    file_tools.clear_file_ops_cache()
+    file_tools_read_tracking.reset_file_dedup()
+    redact._ENV_POLICY_BY_HOME.clear()
+    redact._CONFIG_POLICY_BY_HOME.clear()
+    with file_state.use_ledger(ledger):
+        yield ledger
+    file_tools.clear_file_ops_cache()
+    file_tools_read_tracking.reset_file_dedup()
+    redact._ENV_POLICY_BY_HOME.clear()
+    redact._CONFIG_POLICY_BY_HOME.clear()
+    assert not ledger._path_locks, f"leaked path locks after test: {list(ledger._path_locks)}"

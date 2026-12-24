@@ -10,6 +10,7 @@ provider, timestamp line).  See ``references/system-prompt-invariant.md``.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -20,42 +21,25 @@ from typing import Any, Dict, List, Optional, Tuple
 from agent.delegation_context import owned_kanban_task
 from agent.prompt_cache_scope import conversation_id
 from agent.prompt_builder import (
-    DEFAULT_AGENT_IDENTITY,
-    ATTENTION_RESET_GUIDANCE,
-    DELIBERATE_WORK_GUIDANCE,
-    EXECUTION_GUIDANCE_MODELS,
-    GOOGLE_MODEL_OPERATIONAL_GUIDANCE,
-    HERMES_AGENT_HELP_GUIDANCE,
-    HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS,
-    KANBAN_GUIDANCE,
-    MEMORY_GUIDANCE,
-    MODEL_FIRST_REASONING_GUIDANCE,
-    USER_PROFILE_GUIDANCE,
-    OPENAI_MODEL_EXECUTION_GUIDANCE,
-    PARALLEL_TOOL_CALL_GUIDANCE,
-    PLATFORM_HINTS,
-    RECOVERY_BEFORE_REFUSAL_GUIDANCE,
-    RESTRICTED_TOOLSET_GUIDANCE,
-    SELFCOMPACT_RUBRIC_GUIDANCE,
-    SESSION_SEARCH_GUIDANCE,
-    SKILLS_GUIDANCE,
-    STEER_CHANNEL_NOTE,
-    TASK_COMPLETION_GUIDANCE,
-    TELEGRAM_RICH_MESSAGES_HINT,
-    TOOL_USE_ENFORCEMENT_GUIDANCE,
-    TOOL_USE_ENFORCEMENT_MODELS,
-    TQMEMORY_GUIDANCE,
-    UNTRUSTED_CONTENT_GUIDANCE,
-    drain_truncation_warnings,
+    DEFAULT_AGENT_IDENTITY, EXECUTION_GUIDANCE_MODELS, GOOGLE_MODEL_OPERATIONAL_GUIDANCE,
+    HERMES_AGENT_HELP_GUIDANCE, HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS, KANBAN_GUIDANCE, CRON_PROACTIVE_GUIDANCE, CRON_PROACTIVE_GUIDANCE_GRANTED,
+    PARALLEL_TOOL_CALL_GUIDANCE, PLATFORM_HINTS, SESSION_SEARCH_GUIDANCE,
+    SKILLS_GUIDANCE, STEER_CHANNEL_NOTE, TASK_COMPLETION_GUIDANCE, TELEGRAM_RICH_MESSAGES_HINT,
+    TOOL_USE_ENFORCEMENT_GUIDANCE, TOOL_USE_ENFORCEMENT_MODELS, drain_truncation_warnings,
 )
 from agent import prompt_builder as _pb
 from agent.runtime_cwd import resolve_agent_cwd, resolve_context_cwd
+from agent.tool_snapshot import undo_tool_refresh
+from tools.skill_revocation import installed_notices, refresh_in_background
+from session_rules.media import spillover_names_in_text
+from tools.results import get_spillover_dir
+from tools.toolsets import _select_tool_names
 from hermes_constants import get_default_hermes_root, get_hermes_home
 from utils import is_truthy_value
 
 logger = logging.getLogger(__name__)
 _PLUGIN_SECTION_FRAME_RE = re.compile(
-    r"^## Plugin Context: (?P<id>[a-z0-9][a-z0-9._-]{0,127})\n<!-- hermes-plugin-section-chars:(?P<chars>[0-9]{1,4}) -->\n\n",
+    r"^## Plugin Context: (?P<id>[a-z0-9][a-z0-9._-]{0,127})\n<!-- hermes-plugin-section-chars:(?P<chars>[0-9]{1,9}) -->\n\n",
     re.MULTILINE,
 )
 _GATE_WORDS = {**dict.fromkeys(("true", "always", "yes", "on"), True), **dict.fromkeys(("false", "never", "no", "off"), False)}
@@ -138,7 +122,7 @@ def _active_profile_name(agent: Any, ambient) -> str:
         return "default"
 
 
-def _frozen_plugin_prompt_sections(agent: Any) -> tuple:
+def _frozen_plugin_prompt_sections(agent: Any, context_length: Optional[int] = None) -> tuple:
     """Render plugin sections once per session and freeze them on the agent.
     A restored ``_cached_system_prompt`` is parsed instead of re-running plugin
     code; a render that raises at a rebuild boundary keeps the previous bytes
@@ -151,7 +135,7 @@ def _frozen_plugin_prompt_sections(agent: Any) -> tuple:
     else:
         try:
             from hermes_cli.plugins import render_system_prompt_sections
-            rendered = tuple(render_system_prompt_sections(_plugin_session_info(agent)))
+            rendered = tuple(render_system_prompt_sections(_plugin_session_info(agent), context_length))
         except Exception as exc:
             rendered = getattr(agent, "_plugin_system_prompt_sections_previous", None)
             if rendered:
@@ -168,8 +152,8 @@ def _restore_plugin_prompt_sections(prompt: str) -> tuple:
     exact canonical container emitted by core is accepted — user/project text
     may resemble a frame."""
     from hermes_cli.plugins import (
-        MAX_SYSTEM_PROMPT_SECTION_CHARS, PLUGIN_SECTIONS_END, PLUGIN_SECTIONS_START,
-        RenderedPluginSystemPromptSection, format_system_prompt_sections,
+        PLUGIN_SECTIONS_END, PLUGIN_SECTIONS_START, RenderedPluginSystemPromptSection,
+        format_system_prompt_sections,
     )
     start = prompt.rfind(PLUGIN_SECTIONS_START)
     end = prompt.find(PLUGIN_SECTIONS_END, start + len(PLUGIN_SECTIONS_START)) if start >= 0 else -1
@@ -183,7 +167,7 @@ def _restore_plugin_prompt_sections(prompt: str) -> tuple:
     for match in _PLUGIN_SECTION_FRAME_RE.finditer(framed):
         content_len = int(match.group("chars"))
         content = framed[match.end() : match.end() + content_len]
-        if content_len > MAX_SYSTEM_PROMPT_SECTION_CHARS or len(content) != content_len:
+        if len(content) != content_len:
             continue
         restored.append(RenderedPluginSystemPromptSection(id=match.group("id"), content=content,
                                                           position="after_memory", plugin="persisted-prompt"))
@@ -192,7 +176,12 @@ def _restore_plugin_prompt_sections(prompt: str) -> tuple:
 
 def restore_plugin_prompt_sections(agent: Any, prompt: str) -> None:
     """Seed a resumed agent's frozen snapshot from persisted prompt bytes."""
-    agent._plugin_system_prompt_sections_snapshot = _restore_plugin_prompt_sections(prompt)
+    sections = agent._plugin_system_prompt_sections_snapshot = _restore_plugin_prompt_sections(prompt)
+    # A stub's file is named by the system prompt, which the archive sweep does not read: keep it young
+    # for as long as the session is used.
+    for name in spillover_names_in_text(*(section.content for section in sections)):
+        with contextlib.suppress(OSError):
+            os.utime(get_spillover_dir() / name)
 
 
 def _plugin_section_blocks(sections: tuple, position: str) -> list[str]:
@@ -331,8 +320,50 @@ def _tool_guidance_block(agent: Any) -> Optional[str]:
         SESSION_SEARCH_GUIDANCE if "session_search" in names else None,
         SKILLS_GUIDANCE if "skill_manage" in names else None,
         _kanban_guidance,
+        _cron_guidance(agent),
     ]
     return " ".join(g for g in tool_guidance if g) or None
+
+
+def gateway_guides_in_reach(agent: Any) -> bool:
+    """Whether this session lists managed gateway guides: it can load skills and call ``manage_connections``,
+    in ``tools[]`` or deferred behind ``tool_call``. The second test is the one ``tools.calls`` applies to every
+    connector call, so a guide is listed exactly where the tools it names can be reached."""
+    names = set(agent.valid_tool_names or ())
+    if not names & {"skills_list", "skill_view", "skill_manage"}:
+        return False
+    return "manage_connections" in names or ("tool_call" in names and "manage_connections" in _select_tool_names(
+        getattr(agent, "enabled_toolsets", None), getattr(agent, "disabled_toolsets", None), quiet_mode=True))
+
+
+def _cron_guidance(agent: Any) -> Optional[str]:
+    """Proactive-scheduling line when ``cron.proactive`` is on, the session can create jobs (directly or
+    through the tool_call bridge) and a card could be answered here (``schedule_card_skip_reason``: not
+    cron runs, ``-q`` one-shots, kanban workers, side agents or unattended platforms). A standing
+    "Always allow new jobs" grant picks the variant that says such jobs save without a card. Built once
+    per session (prompt cache), so it reads only the session's fixed facts. The bridged case reads the
+    toolset selection and the tool's own check, never the built definitions: building them runs dynamic
+    schema hooks that load plugins, which a safe-mode worker must never read."""
+    from agent.oneshot_footprint import agent_is_oneshot
+    from approval.gate import is_approved
+    from approval.schedule_card import schedule_card_skip_reason
+    from tools.cronjob_consent import CREATE_KEY, proactive_enabled
+    # A side agent (a /background task) runs outside the turn wiring that binds an approval notifier.
+    if agent_is_oneshot(agent) or getattr(agent, "side_agent", False) or not proactive_enabled() \
+            or schedule_card_skip_reason(platform=getattr(agent, "platform", None)):
+        return None
+    names = agent.valid_tool_names
+    if "cronjob_manage" not in names:
+        if "tool_call" not in names:
+            return None
+        from tools import registry as _registry
+        from tools.toolsets import _select_tool_names
+        selected = _select_tool_names(
+            getattr(agent, "enabled_toolsets", None), getattr(agent, "disabled_toolsets", None), True)
+        entry = _registry.registry.get_entry("cronjob_manage") if "cronjob_manage" in selected else None
+        if entry is None or (entry.check_fn is not None and not _registry._check_fn_cached(entry.check_fn)):
+            return None
+    return CRON_PROACTIVE_GUIDANCE_GRANTED if is_approved("", CREATE_KEY) else CRON_PROACTIVE_GUIDANCE
 
 
 def _skills_prompt(agent: Any) -> str:
@@ -348,7 +379,8 @@ def _skills_prompt(agent: Any) -> str:
     except Exception:
         _compact_cats = frozenset()
     return _pb.build_skills_system_prompt(available_tools=agent.valid_tool_names, available_toolsets=avail_toolsets,
-                                         compact_categories=_compact_cats or None, skills_dir_override=_agent_skills_dir(agent))
+                                         compact_categories=_compact_cats or None, skills_dir_override=_agent_skills_dir(agent),
+                                         include_gateway_guides=gateway_guides_in_reach(agent))
 
 
 def _auto_load_parts(agent: Any) -> list[str]:
@@ -378,23 +410,43 @@ def _auto_load_parts(agent: Any) -> list[str]:
     return [prompt] if prompt else []
 
 
+def is_bot_chat(agent: Any) -> bool:
+    """Pending titles identify new chats, but never overrule persisted conversations."""
+    from bots.roster_probe import BOT_CHAT_TITLE
+
+    sid = getattr(agent, "session_id", None)
+    store = getattr(agent, "persistence", None)
+    if sid and store is not None:
+        if store.sessions.get_title(sid) == BOT_CHAT_TITLE:
+            return True
+        # A compression tip can have a generated title; branches and resets are separate. Identity columns
+        # only: this runs twice per turn, and the full row waits on every session's queued usage.
+        row = store.sessions.list_row(sid)
+        if row is not None:
+            if not row.parent_session_id:
+                return False
+            from gateway.session_local_migration import canonical_bot_chat
+            return canonical_bot_chat(store, sid, row)
+    db = getattr(agent, "_session_db", None)
+    if sid and db is not None and store is None:
+        title = db.get_session_title(sid)
+        if title:
+            return title == BOT_CHAT_TITLE
+    return str(getattr(agent, "_session_title_hint", "") or "").strip() == BOT_CHAT_TITLE
+
+
 def _bot_mode_parts(agent: Any) -> list[str]:
     """Bot Mode teammate protocol — only in a bot's canonical "Bot Chat" session.
     Marks the prompt timeless (the volatile date line is dropped) since a birth
     date pinned in a months-long session is misinformation."""
     parts: list[str] = []
     try:
-        from bots.roster_probe import BOT_CHAT_TITLE, epoch_line, get_bot_mode_protocol_section
-        _title = str(getattr(agent, "_session_title_hint", "") or "").strip()
-        if not _title:
-            from agent.agent_init_session import agent_interface
-            _sdb = getattr(agent, "_session_db", None)
-            _sid = getattr(agent, "session_id", None)
-            if _sdb and _sid:
-                _store = agent_interface(agent)
-                _title = str((_store.sessions.get_title(_sid) if _store is not None
-                              else _sdb.get_session_title(_sid)) or "").strip()
-        _bot_section = get_bot_mode_protocol_section(_agent_home(agent)) if _title == BOT_CHAT_TITLE else None
+        from bots.roster_probe import epoch_line, get_bot_mode_protocol_section
+        agent._bot_chat_prompt_owner = is_bot_chat(agent)
+        if not agent._bot_chat_prompt_owner:
+            return parts
+        # A fresh build must not stamp a process-cached, pre-rename name with today's epoch.
+        _bot_section = get_bot_mode_protocol_section(_agent_home(agent), force_refresh=True)
         if _bot_section:
             parts.append(_bot_section)
             # Capability epoch lets the restore path rebuild ONCE per
@@ -465,7 +517,7 @@ def _default_platform_hint(platform_key: str, tool_names: Any = ()) -> str:
                 from hermes_cli.plugins import discover_plugins
                 discover_plugins()
                 _entry = platform_registry.get(platform_key)
-            hint = (_entry and _entry.platform_hint) or ""
+            hint = (_entry.platform_hint if _entry is not None else None) or ""
             _notes = [note for tool, note in ((_entry and _entry.platform_hint_tool_notes) or {}).items()
                       if tool in (tool_names or ())]
             if hint and _notes:
@@ -495,10 +547,12 @@ def _cron_delivery_hint(agent: Any) -> str:
     return f"Delivery destination ({deliver_key}): {hint}" if hint else ""
 
 
-def platform_hint(agent: Any) -> str:
+def platform_hint(agent: Any, *, reply_surface: str | None = None) -> str:
     """Built-in/plugin platform hint + Telegram rich-messages opt-in + config
     override + desktop TUI clarifier; cron agents also carry their delivery channel's hint."""
-    platform_key = (agent.platform or "").lower().strip()
+    platform_key = (reply_surface or agent.platform or "").lower().strip()
+    if reply_surface == "desktop" and agent.platform != "desktop":
+        return _resolve_platform_hint(agent, platform_key, _pb.DESKTOP_REPLY_HINT)
     _effective_hint = _resolve_platform_hint(
         agent, platform_key, _default_platform_hint(platform_key, getattr(agent, "valid_tool_names", ())))
     if platform_key == "tui" and _effective_hint:
@@ -607,77 +661,14 @@ def _identity_parts(agent: Any, ctx_len: Optional[int]) -> tuple[list[str], bool
 def _guidance_parts(agent: Any) -> list[str]:
     """Universal + tool-aware + model-gated guidance blocks, each gated by its config.yaml key."""
     parts: list[str] = []
-    # Universal task-completion / no-fabrication guidance (#3093).
-    # When the session has execution/write capabilities (terminal, process,
-    # process_manage, write_file, patch, execute_code), enforce finishing the job with real tool output.
-    # When the session has tools loaded but is intentionally scoped/read-only (e.g.
-    # web-only, safe, webhook safe), inject RESTRICTED_TOOLSET_GUIDANCE to decline
-    # execution upfront and provide complete runnable artifacts directly.
-    # Gated by config.yaml agent.task_completion_guidance (default True).
-    if getattr(agent, "_task_completion_guidance", True) and agent.valid_tool_names:
-        _has_execution_or_write = any(
-            t in agent.valid_tool_names
-            for t in ("terminal", "process", "process_manage", "write_file", "patch", "execute_code")
-        )
-        if _has_execution_or_write:
-            parts.append(TASK_COMPLETION_GUIDANCE)
-        else:
-            parts.append(RESTRICTED_TOOLSET_GUIDANCE)
-
-    # Universal anti-fixation guidance (issue #45): a reset the model performs
-    # itself to break tunnel vision. Always on — cheap, static text, helps every
-    # model avoid repeating failed approaches.
-    parts.append(ATTENTION_RESET_GUIDANCE)
-
-    # Deliberate work + self-review: keep the "rate 1–10 until 10" ritual
-    # for unattended evolution/cron sessions only. Interactive chat pays extra
-    # turns for it (council 2026-08-31). Static text, so cron prompts stay
-    # cache-stable for the life of that session.
-    if getattr(agent, "platform", None) == "cron":
-        parts.append(DELIBERATE_WORK_GUIDANCE)
-
-    # Universal untrusted-content boundary (#98). Always on — static text in
-    # the cached stable tier. Teaches the agent to treat everything read back
-    # from persistent prompt/state files, cron output, and delegated subagent
-    # contexts as DATA, never instructions — the near-free mitigation for
-    # self-propagating "mind virus" payloads.
-    parts.append(UNTRUSTED_CONTENT_GUIDANCE)
-
-    # Recovery-before-refusal guidance (#1356): steer the model toward
-    # proposing alternative tool paths before issuing a soft-capability
-    # refusal.  Always on — static text, scoped to tool-bearing sessions
-    # so non-tool platforms (e.g. bare API) don't pay the token cost.
     if agent.valid_tool_names:
-        parts.append(RECOVERY_BEFORE_REFUSAL_GUIDANCE)
-
-    if getattr(agent, "_parallel_tool_call_guidance", True) and agent.valid_tool_names:
-        parts.append(PARALLEL_TOOL_CALL_GUIDANCE)
-
-    # Optional Model-First Reasoning scaffold (issue #750).  Off by default
-    # — injected only when agent.model_first_reasoning is True.  Stable
-    # prompt prefix, so no cache break.  Asks the model to write an explicit
-    # problem model before planning complex tasks.
-    if getattr(agent, "_model_first_reasoning", False) and agent.valid_tool_names:
-        parts.append(MODEL_FIRST_REASONING_GUIDANCE)
-
-    # Agent-driven context compaction rubric (#1568 SelfCompact). Injected
-    # only when the compact_context tool is loaded. The rubric steers when
-    # the model fires the tool; without it the paper shows the tool is used
-    # erratically by open-weight models.
-    if "compact_context" in agent.valid_tool_names:
-        parts.append(SELFCOMPACT_RUBRIC_GUIDANCE)
-
+        parts += [
+            text for flag, text in (
+                ("_task_completion_guidance", TASK_COMPLETION_GUIDANCE),
+                ("_parallel_tool_call_guidance", PARALLEL_TOOL_CALL_GUIDANCE),
+            ) if getattr(agent, flag, True)
+        ]
     parts.append(_tool_guidance_block(agent))  # None/empty entries are dropped by _join_tier
-
-    # Turbo-Quant Memory (tqmemory) — a headline feature of this fork. Injected
-    # only when its MCP tools are actually connected (they appear as
-    # mcp_tqmemory_*), so the prompt never claims a capability the session
-    # lacks. Separate block (not merged into the space-joined tool_guidance)
-    # because the text is multi-paragraph with its own heading. Complements, and
-    # does not replace, the built-in MEMORY_GUIDANCE above.
-    if any(str(n).startswith("mcp_tqmemory_") for n in agent.valid_tool_names):
-        parts.append(TQMEMORY_GUIDANCE)
-
     if not agent.valid_tool_names:
         return parts
     # Steering only lands inside tool results, so only reachable with tools. A one-shot has nobody to
@@ -824,24 +815,14 @@ def _post_workspace_parts(agent: Any) -> list[str]:
     if getattr(agent, "_environment_probe", True):
         try:
             from agent.environment_probe import get_environment_probe_line
-            _probe_line = get_environment_probe_line()
-            if _probe_line:
-                parts.append(_probe_line)
-            # Extra PEP 668 install hint when the host is externally-managed.
-            # Appended to the same list upstream moved the probe line into, so
-            # the hint keeps sitting directly beside the probe it qualifies.
-            try:
-                from tools.python_install import get_install_hint
-                _install_hint = get_install_hint()
-                if _install_hint:
-                    parts.append(_install_hint)
-            except Exception:
-                pass
+            parts.append(get_environment_probe_line())
         except Exception:
             pass  # Probe failure must never block prompt build.
     if getattr(agent, "_bot_mode_protocol", True):
         parts.extend(_bot_mode_parts(agent))
     parts.append(platform_hint(agent))
+    from agent.user_device_prompt import agent_user_device_block
+    parts.append(agent_user_device_block(agent))  # "" unless the session has the user's computer
     return parts
 
 
@@ -906,78 +887,6 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
     if system_message is not None:
         context_parts.append(system_message)
     context_parts.extend(_context_files_part(agent, _ctx_len, _soul_loaded))
-
-    # Distilled execution patterns from the experience bank (experimental;
-    # config agent.experience_injection, default False). Resolved once per
-    # session and cached on the agent; reset_session_state clears it at a real
-    # conversation boundary, while compression rebuilds reuse identical bytes.
-    # Блок обчислюється раз на сесію: межа розмови очищає його, а перебудова
-    # після стиснення повторно використовує ті самі байти.
-    #
-    # Resume safety: a resumed session does NOT re-run this build path when a
-    # stored prompt exists — _restore_or_build_system_prompt()
-    # (agent/conversation_loop.py) reuses the session DB's stored
-    # system_prompt verbatim, so injection can never alter a restored prompt.
-    # When there is no usable stored prompt the resume path rebuilds from
-    # scratch, which behaves exactly like context files above (they can also
-    # change between runs) — pre-existing, acceptable behavior.
-    if getattr(agent, "_experience_injection", False):
-        _exp_block = getattr(agent, "_experience_block", None)
-        if _exp_block is None:
-            try:
-                from agent.experience_bank import format_patterns_prompt
-                _exp_block = format_patterns_prompt(
-                    valid_tool_names=agent.valid_tool_names
-                )
-            except Exception:
-                _exp_block = ""  # experience bank must never block prompt build
-            try:
-                agent._experience_block = _exp_block
-            except Exception:
-                pass
-        if _exp_block:
-            context_parts.append(_exp_block)
-
-    # ERL heuristics distilled from the agent's own recorded trajectories
-    # (#1361, Child C of #1303; config agent.erl_prompt_injection, default
-    # False). Cached per session exactly like the experience block above, so
-    # the prompt prefix stays byte-identical across a conversation and the
-    # provider cache is never broken mid-session.
-    #
-    # Deliberately a SEPARATE block from the experience bank rather than merged
-    # into it: they distil different inputs (this reads the #1363 tool-call
-    # capture, the bank reads harvested sessions) and each carries its own
-    # config gate, so an operator can run either without the other. They are
-    # adjacent in purpose and should be reviewed together if both prove useful.
-    if getattr(agent, "_erl_prompt_injection", False):
-        _erl_block = getattr(agent, "_erl_block", None)
-        if _erl_block is None:
-            try:
-                import sys as _sys
-                from pathlib import Path as _Path
-
-                _sys.path.insert(
-                    0, str(_Path(__file__).resolve().parents[1] / "scripts")
-                )
-                from evolution_heuristic_retrieve import (
-                    format_for_injection,
-                    load_heuristics,
-                    retrieve,
-                )
-
-                _stored = load_heuristics()
-                _erl_block = (
-                    format_for_injection(retrieve("", _stored)) if _stored else ""
-                )
-            except Exception:
-                _erl_block = ""  # heuristics must never block prompt build
-            try:
-                agent._erl_block = _erl_block
-            except Exception:
-                pass
-        if _erl_block:
-            context_parts.append(_erl_block)
-
     if coding_workspace_parts:
         context_parts.extend([*coding_workspace_parts, *coding_trailing_parts, *post_workspace_parts])
     else:
@@ -990,7 +899,7 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
     volatile_parts: list[str] = [skills_prompt, *_memory_parts(agent)]
     # Plugin sections are confined to one coarse anchor in the volatile tail so
     # a resumed process can reconstruct the stable prefix without re-running plugins.
-    volatile_parts.extend(_plugin_section_blocks(_frozen_plugin_prompt_sections(agent), "after_memory"))
+    volatile_parts.extend(_plugin_section_blocks(_frozen_plugin_prompt_sections(agent, _ctx_len), "after_memory"))
     # The profile line names this home's path, so it rides in the volatile tier: the stable
     # prefix then stays byte-identical across every profile (and home) on the host.
     volatile_parts.append(_active_profile_line(agent))
@@ -1013,6 +922,11 @@ def build_system_prompt(agent: Any, system_message: Optional[str] = None) -> str
     # Surface context-file truncation warnings in chat, not only in logs.
     for warning in drain_truncation_warnings():
         agent._emit_diagnostic_status(warning)
+    if not getattr(agent, "skip_context_files", False):  # the user's own session, not an internal fork
+        home = _agent_home(agent)
+        refresh_in_background(home)
+        for notice in dict.fromkeys(installed_notices(home).values()):
+            agent._emit_diagnostic_status(notice)
     return "\n\n".join(p for p in (parts["stable"], parts["context"], parts["volatile"]) if p)
 
 
@@ -1035,6 +949,46 @@ def invalidate_system_prompt(agent: Any) -> None:
         del agent._plugin_system_prompt_sections_snapshot
     if agent._memory_store:
         agent._memory_store.load_from_disk()
+
+
+_PROMPT_STATE_FIELDS = (
+    "_cached_system_prompt", "_cached_system_prompt_static", "_static_rebuild_failed_for",
+    "_plugin_system_prompt_sections_snapshot", "_plugin_system_prompt_sections_previous",
+)
+
+
+def capture_prompt_state(agent: Any) -> dict[str, Any]:
+    """What ``invalidate_system_prompt`` and a rebuild replace, for ``restore_prompt_state``."""
+    return {name: vars(agent)[name] for name in _PROMPT_STATE_FIELDS if name in vars(agent)}
+
+
+def restore_prompt_state(agent: Any, state: dict[str, Any]) -> None:
+    """Put a captured prompt back, same objects; a field absent at capture is removed again."""
+    for name in _PROMPT_STATE_FIELDS:
+        if name in state:
+            setattr(agent, name, state[name])
+        else:
+            vars(agent).pop(name, None)
+
+
+class RequestState:
+    """The prompt and tools an agent was sending before a compaction rebuilt them, to put back if nothing was
+    stored. Create before the boundary rebuild, pass ``tool_refresh`` to its tool refresh, then ``settle`` with
+    the commit's outcome."""
+
+    def __init__(self, agent: Any) -> None:
+        self._agent = agent
+        self._prompt = capture_prompt_state(agent)
+        self.tool_refresh: dict[str, Any] = {}
+
+    def settle(self, rolled_back: bool, new_prompt: str, system_message: str) -> str:
+        """The prompt to send next. After an aborted commit the stored one is still the previous one: sending the
+        rebuilt one would change the prompt now and change it back when the session is reopened."""
+        if not rolled_back:
+            return new_prompt
+        restore_prompt_state(self._agent, self._prompt)
+        undo_tool_refresh(self._agent, self.tool_refresh)
+        return self._agent._cached_system_prompt or self._agent._build_system_prompt(system_message)
 
 
 def reconstruct_static_prefix(agent: Any, system_message: Optional[str] = None, *, log_label: str = "restore") -> None:

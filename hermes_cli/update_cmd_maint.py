@@ -5,12 +5,10 @@ still resolves/monkeypatches. Origin helpers are imported lazily per function (n
 test patches on ``update_cmd`` stay effective).
 """
 
-import importlib
 import logging
 from contextlib import suppress
 import os
 import shutil
-import sqlite3
 import subprocess
 import sys
 import time as _time
@@ -39,8 +37,8 @@ _PRE_UPDATE_SNAPSHOT_MAX_FILE_SIZE = 1 << 30  # 1 GiB
 #: Reinstalling through the official installer swaps in a Python whose SQLite is safe; the
 #: one-liner differs per OS (mirrors ``uninstall._REINSTALL_HINT``). windows -> command
 _REINSTALL_ONE_LINER = {
-    True: "iex (irm https://hermes-agent.nousresearch.com/install.ps1)",
-    False: "curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash",
+    True: "iex (irm https://raw.githubusercontent.com/Lexus2016/hermes-agent-evolution/main/scripts/install.ps1)",
+    False: "curl -fsSL https://raw.githubusercontent.com/Lexus2016/hermes-agent-evolution/main/scripts/install.sh | bash",
 }
 
 
@@ -63,14 +61,6 @@ def _load_updates_cfg() -> dict:
     cfg = load_config() or {}
     updates = cfg.get("updates", {}) if isinstance(cfg, dict) else {}
     return updates if isinstance(updates, dict) else {}
-
-
-def _resolve_pre_update_snapshot_max_file_size() -> int:
-    """Resolve the pre-update quick-snapshot per-file size cap (#2489)."""
-    raw = _load_updates_cfg().get("pre_update_snapshot_max_file_size_mb")
-    if isinstance(raw, (int, float)) and raw > 0:
-        return int(raw) << 20
-    return _PRE_UPDATE_SNAPSHOT_MAX_FILE_SIZE
 
 
 def _purge_stale_hermes_modules() -> None:
@@ -452,7 +442,7 @@ _COPY_ASIDE_TIMEOUT_S = 1800
 
 
 def _keep_replaced_state_db(state_path: Path, kept: Path) -> None:
-    """Copy the database an auto-restore is about to overwrite to *kept*, sidecars included.
+    """Copy the database an auto-restore is about to overwrite to *kept*, including data sidecars.
 
     Called by the restore right before it publishes, while it holds state.db's write lock, so the
     copy holds every commit another process was told succeeded. SQLite keeps a symlinked
@@ -463,8 +453,9 @@ def _keep_replaced_state_db(state_path: Path, kept: Path) -> None:
     from hermes_cli.backup_atomic import _fsync_file, _fsync_staged_dir
 
     source = Path(os.path.realpath(state_path))
+    # Windows denies reads across the write lock in -shm. SQLite rebuilds this index from -wal.
     pairs = [(source.with_name(source.name + suffix), kept.with_name(kept.name + suffix))
-             for suffix in _SQLITE_FILE_SUFFIXES]
+             for suffix in _SQLITE_FILE_SUFFIXES if suffix != "-shm"]
     argv = [sys.executable, "-c", _COPY_ASIDE_CHILD, *(os.fspath(path) for pair in pairs for path in pair)]
     # A backup that failed after its first step reaches the fallback, which copies again: a -wal
     # kept by the first copy must not sit beside a main file the second copy replaced.
@@ -526,19 +517,19 @@ def _print_restore_refused() -> None:
 def _tables_missing_after_restore(state_path: Path, snap_state: Path) -> list[str] | None:
     """The snapshot's tables SQLite cannot find in the restored state.db; None when either cannot be read
     right now (another process holding a lock proves nothing about the restore)."""
-    from hermes_cli.sqlite_safe_read import connect_tracked
-    from sqlite_support import read_only_db_uri
-
-    def tables(path: Path) -> set[str]:
-        conn = connect_tracked(read_only_db_uri(path), uri=True, tracking_path=path, connect_fn=sqlite3.connect)
-        try:
-            return {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        finally:
-            conn.close()
+    from persistence import PersistenceError
+    from persistence.core.admin import AdminUnsupported
+    from persistence_assembly import open_store_admin
 
     try:
-        return sorted(tables(snap_state) - tables(state_path))
-    except sqlite3.Error:
+        # A file check: naming the provider keeps the door from loading (and seeding) the current home.
+        admin = open_store_admin(state_path, provider="sqlite")
+        if isinstance(admin, AdminUnsupported):
+            return None
+        # SQLite's default lock wait.
+        snapshot_tables = admin.table_names_of(snap_state, timeout_s=5.0)
+        return sorted(snapshot_tables - admin.table_names_of(state_path, timeout_s=5.0))
+    except (PersistenceError, RuntimeError):  # RuntimeError: a symlink loop on Python 3.11 and 3.12
         return None
 
 
@@ -878,9 +869,8 @@ def _run_quick_snapshots() -> Optional[str]:
     """Quick snapshot of the root home plus every sibling profile; returns the root snapshot id."""
     from hermes_cli.update_cmd import _record_update_step
     from hermes_cli.backup import create_quick_snapshot
-    cap = _resolve_pre_update_snapshot_max_file_size()
     snapshot_id = create_quick_snapshot(
-        label="pre-update", keep=_PRE_UPDATE_SNAPSHOT_KEEP, max_file_size=cap,
+        label="pre-update", keep=_PRE_UPDATE_SNAPSHOT_KEEP, max_file_size=_PRE_UPDATE_SNAPSHOT_MAX_FILE_SIZE,
     )
     if snapshot_id:
         _verify_state_db_after_snapshot(snapshot_id)
@@ -891,7 +881,7 @@ def _run_quick_snapshots() -> Optional[str]:
     with _best_effort('Sibling profile snapshots failed: %s'):
         from hermes_cli.backup import create_pre_update_snapshots_all_profiles
         _sibling_snaps = create_pre_update_snapshots_all_profiles(
-            keep=_PRE_UPDATE_SNAPSHOT_KEEP, max_file_size=cap,
+            keep=_PRE_UPDATE_SNAPSHOT_KEEP, max_file_size=_PRE_UPDATE_SNAPSHOT_MAX_FILE_SIZE,
         )
         if _sibling_snaps:
             print("◆ Sibling profile snapshot(s): " + ", ".join(sorted(_sibling_snaps)))
@@ -999,9 +989,49 @@ def _run_pre_update_backup(args) -> Optional[str]:
     return snapshot_id
 
 
+_BYTECODE_COMPILE_SKIP_DIRS = frozenset({"tests", "evals", "venv", "node_modules"})
+
+
+def _compile_checkout_bytecode(root: Path) -> bool:
+    """Precompile runtime Python modules in *root* with the active interpreter.
+
+    ``_clear_bytecode_cache`` wipes ``__pycache__`` after a source swap, and
+    ``update_completion.py`` runs with an ephemeral ``-X pycache_prefix`` that
+    is deleted on exit. Compiling here warms source-adjacent ``__pycache__``
+    for the selected runtime ABI before gateways and CLI children start.
+    Skipped on Windows (matching ``pm.environment._should_compile_bytecode``)
+    to avoid Defender AV overhead/locks on bulk ``.pyc`` writes. Best-effort.
+    """
+    if sys.platform == "win32":
+        return False
+    try:
+        targets = [
+            str(entry)
+            for entry in sorted(root.iterdir())
+            if not entry.name.startswith(".") and not entry.is_symlink() and (
+                (entry.is_file() and entry.suffix == ".py")
+                or (entry.is_dir() and entry.name not in _BYTECODE_COMPILE_SKIP_DIRS
+                    and (entry / "__init__.py").is_file())
+            )
+        ]
+        if not targets:
+            return False
+        result = subprocess.run(
+            [sys.executable, "-I", "-m", "compileall", "-f", "-qq", "-j", "0", *targets],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=120,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
 def _sweep_bytecode_after_update(branch: str) -> None:
     """Clear stale ``__pycache__`` (else gateway restart ImportErrors on names absent from old
-    bytecode), re-stamp the fingerprint, refresh the bootstrap cache scripts.
+    bytecode), re-stamp the fingerprint, precompile checkout bytecode, refresh bootstrap scripts.
 
     Never fails the committed update: a failed sweep is a ``bytecode_sweep`` follow-up and the
     fingerprint stays un-stamped, so the launch-time sweep (fingerprint mismatch) retries it.
@@ -1019,6 +1049,8 @@ def _sweep_bytecode_after_update(branch: str) -> None:
         if pruned := _prune_dropped_directories(root, recorded):
             print(f"  ✓ Removed {pruned} director{'y' if pruned == 1 else 'ies'} the new version no longer has")
         _m()._record_bytecode_fingerprint()
+        if _compile_checkout_bytecode(root):
+            print("  ✓ Precompiled checkout bytecode")
     except Exception as exc:  # health: allow BLE001 -- owed to the next launch's fingerprint sweep
         record_followup("bytecode_sweep", str(exc) or type(exc).__name__)
     try:
@@ -1136,27 +1168,6 @@ def _print_checkpoint_footprint_notice() -> None:
         print(f"\n\033[1;33mℹ  {notice}\033[0m")
 
 
-def _seed_pinned_invariant_surface() -> None:
-    """Seed the pinned rulebook a deploy owes the host (#3518).
-
-    A fresh or updated host must be able to judge self-edits without anyone
-    running the manual seed command. Idempotent and fail-closed on divergence,
-    so a rewritten in-tree copy can never replace the rulebook. Raises on a
-    seed problem; the caller wraps it in ``_best_effort`` so an update survives.
-    """
-    from hermes_cli.update_cmd import _m
-
-    scripts = _m().PROJECT_ROOT / "scripts"
-    if str(scripts) not in sys.path:
-        sys.path.insert(0, str(scripts))
-    from evolution_invariant_filter import install_pinned_seed
-
-    print()
-    print("→ Seeding the pinned evolution invariant surface...")
-    for target in install_pinned_seed():
-        print(f"  pinned surface ready at {target}")
-
-
 def _print_post_update_notices_and_self_heals() -> None:
     """Best-effort notices (FTS optimize, curator) and self-heals (FHS PATH, ACP launcher,
     Windows bin launchers, cua-driver refresh) that run after the summary."""
@@ -1168,12 +1179,6 @@ def _print_post_update_notices_and_self_heals() -> None:
         # autostash (--include-untracked) and updates never run install.ps1. No-op on POSIX.
         from hermes_cli._install_repair import migrate_windows_bin_path
         migrate_windows_bin_path(_m().PROJECT_ROOT)
-
-    def _reconcile_tqmemory() -> None:
-        from hermes_cli.tqmemory_setup import reconcile_tqmemory
-        print()
-        print("→ Ensuring Turbo-Quant Memory (tqmemory) is configured...")
-        reconcile_tqmemory(quiet=False)
 
     for message, step in (
         # v23 FTS layout is opt-in (existing indexes untouched); surface the command here.
@@ -1189,12 +1194,17 @@ def _print_post_update_notices_and_self_heals() -> None:
         # Legacy HERMES_NEMO_RELAY_ATIF_*/ATOF_* vars produce no traces since the Relay cutover;
         # generate each profile's relay-plugins.toml instead of leaving exports silently dead.
         ('Relay exporter migration failed: %s', _migrate_relay_exporter_env),
-        ('Turbo-Quant Memory configuration failed: %s', _reconcile_tqmemory),
-        ('Pinned evolution invariant surface seed failed: %s', _seed_pinned_invariant_surface),
-        ('Evolution cron reconcile failed: %s', lambda: _m()._reconcile_existing_evolution_cron_jobs()),
+        # Pre-layer snapshot, tqmemory and Evolution cron. Runs after the config migration on purpose.
+        ('Evolution layer update failed: %s', _apply_evolution_layer),
     ):
         with _best_effort(message):
             step()
+
+
+def _apply_evolution_layer() -> None:
+    from hermes_cli.evolution_layer_update import apply_layer_update
+    from hermes_cli.update_cmd import _m
+    apply_layer_update(_m().PROJECT_ROOT)
 
 
 def _migrate_relay_exporter_env() -> None:
@@ -1284,7 +1294,7 @@ def _run_post_update_maintenance(
     with _best_effort('Live plugin catalog cache invalidation failed: %s'):
         _invalidate_live_plugin_catalog_caches()
     # New catalog pins are not applied by this update: name them per profile and re-arm each
-    # profile's plugin check so an opted-in (plugins.auto_apply) gateway applies them next tick.
+    # profile's plugin check so its gateway applies them next tick (unless plugins.auto_apply is off).
     with _best_effort('Plugin catalog update notice failed: %s'):
         _report_catalog_plugin_updates()
 

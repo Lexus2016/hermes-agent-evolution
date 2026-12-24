@@ -40,17 +40,13 @@ def test_guest_barriers_apply_configured_synchronous(monkeypatch, tmp_path):
 
 
 def test_guest_barriers_leave_synchronous_alone_when_unset(monkeypatch, tmp_path):
-    import sys
-
     _config(monkeypatch, {})
     conn = sqlite3.connect(tmp_path / "state.db")
     try:
         conn.execute("PRAGMA journal_mode=DELETE")
         conn.execute("PRAGMA synchronous=1")
         apply_durability_barriers(conn)
-        # On macOS, _enforce_macos_synchronous_full raises synchronous=FULL (2) unconditionally.
-        expected = 2 if sys.platform == "darwin" else 1
-        assert conn.execute("PRAGMA synchronous").fetchone()[0] == expected
+        assert conn.execute("PRAGMA synchronous").fetchone()[0] == 1
     finally:
         conn.close()
 

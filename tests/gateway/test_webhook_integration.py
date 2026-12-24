@@ -9,7 +9,7 @@ import asyncio
 import hashlib
 import hmac
 import json
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from aiohttp import web
@@ -129,7 +129,8 @@ class TestGitHubPRWebhook:
             assert data["status"] == "accepted"
             assert data["route"] == "github-pr"
             assert data["event"] == "pull_request"
-            assert data["delivery_id"] == "gh-delivery-001"
+            # The id header is not signed; the delivery is identified by the signed body.
+            assert data["delivery_id"] == "sha256:" + hashlib.sha256(body).hexdigest()
 
         # Let the asyncio.create_task fire
         await asyncio.sleep(0.05)
@@ -142,118 +143,7 @@ class TestGitHubPRWebhook:
         assert event.source.platform == Platform.WEBHOOK
         assert event.source.user_id == "webhook:github-pr"
         assert event.source.chat_id in adapter._delivery_info
-        assert event.message_id == "gh-delivery-001"
-
-
-# ===================================================================
-# Test 2: Skills injected into prompt
-# ===================================================================
-
-class TestSkillsInjection:
-
-    @pytest.mark.asyncio
-    async def test_skills_injected_into_prompt(self):
-        """When a route has skills: [code-review], the adapter should
-        call build_skill_invocation_message() and use its output as the
-        prompt instead of the raw template render."""
-        routes = {
-            "pr-review": {
-                "secret": _INSECURE_NO_AUTH,
-                "events": ["pull_request"],
-                "prompt": "Review this PR: {pull_request.title}",
-                "skills": ["code-review"],
-            }
-        }
-        adapter = _make_adapter(routes)
-
-        captured_events: list[MessageEvent] = []
-
-        async def _capture(event: MessageEvent):
-            captured_events.append(event)
-
-        adapter.handle_message = _capture
-
-        skill_content = (
-            "You are a code reviewer. Review the following:\n"
-            "Review this PR: Add webhook adapter"
-        )
-
-        # The imports are lazy (inside the handler), so patch the source module
-        with patch(
-            "agent.skill_commands.build_skill_invocation_message",
-            return_value=skill_content,
-        ) as mock_build, patch(
-            "agent.skill_commands.get_skill_commands",
-            return_value={"/code-review": {"name": "code-review"}},
-        ):
-            app = _create_app(adapter)
-            async with TestClient(TestServer(app)) as cli:
-                resp = await cli.post(
-                    "/webhooks/pr-review",
-                    json=GITHUB_PR_PAYLOAD,
-                    headers={
-                        "X-GitHub-Event": "pull_request",
-                        "X-GitHub-Delivery": "skill-test-001",
-                    },
-                )
-                assert resp.status == 202
-
-            await asyncio.sleep(0.05)
-
-            assert len(captured_events) == 1
-            event = captured_events[0]
-            # The prompt should be the skill content, not the raw template
-            assert "You are a code reviewer" in event.text
-            mock_build.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_colliding_skill_injected_into_webhook_prompt(self):
-        """When a route has a colliding skill like skills: ['config'],
-        resolve_skill_command_key resolves it to /skill-config and injects it."""
-        routes = {
-            "config-hook": {
-                "secret": _INSECURE_NO_AUTH,
-                "events": ["push"],
-                "prompt": "Inspect config update",
-                "skills": ["config"],
-            }
-        }
-        adapter = _make_adapter(routes)
-        captured_events: list[MessageEvent] = []
-
-        async def _capture(event: MessageEvent):
-            captured_events.append(event)
-
-        adapter.handle_message = _capture
-
-        skill_content = "Loaded colliding config skill content."
-
-        with patch(
-            "agent.skill_commands.build_skill_invocation_message",
-            return_value=skill_content,
-        ) as mock_build, patch(
-            "agent.skill_commands.get_skill_commands",
-            return_value={"/skill-config": {"name": "config"}},
-        ), patch(
-            "agent.skill_commands.resolve_skill_command_key",
-            return_value="/skill-config",
-        ):
-            app = _create_app(adapter)
-            async with TestClient(TestServer(app)) as cli:
-                resp = await cli.post(
-                    "/webhooks/config-hook",
-                    json={"ref": "refs/heads/main"},
-                    headers={
-                        "X-GitHub-Event": "push",
-                        "X-GitHub-Delivery": "skill-test-002",
-                    },
-                )
-                assert resp.status == 202
-
-            await asyncio.sleep(0.05)
-            assert len(captured_events) == 1
-            assert captured_events[0].text == skill_content
-            mock_build.assert_called_once_with("/skill-config", user_instruction="Inspect config update")
+        assert event.message_id == "sha256:" + hashlib.sha256(body).hexdigest()
 
 
 # ===================================================================

@@ -39,7 +39,7 @@ class _FakeConsumer:
     def on_commentary(self, text: str) -> None:
         self.commentary.append(text)
 
-    def on_segment_break(self, text=None) -> None:
+    def on_segment_break(self) -> None:
         self.segment_breaks += 1
 
 

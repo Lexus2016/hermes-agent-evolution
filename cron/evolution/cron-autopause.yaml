@@ -1,0 +1,21 @@
+name: evolution-cron-autopause
+# Hourly at :17 — minute 17 is free of every other evolution schedule (see
+# tests/scripts/test_evolution_cron_stagger.py, issue #1673).
+schedule: "17 * * * *"
+enabled: true
+mode: PRIVATE
+
+# Deterministic failure breaker — NO LLM agent. The script is the job.
+# Re-creates the old fork's auto-pause (10 consecutive identical failures),
+# which v1.1.0 dropped. See scripts/evolution_cron_autopause.py.
+no_agent: true
+script: evolution_cron_autopause.py
+
+# A pause is an alert: non-empty stdout goes to the owner's home channels.
+# Silent when nothing was paused.
+deliver: all
+
+prompt: |
+  Deterministic cron auto-pause (no LLM). Pauses any job whose last 10 attempts
+  failed with the same error class, and reports each pause. See
+  scripts/evolution_cron_autopause.py.

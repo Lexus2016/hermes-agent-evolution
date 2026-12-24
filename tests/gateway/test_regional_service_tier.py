@@ -41,7 +41,6 @@ async def test_configured_tier_reaches_regional_sdk_request(
         "display": {"tool_progress": "off"},
         "compression": {"enabled": False},
         "memory": {"memory_enabled": False, "user_profile_enabled": False},
-        "auxiliary": {"title_generation": {"enabled": False}},
     }))
     requests = []
 

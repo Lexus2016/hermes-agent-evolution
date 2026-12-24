@@ -44,7 +44,7 @@ def test_foreground_command_uses_registered_task_cwd_for_existing_environment(mo
     assert calls[0][1] | {"timeout": 60, "cwd": "/workspace/acp", "bounded_capture": True} == calls[0][1]
 
 
-def test_explicit_workdir_still_wins_over_registered_task_cwd(monkeypatch, tmp_path):
+def test_explicit_workdir_still_wins_over_registered_task_cwd(monkeypatch):
     calls = []
 
     class FakeEnv:
@@ -78,7 +78,7 @@ def test_explicit_workdir_still_wins_over_registered_task_cwd(monkeypatch, tmp_p
     assert calls[0] | {"timeout": 60, "cwd": "/explicit/workdir", "bounded_capture": True} == calls[0]
 
 
-def test_explicit_workdir_does_not_persist_into_session_cwd(monkeypatch, tmp_path):
+def test_explicit_workdir_does_not_persist_into_session_cwd(monkeypatch):
     """A per-command ``workdir`` must not hijack the durable session cwd.
 
     Regression: the post-command dual-write recorded ``env.cwd`` (stamped to
@@ -112,11 +112,10 @@ def test_explicit_workdir_does_not_persist_into_session_cwd(monkeypatch, tmp_pat
         lambda session_key, cwd: recorded.append((session_key, cwd)),
     )
 
-    one_off = str(tmp_path / "one-off")
-    terminal_tool.terminal_tool(command="pwd", task_id=task_id, workdir=one_off)
+    terminal_tool.terminal_tool(command="pwd", task_id=task_id, workdir="/one/off/dir")
 
     # The transient workdir must NOT have been recorded as the session cwd.
-    assert all(cwd != one_off for _, cwd in recorded), recorded
+    assert all(cwd != "/one/off/dir" for _, cwd in recorded), recorded
 
 
 def test_background_command_prefers_recorded_session_cwd_over_init_time_cwd(monkeypatch):

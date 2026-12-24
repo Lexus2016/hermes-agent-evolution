@@ -185,7 +185,7 @@ class ToolCallCoalescer:
                 )
             except Exception as e:
                 item_dur = (time.perf_counter() - item_start) * 1000.0
-                logger.warning("Error in coalesced tool execution %s: %s", spec.name, e)
+                logger.warning("Error in coalesced tool execution %s: %s", spec.name, e, exc_info=True)
                 results.append(
                     CoalescedItemResult(
                         call_id=spec.call_id,

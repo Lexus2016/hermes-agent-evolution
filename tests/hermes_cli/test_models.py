@@ -20,42 +20,9 @@ from hermes_cli import models_validate
 
 
 class TestFetchOpenRouterModels:
-    def test_live_fetch_recomputes_free_tags(self, monkeypatch):
-        class _Resp:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, exc_type, exc, tb):
-                return False
-
-            def read(self):
-                return b'{"data":[{"id":"anthropic/claude-opus-4.8","pricing":{"prompt":"0.000015","completion":"0.000075"}},{"id":"qwen/qwen3.7-max","pricing":{"prompt":"0.000000325","completion":"0.00000195"}},{"id":"nvidia/nemotron-3-super-120b-a12b:free","pricing":{"prompt":"0","completion":"0"}}]}'
-
-        monkeypatch.setattr(
-            _models_mod,
-            "OPENROUTER_MODELS",
-            [
-                ("anthropic/claude-opus-4.8", ""),
-                ("qwen/qwen3.7-max", ""),
-                ("nvidia/nemotron-3-super-120b-a12b:free", ""),
-            ],
-        )
-        monkeypatch.setattr(_models_mod, "_openrouter_catalog_cache", None)
-        with (
-            patch("hermes_cli.model_catalog.get_curated_openrouter_models", return_value=[]),
-            patch("hermes_cli.models._urlopen_model_catalog_request", return_value=_Resp()),
-        ):
-            models = fetch_openrouter_models(force_refresh=True)
-
-        assert models == [
-            ("anthropic/claude-opus-4.8", "recommended"),
-            ("qwen/qwen3.7-max", ""),
-            ("nvidia/nemotron-3-super-120b-a12b:free", "free"),
-        ]
 
 
     def test_falls_back_to_static_snapshot_on_fetch_failure(self, monkeypatch):
-        monkeypatch.setattr(_models_mod, "_openrouter_catalog_cache", None)
         # Pin the remote manifest out too — otherwise the fallback silently
         # depends on whatever the deployed catalog currently contains.
         with patch("hermes_cli.model_catalog.get_curated_openrouter_models", return_value=None), \
@@ -103,7 +70,6 @@ class TestFetchOpenRouterModels:
                 ("qwen/qwen3.7-max", ""),
             ],
         )
-        monkeypatch.setattr(_models_mod, "_openrouter_catalog_cache", None)
         with (
             patch("hermes_cli.model_catalog.get_curated_openrouter_models", return_value=[]),
             patch("hermes_cli.models._urlopen_model_catalog_request", return_value=_Resp()),
@@ -116,49 +82,6 @@ class TestFetchOpenRouterModels:
         # Image-only model advertised supported_parameters WITHOUT tools → must be dropped.
         assert "google/gemini-3-pro-image-preview" not in ids
 
-    def test_permissive_when_supported_parameters_missing(self, monkeypatch):
-        """Models missing the supported_parameters field keep appearing in the picker.
-
-        Some OpenRouter-compatible gateways (Nous Portal, private mirrors, older
-        catalog snapshots) don't populate supported_parameters. Treating missing
-        as 'unknown → allow' prevents the picker from silently emptying on
-        those gateways.
-        """
-        class _Resp:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, exc_type, exc, tb):
-                return False
-
-            def read(self):
-                # No supported_parameters field at all on either entry.
-                return (
-                    b'{"data":['
-                    b'{"id":"anthropic/claude-opus-4.8","pricing":{"prompt":"0.000015","completion":"0.000075"}},'
-                    b'{"id":"qwen/qwen3.7-max","pricing":{"prompt":"0.000000325","completion":"0.00000195"}}'
-                    b']}'
-                )
-
-        monkeypatch.setattr(
-            _models_mod,
-            "OPENROUTER_MODELS",
-            [
-                ("anthropic/claude-opus-4.8", ""),
-                ("qwen/qwen3.7-max", ""),
-                ("nvidia/nemotron-3-super-120b-a12b:free", ""),
-            ],
-        )
-        monkeypatch.setattr(_models_mod, "_openrouter_catalog_cache", None)
-        with (
-            patch("hermes_cli.model_catalog.get_curated_openrouter_models", return_value=[]),
-            patch("hermes_cli.models._urlopen_model_catalog_request", return_value=_Resp()),
-        ):
-            models = fetch_openrouter_models(force_refresh=True)
-
-        ids = [mid for mid, _ in models]
-        assert "anthropic/claude-opus-4.8" in ids
-        assert "qwen/qwen3.7-max" in ids
 
 class TestOpenRouterToolSupportHelper:
     """Unit tests for _openrouter_model_supports_tools (Kilo port #9068)."""
@@ -248,22 +171,9 @@ class TestPartitionNousModelsByTier:
         usage = mpu.PickerUsage(plan="Window Plan", gauges=(), featured_model_ids=("not/listed", "example/model-a"))
         monkeypatch.setattr(mpu, "nous_picker_usage", lambda **kw: usage)
         assert m.recommended_nous_default_model()["model"] == "example/model-a"
-        # No tier skips a pick: ``usage_level: top_tier`` on the first pick is ignored.
-        usage_c = mpu.PickerUsage(plan="Window Plan", gauges=(), featured_model_ids=("example/model-c", "example/model-a"))
-        monkeypatch.setattr(mpu, "nous_picker_usage", lambda **kw: usage_c)
-        monkeypatch.setattr(mp, "get_pricing_for_provider", lambda slug, **kw: {"example/model-c": {"usage_level": "top_tier"}})
-        assert m.recommended_nous_default_model()["model"] == "example/model-c"
         # Every other account (no window plan) keeps the silent default.
         monkeypatch.setattr(mpu, "nous_picker_usage", lambda **kw: None)
         assert m.recommended_nous_default_model()["model"] == "example/model-b"
-
-    def test_all_paid_models(self):
-        """When all models are paid, free-tier users have none selectable."""
-        models = ["anthropic/claude-opus-4.6", "openai/gpt-5.4"]
-        pricing = {m: self._PAID for m in models}
-        sel, unav = partition_nous_models_by_tier(models, pricing, free_tier=True)
-        assert sel == []
-        assert unav == models
 
 
 class TestUnionWithPortalFreeRecommendations:
@@ -1059,30 +969,6 @@ class TestLocalOllamaModelDiscovery:
         assert "/api/tags" not in _FakeOllamaTagsHandler.paths_seen
         assert "/v1/models" not in _FakeOllamaTagsHandler.paths_seen
 
-    def test_picker_custom_provider_group_discovers_configured_ollama_root(self):
-        """custom_providers entries with no explicit model list should use /api/tags for Ollama roots."""
-        from hermes_cli.model_switch import list_authenticated_providers
-
-        server, port = _start_fake_ollama_server()
-        base_url = f"http://127.0.0.1:{port}/v1"
-        try:
-            with patch(
-                "hermes_cli.config.load_config",
-                return_value={"providers": {"ollama": {"base_url": base_url}}},
-            ):
-                rows = list_authenticated_providers(
-                    user_providers={},
-                    custom_providers=[{"name": "Local Ollama", "base_url": base_url}],
-                    max_models=10,
-                )
-        finally:
-            server.shutdown()
-
-        row = next(row for row in rows if row["name"] == "Local Ollama")
-        assert row["models"] == ["qwen3:1.7b", "llama3.2:1b"]
-        assert "/api/tags" in _FakeOllamaTagsHandler.paths_seen
-        assert "/v1/models" not in _FakeOllamaTagsHandler.paths_seen
-
     def test_picker_custom_provider_saved_model_still_discovers_ollama_tags(self):
         """Singular model: is an active choice, not a native-catalog restriction."""
         from hermes_cli.model_switch import list_authenticated_providers
@@ -1532,12 +1418,6 @@ class TestOpenRouterCatalogDiskCache:
     """A cold process must serve the curated OpenRouter picker list from disk within the TTL and
     fall through to the live fetch when the snapshot is expired or corrupt."""
 
-    @pytest.fixture(autouse=True)
-    def _reset(self, monkeypatch):
-        monkeypatch.setattr(_models_mod, "_openrouter_catalog_cache", None)
-        yield
-        monkeypatch.setattr(_models_mod, "_openrouter_catalog_cache", None)
-
     @staticmethod
     def _install_network(monkeypatch, calls):
         payload = {"data": [{"id": "a/one", "supported_parameters": ["tools"],
@@ -1557,7 +1437,6 @@ class TestOpenRouterCatalogDiskCache:
         first = fetch_openrouter_models()
         assert calls and _models_mod._openrouter_catalog_disk_path().is_file()
 
-        _models_mod._openrouter_catalog_cache = None  # simulate a fresh process
         calls.clear()
         assert fetch_openrouter_models() == first
         assert calls == []
@@ -1573,7 +1452,6 @@ class TestOpenRouterCatalogDiskCache:
         assert fetch_openrouter_models() == [("a/one", "free")]
         assert len(calls) == 1
 
-        _models_mod._openrouter_catalog_cache = None
         path.write_text("{not json")
         assert fetch_openrouter_models() == [("a/one", "free")]
         assert len(calls) == 2

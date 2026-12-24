@@ -165,9 +165,10 @@ class SubSkillStore:
                     skill = SubSkill.from_dict(data)
                     self._skills[skill.sub_skill_id] = skill
                 except Exception:
+                    logger.debug("_load: skipping one entry after an error", exc_info=True)
                     continue
         except Exception as exc:
-            logger.warning("Failed to load sub-skills from %s: %s", self.store_path, exc)
+            logger.warning("Failed to load sub-skills from %s: %s", self.store_path, exc, exc_info=True)
 
     def _persist(self) -> None:
         self.store_path.parent.mkdir(parents=True, exist_ok=True)

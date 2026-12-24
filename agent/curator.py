@@ -40,10 +40,7 @@ get_skill_desc_limit = getattr(_skill_utils, "get_skill_desc_limit", _default_sk
 logger = logging.getLogger(__name__)
 
 DEFAULT_INTERVAL_HOURS, DEFAULT_MIN_IDLE_HOURS = 24 * 7, 2  # 7 days
-DEFAULT_STALE_AFTER_DAYS, DEFAULT_ARCHIVE_AFTER_DAYS = 30, 90
-# Provisional→trusted lifecycle defaults (#2256).
-DEFAULT_TRUST_PROMOTION_THRESHOLD = 3
-DEFAULT_TRUST_DEMOTION_FAILURE_RATE = 0.5
+DEFAULT_STALE_AFTER_DAYS, DEFAULT_ARCHIVE_AFTER_DAYS = 14, 30
 # The LLM consolidation fork is opt-in; the deterministic inactivity prune
 # (apply_automatic_transitions) always runs when the curator is enabled.
 DEFAULT_CONSOLIDATE = False
@@ -162,16 +159,6 @@ def get_consolidate() -> bool:
     return bool(_load_config().get("consolidate", DEFAULT_CONSOLIDATE))
 
 
-def get_trust_promotion_threshold() -> int:
-    """Consecutive successes to promote provisional→trusted (#2256)."""
-    return _config_number("trust_promotion_threshold", DEFAULT_TRUST_PROMOTION_THRESHOLD, int)
-
-
-def get_trust_demotion_failure_rate() -> float:
-    """Failure-rate threshold to demote trusted→provisional (#2256)."""
-    return _config_number("trust_demotion_failure_rate", DEFAULT_TRUST_DEMOTION_FAILURE_RATE, float)
-
-
 # --- Idle / interval check ---
 
 def _parse_iso(ts: Optional[str]) -> Optional[datetime]:
@@ -215,7 +202,7 @@ def _archive_as_curator(_u, name: str) -> bool:
     try:
         return _u.archive_skill(name)[0]
     finally:
-        if tok is not None:
+        if tok is not None and callable(reset_ledger_actor):
             with contextlib.suppress(Exception):
                 reset_ledger_actor(tok)
 
@@ -232,7 +219,7 @@ def apply_automatic_transitions(now: Optional[datetime] = None) -> dict[str, int
     # Cron-referenced skills are in use by definition (usage only bumps when a
     # job fires, so paused/rare jobs would age them out). Treat as pinned.
     protected = _cron_referenced_skills()
-    counts = {"marked_stale": 0, "archived": 0, "reactivated": 0, "checked": 0, "seeded": 0, "rationale_decayed": 0}
+    counts = {"marked_stale": 0, "archived": 0, "reactivated": 0, "checked": 0, "seeded": 0}
 
     def _set(name: str, state: str, key: str) -> None:
         _u.set_state(name, state)
@@ -245,10 +232,6 @@ def apply_automatic_transitions(now: Optional[datetime] = None) -> dict[str, int
         name = row["name"]
         if row.get("pinned") or name in protected or (locked_names and is_locked_skill(name, locked_names)):
             continue
-        # Instruction provenance (#2629): flag skills whose rationale is
-        # missing or has decayed (patched since the rationale was captured).
-        if getattr(_u, "rationale_decayed", None) and _u.rationale_decayed(row):
-            counts["rationale_decayed"] += 1
         # First sight with no persisted record: anchor its clock to now and defer.
         if not row.get("_persisted", True):
             _u.seed_record_if_missing(name)
@@ -853,8 +836,8 @@ def _render_report_markdown(p: dict[str, Any]) -> str:
     final = (p.get("llm_final") or "").strip()
     if final:
         lines += ["## LLM final summary\n", final, ""]
-    elif not error and (p.get("llm_summary") or ""):
-        lines += ["## LLM summary\n", p.get("llm_summary"), ""]
+    elif not error and isinstance(p.get("llm_summary"), str) and p["llm_summary"]:
+        lines += ["## LLM summary\n", p["llm_summary"], ""]
     lines += ["## Recovery\n", "- Restore an archived skill: `hermes curator restore <name>`",
               "- All archives live under `~/.hermes/skills/.archive/` and are recoverable by `mv`",
               "- See `run.json` in this directory for the full machine-readable record.", ""]
@@ -926,20 +909,6 @@ def _consolidation_pass(prefix: str, auto_summary: str, dry_run: bool, before_na
             # the bundled policy is archive-only. Hard rule #1 therefore
             # stands unqualified.
             prompt = f"{CURATOR_REVIEW_PROMPT.replace('{desc_limit}', str(get_skill_desc_limit()))}\n\n{candidate_list}"
-            # Deterministic pre-clustering pass (#2184) — feeds similarity
-            # groups to the LLM so it can consolidate without searching the
-            # full candidate space. Zero LLM cost; runs inline.
-            try:
-                from tools.skill_consolidation import (
-                    run_consolidation_pass,
-                    render_clusters_for_prompt,
-                )
-                cons = run_consolidation_pass()
-                cluster_hints = render_clusters_for_prompt(cons)
-                if cluster_hints:
-                    prompt += f"\n\n{cluster_hints}"
-            except Exception:
-                pass
             if dry_run:
                 prompt = f"{CURATOR_DRY_RUN_BANNER}\n\n{prompt}"
             llm_meta = _run_llm_review(prompt)
@@ -993,13 +962,8 @@ def run_curator_review(
                 curator_backup.prune_old_snapshots()
         counts = apply_automatic_transitions(now=start)
     auto_summary = ", ".join(
-        f"{counts[key]} {label}" for key, label in (
-            ("marked_stale", "marked stale"),
-            ("archived", "archived"),
-            ("reactivated", "reactivated"),
-            ("rationale_decayed", "rationale-decayed (review needed)"),
-        ) if counts.get(key)
-    ) or "no changes" 
+        f"{counts[key]} {label}" for key, label in (("marked_stale", "marked stale"), ("archived", "archived"), ("reactivated", "reactivated")) if counts[key]
+    ) or "no changes"
 
     # Persist before the LLM pass so a crash mid-review still records the run.
     # Dry-run does NOT bump last_run_at/run_count (a preview must not push the

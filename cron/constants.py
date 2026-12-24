@@ -21,8 +21,5 @@ NOT_RUNNABLE_ERROR = "Job is paused/disabled; resume it before running."
 
 
 def is_recurring(job: dict) -> bool:
-    """A cron/interval job (vs a one-shot); a null or non-dict ``schedule`` counts as not recurring."""
-    if not isinstance(job, dict):
-        return False
-    schedule = job.get("schedule")
-    return isinstance(schedule, dict) and schedule.get("kind") in {"cron", "interval"}
+    """A cron/interval job (vs a one-shot); a null ``schedule`` counts as not recurring."""
+    return (job.get("schedule") or {}).get("kind") in {"cron", "interval"}

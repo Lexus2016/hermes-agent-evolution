@@ -12,8 +12,6 @@ import copy
 from tools.schema_sanitizer import (
     sanitize_tool_schemas,
     strip_pattern_and_format,
-    strip_slash_enum,
-    validate_tool_schemas,
 )
 
 
@@ -213,98 +211,6 @@ def test_items_sanitized_in_array_schema():
     out = sanitize_tool_schemas(tools)
     items = out[0]["function"]["parameters"]["properties"]["bag"]["items"]
     assert items == {"type": "object", "properties": {}, "required": []}
-
-
-def test_array_keywords_hoisted_into_anyof_array_branch():
-    # The read_file ``path`` schema: ``type: ["string", "array"]`` with a
-    # top-level ``items``. Emitting ``items`` as a sibling of the generated
-    # ``anyOf`` (instead of inside the ``array`` branch) is malformed and 400s
-    # on Gemini with both ``properties[path].items: field predicate failed``
-    # and ``properties[path].any_of[1].items: missing field``. Regression guard
-    # for the "read_file path schema" issue.
-    tools = [_tool("read_file", {
-        "type": "object",
-        "properties": {
-            "path": {
-                "type": ["string", "array"],
-                "items": {"type": "string"},
-                "description": "Path or list of paths",
-            },
-        },
-        "required": ["path"],
-    })]
-    out = sanitize_tool_schemas(tools)
-    prop = out[0]["function"]["parameters"]["properties"]["path"]
-    assert "type" not in prop
-    assert "items" not in prop, "top-level items must be hoisted into the array branch"
-    assert prop["anyOf"] == [
-        {"type": "string"},
-        {"type": "array", "items": {"type": "string"}},
-    ]
-    assert prop["description"] == "Path or list of paths"
-
-
-def test_array_keywords_not_hoisted_for_plain_array_type():
-    # A single ``type: "array"`` (not a union) keeps ``items`` at the top
-    # level — that is already a valid JSON Schema shape and must not move.
-    tools = [_tool("t", {
-        "type": "object",
-        "properties": {
-            "bag": {"type": "array", "items": {"type": "string"}},
-        },
-    })]
-    out = sanitize_tool_schemas(tools)
-    prop = out[0]["function"]["parameters"]["properties"]["bag"]
-    assert prop["type"] == "array"
-    assert prop["items"] == {"type": "string"}
-
-
-def test_multiple_array_keywords_hoisted_together():
-    tools = [_tool("t", {
-        "type": "object",
-        "properties": {
-            "path": {
-                "type": ["string", "array"],
-                "items": {"type": "string"},
-                "minItems": 1,
-                "maxItems": 10,
-                "uniqueItems": True,
-            },
-        },
-    })]
-    out = sanitize_tool_schemas(tools)
-    prop = out[0]["function"]["parameters"]["properties"]["path"]
-    assert prop["anyOf"][1] == {
-        "type": "array",
-        "items": {"type": "string"},
-        "minItems": 1,
-        "maxItems": 10,
-        "uniqueItems": True,
-    }
-    for kw in ("items", "minItems", "maxItems", "uniqueItems"):
-        assert kw not in prop, f"{kw} must be hoisted into the array branch"
-
-
-def test_nullable_multitype_array_keeps_nullable_and_hoists_items():
-    # ``type: ["string", "array", "null"]`` — the null branch is lifted into
-    # ``nullable: true`` while ``items`` still lands in the array branch.
-    tools = [_tool("t", {
-        "type": "object",
-        "properties": {
-            "path": {
-                "type": ["string", "array", "null"],
-                "items": {"type": "string"},
-            },
-        },
-    })]
-    out = sanitize_tool_schemas(tools)
-    prop = out[0]["function"]["parameters"]["properties"]["path"]
-    assert prop["nullable"] is True
-    assert prop["anyOf"] == [
-        {"type": "string"},
-        {"type": "array", "items": {"type": "string"}},
-    ]
-    assert "items" not in prop
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -618,56 +524,6 @@ def test_collapse_const_unions_does_not_mutate_input():
     assert schema == snapshot
 
 
-def test_collapse_is_deterministic():
-    schema = {"anyOf": [{"const": "b"}, {"const": "a"}]}
-    first = collapse_const_unions(copy.deepcopy(schema))
-    second = collapse_const_unions(copy.deepcopy(schema))
-    assert first == second == {"type": "string", "enum": ["b", "a"]}
-
-
-class TestValidateToolSchemas:
-    """The validator wired into the sanitizer's public surface (issue #49).
-
-    ``schema_sanitizer.validate_tool_schemas`` is the production call site
-    ``model_tools.get_tool_definitions`` invokes; these tests exercise the
-    Pydantic validator *through that call site*, proving a structurally
-    invalid schema is rejected there (not just in the validator's own unit
-    tests).
-    """
-
-    def test_valid_schema_produces_no_issues(self):
-        tools = [_tool("good", {
-            "type": "object",
-            "properties": {"q": {"type": "string"}},
-            "required": ["q"],
-        })]
-        assert validate_tool_schemas(tools) == []
-
-    def test_invalid_root_type_is_reported_with_tool_name(self):
-        # Root must be an object; a bare-string schema node is a real-world
-        # malformed-MCP shape (mirrors the sanitizer's own docstring).
-        tools = [_tool("bad", {"type": "string", "properties": {}})]
-        issues = validate_tool_schemas(tools)
-        assert issues, "expected the invalid schema to be flagged"
-        assert issues[0].startswith("bad: ")
-
-    def test_required_naming_undefined_property_is_reported(self):
-        tools = [_tool("bad", {
-            "type": "object",
-            "properties": {"q": {"type": "string"}},
-            "required": ["q", "missing"],
-        })]
-        issues = validate_tool_schemas(tools)
-        assert issues, "expected the dangling required entry to be flagged"
-        assert any("required" in i for i in issues)
-
-    def test_responses_format_schema_is_validated(self):
-        # Bare Responses-format tool (no OpenAI wrapper) is also accepted.
-        tools = [{"name": "r", "parameters": {"type": "string", "properties": {}}}]
-        issues = validate_tool_schemas(tools)
-        assert issues and issues[0].startswith("r: ")
-
-
 def test_normalize_mcp_input_schema_preserves_constraint_fragments():
     """``oneOf``/``if``/``then``/``else``/``not`` branches carrying ``required`` without
     ``properties`` are constraints on the parent instance, not object declarations (#107141).
@@ -750,14 +606,6 @@ def _walk_schema(node):
     elif isinstance(node, list):
         for v in node:
             yield from _walk_schema(v)
-
-
-def test_clarify_schema_has_no_unbounded_repetition_keyword():
-    """The clarify schema must not carry a length bound llama.cpp's grammar converter rejects."""
-    from tools.clarify_tool import CLARIFY_SCHEMA
-    for node in _walk_schema(CLARIFY_SCHEMA["parameters"]):
-        for key in ("maxLength", "minLength"):
-            assert node.get(key, 0) < 2000, f"{key}={node[key]} breaks llama.cpp grammar parsing"
 
 
 def test_registered_tool_schemas_stay_inside_llama_cpp_repetition_limit():

@@ -41,8 +41,8 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable
 
-# The deferred Desktop E2E: the only skip a strict run tolerates.
-DEFERRED_JOBS = ("e2e-desktop",)
+# Deferred jobs excluded from strict release mode (none currently).
+DEFERRED_JOBS: tuple[str, ...] = ()
 EXCLUDED_JOBS = frozenset(DEFERRED_JOBS)
 
 NEEDS_JSON_OUTPUT = "needs-json"
@@ -53,7 +53,8 @@ NEEDS_JSON_OUTPUT = "needs-json"
 # rather than a release.
 _UPDATE_CONSUMER_LANES = {
     "tests": ("python", "e2e", "e2e_upgrade"),
-    "tests-os": ("python", "desktop_updater", "e2e", "e2e_upgrade"),
+    "tests-os": ("python", "desktop_updater", "windows_arm64", "e2e", "e2e_upgrade"),
+    "e2e-desktop-core": ("e2e_desktop_core", "desktop_core_deflake"),
     "e2e-desktop-update": ("e2e_desktop_update",),
     "remote-backends": ("remote_backends",),
     "catalog-tests": ("catalog",),
@@ -63,7 +64,6 @@ _UPDATE_CONSUMER_LANES = {
 def evaluate_gate(
     needs: dict[str, dict[str, Any]] | None,
     release: bool = False,
-    allow_skipped: tuple[str, ...] | list[str] | set[str] | frozenset[str] = (),
 ) -> dict[str, Any]:
     """Verdict for a ``needs`` context; see the module docstring.
 
@@ -74,9 +74,8 @@ def evaluate_gate(
     allowed_skips: list[str] = []
     entries = needs or {}
     lanes = (entries.get("detect") or {}).get("outputs") or {}
-    allowed = frozenset(allow_skipped)
     required = {job for job, keys in _UPDATE_CONSUMER_LANES.items()
-                if any(lanes.get(key) in ("true", True) for key in keys)} - allowed
+                if any(lanes.get(key) in ("true", True) for key in keys)}
     if not entries:
         failed.append("<no-needs>")
     failed.extend(required - entries.keys())
@@ -223,12 +222,6 @@ def main(argv: list[str] | None = None, fetch: Callable[[str], Any] = _github_ge
         help="Strict mode: a skipped excluded job is the only tolerated skip.",
     )
     parser.add_argument(
-        "--allow-skipped",
-        action="append",
-        default=[],
-        help="Consumer job name tolerated when explicitly gated off on non-release runs.",
-    )
-    parser.add_argument(
         "--allow-superseded",
         action="store_true",
         help="Pass a gate failed only by cancelled jobs when a newer duplicate run of the same head SHA is live.",
@@ -238,7 +231,7 @@ def main(argv: list[str] | None = None, fetch: Callable[[str], Any] = _github_ge
         parser.error("--allow-superseded never applies to release runs")
 
     needs = json.load(sys.stdin)
-    verdict = evaluate_gate(needs, release=args.release, allow_skipped=args.allow_skipped)
+    verdict = evaluate_gate(needs, release=args.release)
     compact = compact_results(needs)
 
     output_file = os.environ.get("GITHUB_OUTPUT")

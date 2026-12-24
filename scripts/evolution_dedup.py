@@ -59,7 +59,7 @@ def normalize_title(title: str) -> str:
 
 def idea_key(title: str) -> str:
     norm = normalize_title(title)
-    return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha1(norm.encode("utf-8"), usedforsecurity=False).hexdigest()[:16]
 
 
 def load_cache(path: Path) -> dict[str, Any]:

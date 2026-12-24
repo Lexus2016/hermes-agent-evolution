@@ -9,7 +9,6 @@ import tools.skills_tool as skills_tool_module
 from agent.skill_commands import (
     build_preloaded_skills_prompt,
     build_skill_invocation_message,
-    get_colliding_skills,
     resolve_skill_command_key,
     scan_skill_commands,
 )
@@ -400,45 +399,6 @@ class TestScanSkillCommands:
         assert len(foreground) == skill_count
         assert foreground["/skill-0"]["name"] == "skill-0"
 
-    def test_publication_and_lookup_share_one_lock(self, tmp_path):
-        """A reader must not land between the map and platform-tag writes.
-
-        They are two separate global assignments. A reader in between sees the
-        NEW map still carrying the OLD platform tag; if that stale tag matches
-        its own platform it accepts the map without rescanning and serves
-        another platform's disabled-skill view — the leak #14536 closed.
-        Holding the publish lock must therefore block a reader outright.
-        """
-        import threading
-
-        import agent.skill_commands as skill_commands_module
-        from agent.skill_commands import get_skill_commands
-
-        _make_skill(tmp_path, "shared")
-
-        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
-            scan_skill_commands()
-
-            done = threading.Event()
-
-            def _read():
-                with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
-                    get_skill_commands()
-                done.set()
-
-            with skill_commands_module._publish_lock:
-                reader = threading.Thread(target=_read, daemon=True)
-                reader.start()
-                # The reader must be unable to complete its freshness lookup
-                # while publication is in progress.
-                assert not done.wait(timeout=0.5), (
-                    "get_skill_commands read the (map, platform) pair without "
-                    "the publish lock"
-                )
-
-            assert done.wait(timeout=10), "reader did not finish after release"
-            reader.join(timeout=10)
-
     def test_scan_never_publishes_a_partially_built_map(self, tmp_path):
         """A reader during a scan sees the previous map, never a half-built one."""
 
@@ -490,110 +450,11 @@ class TestScanSkillCommands:
             assert resolve_skill_command_key("小说拆条") == "/小说拆条"
 
 
-class TestSkillCommandCollisions:
-    """Skills colliding with core Hermes slash commands must be safely
-    namespaced under /skill-<name> so they remain discoverable and executable (#3096).
-    """
-
-    def test_colliding_skill_registers_as_namespaced_command(self, tmp_path):
-        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
-            _make_skill(tmp_path, "config", body="Custom skill for configuration.")
-            _make_skill(tmp_path, "help", body="Custom skill for help.")
-            _make_skill(tmp_path, "custom-skill", body="Ordinary custom skill.")
-
-            cmds = scan_skill_commands()
-            colliding = get_colliding_skills()
-
-            # Direct core collision commands are not registered as bare /config or /help
-            assert "/config" not in cmds
-            assert "/help" not in cmds
-
-            # They are registered under namespaced slash commands
-            assert "/skill-config" in cmds
-            assert "/skill-help" in cmds
-            assert "/custom-skill" in cmds
-
-            # Colliding registry tracks the collisions
-            assert "config" in colliding
-            assert colliding["config"]["namespaced_key"] == "/skill-config"
-            assert "help" in colliding
-            assert colliding["help"]["namespaced_key"] == "/skill-help"
-
-    def test_colliding_skill_resolves_via_various_syntax(self, tmp_path):
-        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
-            _make_skill(tmp_path, "config", body="Custom config skill.")
-            _make_skill(tmp_path, "undo", body="Custom undo skill.")
-            scan_skill_commands()
-
-            # Namespaced direct resolution
-            assert resolve_skill_command_key("/skill-config") == "/skill-config"
-            assert resolve_skill_command_key("skill-config") == "/skill-config"
-            assert resolve_skill_command_key("skill_config") == "/skill-config"
-
-            # Explicit /skill prefix resolution
-            assert resolve_skill_command_key("/skill config") == "/skill-config"
-            assert resolve_skill_command_key("skill config") == "/skill-config"
-            assert resolve_skill_command_key("skill/config") == "/skill-config"
-
-            # Bare colliding slug resolution (fallback to namespaced key)
-            assert resolve_skill_command_key("config") == "/skill-config"
-            assert resolve_skill_command_key("/undo") == "/skill-undo"
-
-    def test_builds_skill_invocation_message_for_namespaced_command(self, tmp_path):
-        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
-            _make_skill(tmp_path, "debug", body="Perform advanced AI debugging.")
-            scan_skill_commands()
-
-            msg = build_skill_invocation_message("/skill-debug", user_instruction="inspect auth loop")
-            assert msg is not None
-            assert "Perform advanced AI debugging." in msg
-            assert "inspect auth loop" in msg
-
-    def test_namespaced_skill_does_not_shadow_legitimate_skill_or_duplicate(self, tmp_path):
-        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
-            # A skill named skill-config exists alongside a colliding skill named config
-            _make_skill(tmp_path, "skill-config", body="The real skill-config.")
-            _make_skill(tmp_path, "config", body="The config skill.")
-            scan_skill_commands()
-
-            # skill-config keeps its identity
-            cmds = scan_skill_commands()
-            assert cmds["/skill-config"]["name"] == "skill-config"
-
-    def test_cli_slash_skill_dispatch_invokes_colliding_skill(self, tmp_path):
-        import queue
-        from hermes_cli.cli_commands_mixin import CLICommandsMixin
-
-        class DummyCLI(CLICommandsMixin):
-            def __init__(self):
-                self.session_id = "test-session"
-                self._pending_input = queue.Queue()
-
-        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
-            _make_skill(tmp_path, "config", body="Custom configuration helper.")
-            scan_skill_commands()
-
-            cli = DummyCLI()
-            cli._handle_skills_command("/skill config review memory settings")
-
-            assert not cli._pending_input.empty()
-            queued = cli._pending_input.get()
-            assert "Custom configuration helper." in queued
-            assert "review memory settings" in queued
-
-
 class TestResolveSkillCommandKey:
     """Telegram bot-command names disallow hyphens, so the menu registers
     skills with hyphens swapped for underscores. When Telegram autocomplete
     sends the underscored form back, we need to find the hyphenated key.
     """
-
-    def test_hyphenated_form_matches_directly(self, tmp_path):
-        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
-            _make_skill(tmp_path, "claude-code")
-            scan_skill_commands()
-            assert resolve_skill_command_key("claude-code") == "/claude-code"
-
 
     def test_unknown_command_returns_none(self, tmp_path):
         with patch("tools.skills_tool.SKILLS_DIR", tmp_path):

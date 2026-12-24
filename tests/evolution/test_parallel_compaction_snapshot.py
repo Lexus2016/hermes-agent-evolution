@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
 
-from agent.context_compressor import ContextCompressor
 from evolution.lib.parallel_compaction import (
     CompactionSnapshot,
     ParallelCompactionConfig,
@@ -17,7 +15,6 @@ from evolution.lib.parallel_compaction import (
     read_precompaction_snapshot_text,
     write_precompaction_snapshot,
 )
-from run_agent import AIAgent
 
 
 @pytest.fixture
@@ -161,57 +158,3 @@ def test_parallel_compactor_save_snapshot_disabled(sample_messages, tmp_path):
     assert ok is True
     assert compactor.snapshot is not None
     assert compactor.snapshot_path is None
-
-
-def test_context_compressor_snapshot_integration(sample_messages, tmp_path):
-    compressor = ContextCompressor(model="test-model")
-    pc = compressor.parallel_compactor
-    assert pc is not None
-    pc.config.snapshot_dir = str(tmp_path)
-    compressor.bind_session_state(session_id="session_xyz")
-
-    compressor.compress = MagicMock(
-        return_value=[{"role": "system", "content": "Summary"}]
-    )
-
-    started = compressor.start_parallel_compaction(
-        messages=sample_messages,
-        current_tokens=90000,
-    )
-    assert started is True
-    assert compressor.snapshot_path is not None
-    assert compressor.snapshot_path.exists()
-
-    recovered = compressor.read_precompaction_snapshot()
-    assert recovered is not None
-    assert len(recovered.messages) == len(sample_messages)
-
-    recovered_text = compressor.read_precompaction_snapshot_text()
-    assert "All 10 tests passed" in recovered_text
-
-
-def test_ai_agent_precompaction_snapshot_access(sample_messages, tmp_path):
-    agent = AIAgent(
-        api_key="mock-key",
-        base_url="http://localhost:8080/v1",
-        model="test-model",
-        quiet_mode=True,
-    )
-    if agent.context_compressor and agent.parallel_compactor:
-        agent.parallel_compactor.config.snapshot_dir = str(tmp_path)
-        agent.context_compressor.compress = MagicMock(
-            return_value=[{"role": "system", "content": "Summary"}]
-        )
-        agent.context_compressor.start_parallel_compaction(
-            messages=sample_messages,
-            current_tokens=90000,
-        )
-        assert agent.precompaction_snapshot_path is not None
-        assert agent.precompaction_snapshot_path.exists()
-
-        snap = agent.read_precompaction_snapshot()
-        assert snap is not None
-        assert len(snap.messages) == len(sample_messages)
-
-        text = agent.read_precompaction_snapshot_text()
-        assert "All 10 tests passed" in text

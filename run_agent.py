@@ -32,12 +32,7 @@ import time
 import threading
 import uuid
 import warnings
-from typing import List, Dict, Any, Optional, Callable, Deque, TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from evolution.lib.governed_shared_memory import FreshnessSignal
-
-_DB_PERSISTED_MARKER = "_db_persisted"
+from typing import List, Dict, Any, Optional, Callable
 from datetime import datetime
 from pathlib import Path
 
@@ -96,7 +91,7 @@ def _gateway_origin_json(agent: "AIAgent") -> Optional[str]:
 
 from agent.iteration_budget import IterationBudget
 from hermes_cli.env_loader import load_hermes_dotenv
-from hermes_cli.timeouts import get_provider_request_timeout, get_provider_stale_timeout
+from hermes_cli.timeouts import get_provider_default_stale_timeout, get_provider_request_timeout, get_provider_stale_timeout
 
 _hermes_home = get_hermes_home()  # read by agent_init via _ra()._hermes_home
 _loaded_env_paths = load_hermes_dotenv(hermes_home=_hermes_home, project_env=Path(project_root_str()) / '.env')
@@ -107,7 +102,7 @@ if not _loaded_env_paths:
 
 
 from tools.schemas import get_toolset_for_tool
-from terminal_backends.lifecycle import cleanup_vm, get_active_env
+from terminal_backends.lifecycle import cleanup_vm
 from tools.context import set_interrupt as _set_interrupt
 from browser.session_lifecycle import cleanup_browser
 from tools.connectors.turn import agent_connection_surface, scoped_connection_surface
@@ -141,12 +136,7 @@ from agent.codex_responses_adapter import (
     _summarize_user_message_for_log,
 )
 from agent.tool_guardrails import (
-    ToolGuardrailDecision,
-    append_non_retryable_notice,
-    append_tool_result_note,
-    append_toolguard_guidance,
-    toolguard_synthetic_result,
-)
+    ToolGuardrailDecision, append_tool_result_note, append_toolguard_guidance, toolguard_synthetic_result)
 from hermes_cli.observability.shared_metrics_harness import record_guardrail_decision, record_guardrail_warnings
 from utils import base_url_host_matches, base_url_hostname, env_float
 
@@ -288,7 +278,6 @@ class AIAgent(
         checkpoint_max_total_size_mb: int = 500, checkpoint_max_file_size_mb: int = 10,
         pass_session_id: bool = False, requested_provider: str | None = None,
         capabilities: dict[str, bool] | None = None, cwd: str | None = None,
-        write_guard_policy: Any = None,
         side_agent: bool = False, memory_manager=None, memory_agent_context: str | None = None,
         tool_result_metadata_callback: Optional[Callable[..., dict]] = None,
     ):
@@ -305,7 +294,7 @@ class AIAgent(
         require_home_runs_here()  # no agent on this host for a profile a plugin runs elsewhere
         init_agent(self, **init_kwargs)
 
-    def _get_session_db_for_recall(self, *, reason: str = "recall"):
+    def _get_session_db_for_recall(self):
         """The agent's store for recall, opening the current home's store when no ``session_db`` was passed so the
         advertised ``session_search`` tool stays usable. The store opened here is a storage interface handle, held
         as both the store and its interface."""
@@ -321,103 +310,11 @@ class AIAgent(
 
             self._session_db = self.persistence = open_persistence(profile_scope(), eager=True)
             self._owns_session_db = True  # we opened it, so close() must release it
-        except Exception as e:
-            logger.debug("Session store unavailable for %s: %s", reason, e, exc_info=True)
+        except Exception:
+            logger.debug("Session store unavailable for recall", exc_info=True)
             return None
         return self._session_db
 
-    def _ensure_session_db_usable(self) -> bool:
-        """Guarantee a usable SessionDB handle (or a live connection) before writes.
-
-        Two failure shapes were observed in the wild (evolution
-        session-db-conn-guard, 2026-08-18/19): (a) ``self._session_db`` is
-        ``None`` because an entrypoint never opened the handle — previously
-        this made ``_flush_messages_to_session_db_unlocked`` silently drop
-        the turn's messages; (b) the handle EXISTS but its SQLite connection
-        was closed/reaped underneath it, so ``append_messages_batch`` failed
-        with ``'NoneType' object has no attribute 'execute'`` (6 of 8
-        observed failures). Both are repaired here: open the canonical DB
-        lazily (same path as recall) or force a fresh connection, so the
-        flush below has a real connection to write to.
-
-        Returns False only when the store genuinely cannot be opened — the
-        caller then falls back to the JSONL spool instead of writing nothing.
-        """
-        if getattr(self, "_persist_disabled", False):
-            return False
-        db = self._session_db
-        is_dead = (
-            db is None
-            or (hasattr(db, "_conn") and db._conn is None)
-            or (hasattr(db, "_closed") and getattr(db, "_closed", False) is True)
-            or (hasattr(db, "_bind") and getattr(db, "_release", None) is None)
-        )
-        if not is_dead:
-            return True
-        if db is not None:
-            try:
-                db.close()
-            except Exception:
-                logger.debug(
-                    "close of stale SessionDB handle failed", exc_info=True
-                )
-            self._session_db = None
-            if getattr(self, "persistence", None) is db:
-                self.persistence = None
-        try:
-            from persistence_assembly import open_persistence, profile_scope
-
-            self._session_db = self.persistence = open_persistence(
-                profile_scope(), eager=True
-            )
-            self._owns_session_db = True
-            return True
-        except Exception as exc:
-            logger.warning(
-                "Session DB unavailable for flush (re-init failed): %s", exc
-            )
-            return False
-
-    def _spool_unpersisted_messages_to_jsonl(
-        self, messages: list[dict]
-    ) -> None:
-        """Best-effort JSONL spool of un-persisted messages after DB failure.
-
-        Runs on the flush failure path only: writes every message that never
-        received the ``_DB_PERSISTED_MARKER`` to
-        ``HERMES_HOME/sessions/spool-<session_id>.jsonl`` (append-only), so
-        a storage outage degrades to a recoverable on-disk trace instead of
-        silent message loss. Never raises — the flush failure path must stay
-        non-fatal.
-        """
-        if not messages:
-            return
-        try:
-            pending = [
-                m for m in messages
-                if not m.get(_DB_PERSISTED_MARKER)
-            ]
-            if not pending:
-                return
-            from hermes_constants import get_hermes_home
-
-            sessions_dir = get_hermes_home() / "sessions"
-            sessions_dir.mkdir(parents=True, exist_ok=True)
-            spool_path = sessions_dir / f"spool-{self.session_id}.jsonl"
-            import json as _json
-
-            with open(spool_path, "a", encoding="utf-8") as fh:
-                fh.writelines(_json.dumps(m, ensure_ascii=False, default=str) + "\n" for m in pending)
-            logger.warning(
-                "Session DB flush failed; spooled %d un-persisted message(s) "
-                "to %s",
-                len(pending),
-                spool_path,
-            )
-        except Exception:
-            logger.debug(
-                "JSONL session spool failed", exc_info=True
-            )
     def _session_row_model_config(self) -> Any:
         """``model_config`` for the lazily created session row: the init config plus a live /yolo toggled
         before the first turn (``hermes --resume`` restores it)."""
@@ -426,13 +323,8 @@ class AIAgent(
 
     def _ensure_db_session(self) -> None:
         """Create the session DB row on first use; a transient failure leaves it to retry next turn."""
-        if getattr(self, "_persist_disabled", False) or self._session_db_created:
+        if getattr(self, "_persist_disabled", False) or self._session_db_created or not self._session_db:
             return
-        if not self._session_db:
-            db = self._get_session_db_for_recall(reason="subagent persistence")
-            if db is None:
-                return
-            self._session_db = db
         source = session_source_for(self.platform)
         try:
             # Persist the profile name explicitly, including "default": profile-keyed consumers treat NULL
@@ -449,9 +341,13 @@ class AIAgent(
                 profile_for_session = None
             # Carry the gateway routing identity: when the gateway SessionStore degraded to JSONL (corrupt
             # state.db) this lazy create is the ONLY durable write, and an identity-less row is unrecoverable.
+            # Read the session's own model and system prompt through session_runtime_view so a lazy
+            # retry mid-voice-turn never stamps the temporary voice route's identity onto the row.
+            from agent.voice_turn_route import session_runtime_view
+            view = session_runtime_view(self)
             row = dict(
-                session_id=self.session_id, source=source, model=self.model,
-                model_config=self._session_row_model_config(), system_prompt=self._cached_system_prompt,
+                session_id=self.session_id, source=source, model=view.model,
+                model_config=self._session_row_model_config(), system_prompt=view._cached_system_prompt,
                 user_id=getattr(self, "_user_id", None), session_key=getattr(self, "_gateway_session_key", None),
                 chat_id=getattr(self, "_chat_id", None), chat_type=getattr(self, "_chat_type", None),
                 thread_id=getattr(self, "_thread_id", None),
@@ -518,8 +414,10 @@ class AIAgent(
         full transition lifecycle instead of a bare reset.
         """
         from agent.prompt_cache_lifecycle import reset_prompt_cache_session, session_totals_lock
+        from agent.turn_usage import flush_pending_moa_usage
 
-        with session_totals_lock(self):  # a keep-alive in flight adds to these under the same lock
+        flush_pending_moa_usage(self, session_id=old_session_id)
+        with session_totals_lock(self):  # a keep-alive or late MoA callback adds under the same lock
             reset_prompt_cache_session(self)  # a fresh session: an old keep-alive miss no longer stops warming
             for counter in (
                 "session_total_tokens", "session_input_tokens", "session_output_tokens", "session_prompt_tokens",
@@ -533,12 +431,6 @@ class AIAgent(
             self.session_estimated_cost_usd = 0.0
         self.session_cost_status = "unknown"
         self.session_cost_source = "none"
-
-        # Session-scoped prompt caches must be re-read at a real session boundary.
-        if hasattr(self, "_experience_block"):
-            self._experience_block = None
-        if hasattr(self, "_erl_block"):
-            self._erl_block = None
 
         # Session boundary: the usage anchor describes the OLD transcript; fall back to full estimation.
         self._usage_anchor = None
@@ -557,13 +449,6 @@ class AIAgent(
         self._provider_hook_failures = set()
         # True for the first API call of a user turn, False for tool-loop follow-ups (provider request_headers).
         self._is_user_initiated_turn = False
-
-        hist = getattr(self, "_api_latency_history", None)
-        if hist is not None:
-            hist.clear()
-        ohist = getattr(self, "_api_output_history", None)
-        if ohist is not None:
-            ohist.clear()
 
         self._transition_context_engine_session(
             old_session_id=old_session_id, new_session_id=getattr(self, "session_id", None),
@@ -695,12 +580,13 @@ class AIAgent(
 
     def _resolved_api_call_stale_timeout_base(self) -> tuple[float, bool]:
         """Base non-stream stale timeout: per-model ``stale_timeout_seconds`` > provider-wide >
-        ``HERMES_API_CALL_STALE_TIMEOUT`` > reasoning floor > 90s.
+        ``HERMES_API_CALL_STALE_TIMEOUT`` > the larger of the provider profile's default and the reasoning floor > 90s.
 
         Returns ``(seconds, uses_implicit_default)``; the implicit flag lets callers auto-disable the detector
         for local endpoints only when the user configured nothing.
         """
-        cfg = get_provider_stale_timeout(self.provider, self.model)
+        provider, model = self.provider, self.model
+        cfg = get_provider_stale_timeout(provider, model)
         if cfg is not None:
             return cfg, False
         env_timeout = os.getenv("HERMES_API_CALL_STALE_TIMEOUT")
@@ -709,9 +595,9 @@ class AIAgent(
         # Reasoning-model floor (cloud gateways idle-kill mid-think); not "implicit" so the local-endpoint
         # short-circuit does not disable stale detection here.
         from agent.reasoning_timeouts import get_reasoning_stale_timeout_floor
-        reasoning_floor = get_reasoning_stale_timeout_floor(self.model)
-        if reasoning_floor is not None:
-            return reasoning_floor, False
+        floors = (get_provider_default_stale_timeout(provider), get_reasoning_stale_timeout_floor(model))
+        if known := [floor for floor in floors if floor is not None]:
+            return max(known), False
         return 90.0, True
 
     def _compute_non_stream_stale_timeout(self, api_payload: Any) -> float:
@@ -913,8 +799,7 @@ class AIAgent(
 
     def _spawn_background_review(self, messages_snapshot: list[dict], review_memory: bool = False,
                                  review_skills: bool = False, focus: Optional[str] = None, explicit: bool = False,
-                                 correction_hint: Optional[dict] = None,
-                                 block_durable_writes: bool = False) -> None:
+                                 media: Optional[list[tuple[str, str]]] = None) -> None:
         """Post-turn review entry point: decide WHEN, then spawn.
 
         A review whose runtime is the MANAGED LOCAL llama-server is queued for machine idle (``defer: auto``)
@@ -940,21 +825,24 @@ class AIAgent(
         # Structural clone at the single chokepoint every review path (automatic, /refine, idle-queue
         # deferral) goes through. See #100795.
         from agent.turn_finalizer import _clone_background_review_messages
-        kwargs = dict(messages_snapshot=_clone_background_review_messages(messages_snapshot),
+        kwargs: dict[str, Any] = dict(messages_snapshot=_clone_background_review_messages(messages_snapshot),
                       review_memory=review_memory, review_skills=review_skills, focus=focus, task_cfg=task_cfg,
-                      explicit=explicit, correction_hint=correction_hint,
-                      block_durable_writes=block_durable_writes)
-        if focus is None and not explicit and _review_should_defer(self, task_cfg):
-            from agent.review_idle_queue import QUEUE
-            QUEUE.enqueue(self, _review_queue_key(self), kwargs)
-            return
-        self._spawn_background_review_now(**kwargs)
+                      explicit=explicit)
+        if media:  # /refine evidence ((path, mime) pairs) the fork reads natively; explicit, never deferred
+            from agent.background_review import _media_arg
+            kwargs["media"] = _media_arg(media)  # keeps parts prepare_review_media built
+        from agent.voice_turn_route import review_reasoning_scope
+        with review_reasoning_scope(self):
+            if focus is None and not explicit and _review_should_defer(self, task_cfg):
+                from agent.review_idle_queue import QUEUE
+                QUEUE.enqueue(self, _review_queue_key(self), kwargs)
+                return
+            self._spawn_background_review_now(**kwargs)
 
     def _spawn_background_review_now(self, messages_snapshot: list[dict], review_memory: bool = False,
                                      review_skills: bool = False, focus: Optional[str] = None,
                                      task_cfg: Optional[dict[str, Any]] = None, _requeue_attempts: int = 0,
-                                     explicit: bool = False, correction_hint: Optional[dict] = None,
-                                     block_durable_writes: bool = False) -> None:
+                                     explicit: bool = False, media: Optional[list[tuple[str, str]]] = None) -> None:
         """Spawn the background memory/skill review thread.
 
         ``threading.Thread`` is constructed here so tests patching ``run_agent.threading.Thread`` keep working.
@@ -974,8 +862,7 @@ class AIAgent(
         try:
             target, _prompt = spawn_background_review_thread(
                 self, messages_snapshot, review_memory=review_memory, review_skills=review_skills,
-                focus=focus, task_cfg=task_cfg, review_run=review_run, explicit=explicit,
-                correction_hint=correction_hint, block_durable_writes=block_durable_writes,
+                focus=focus, task_cfg=task_cfg, review_run=review_run, explicit=explicit, media=media,
             )
 
             def _target_with_requeue() -> None:
@@ -983,8 +870,7 @@ class AIAgent(
                 self._maybe_requeue_preempted_review(review_run, dict(
                     messages_snapshot=messages_snapshot, review_memory=review_memory, review_skills=review_skills,
                     focus=focus, task_cfg=task_cfg, _requeue_attempts=_requeue_attempts + 1,
-                    explicit=explicit, correction_hint=correction_hint,
-                    block_durable_writes=block_durable_writes))
+                    explicit=explicit, media=media))
 
             # Carry the active profile into the review thread so MEMORY.md / skill review writes land in the
             # right profile.
@@ -1002,8 +888,11 @@ class AIAgent(
         forever.
         """
         try:
-            # Not cancelled == ran to completion (or was never admitted).
-            if not review_run.cancel_requested.is_set() or kwargs.get("focus") is not None or kwargs.get("explicit"):
+            # Not cancelled == ran to completion (or was never admitted). A cancel that landed after the
+            # fork's loop completed (a live turn during teardown) found the snapshot already examined:
+            # replaying it would consolidate the same conversation again.
+            if (not review_run.cancel_requested.is_set() or getattr(review_run, "examined", False)
+                    or kwargs.get("focus") is not None or kwargs.get("explicit")):
                 return
             if kwargs.get("_requeue_attempts", 0) > self._REVIEW_REQUEUE_MAX_ATTEMPTS:
                 logger.info("Preempted background review dropped after %d requeues", self._REVIEW_REQUEUE_MAX_ATTEMPTS)
@@ -1107,6 +996,14 @@ class AIAgent(
             _quietly(self._memory_manager.release_soft)
         from agent.prepared_compaction import release_for_agent
         _quietly(release_for_agent, self)
+        _quietly(self._release_token_memo, getattr(self, "_session_messages", None))
+
+    def _release_token_memo(self, messages) -> None:
+        # History and prompt pieces can be estimated before a turn is bound. The
+        # owner also covers request-only strings no longer reachable from history.
+        from agent.model_metadata_token_memo import forget_message_token_memo
+        forget_message_token_memo((messages, getattr(self, "_cached_system_prompt", None),
+                                   getattr(self, "_cached_system_prompt_static", None)), owner=self)
 
     def close(self) -> None:
         """Release every resource this agent holds (idempotent); each phase is guarded so one failure never
@@ -1128,14 +1025,7 @@ class AIAgent(
         self._session_messages = []
         self._db_flush_scan_prefix = None
         self._streamed_assistant_text_parts = []
-        if isinstance(session_messages, list):
-            # The token-estimate memo pins message strings; a closed conversation's can never hit again. The
-            # system prompt reaches the memo only through api_messages, never through the history, and a
-            # prompt-caching request splits it into the static prefix + a per-request suffix slice: the
-            # prefix's pin evicts that split entry.
-            from agent.model_metadata_token_memo import forget_message_token_memo
-            _quietly(forget_message_token_memo, (session_messages, getattr(self, "_cached_system_prompt", None),
-                                                 getattr(self, "_cached_system_prompt_static", None)))
+        _quietly(self._release_token_memo, session_messages)
         _quietly(self._trim_process_memory)
         from agent.conversation_compression import close_context_engine_session_db
         _quietly(close_context_engine_session_db, self)
@@ -1169,6 +1059,8 @@ class AIAgent(
         # them.
         client = getattr(self, "client", None)
         if client is not None:
+            from agent.moa_accounting import retire_moa_facade
+            retire_moa_facade(self, client, None)
             close_fn(client)
             self.client = None
 
@@ -1289,216 +1181,6 @@ class AIAgent(
         """Check if an interrupt has been requested."""
         return self._interrupt_requested
 
-    def _consult_verify_policy(
-        self,
-        tool_name: str,
-        args: dict[str, Any],
-        result: Any,
-        is_error: bool,
-    ) -> Optional[str]:
-        """Gather-Act-Verify consult after a *successful* mutating call.
-
-        Issue #293 shipped the advisory consult; issue #294 adds the default
-        verifiers and the **retry-on-mismatch** behaviour wired here. When the
-        feature is enabled (default OFF):
-
-        1. lazily register the default verifiers (file-exists for writes/patch,
-           exit-code for terminal) the first time, and consult them;
-        2. on ``ok`` / ``skipped`` / ``error`` → behave exactly as #293 (log,
-           nothing surfaced) and return ``None``;
-        3. on the **first** ``mismatch`` for this call → surface the verifier
-           output to the model by returning a feedback string the dispatch path
-           appends to the tool result, and bump the per-call attempt counter so
-           the next identical call is the (capped) retry;
-        4. on a ``mismatch`` past :data:`MAX_VERIFY_RETRIES` (==1) → return an
-           **abort** feedback string telling the model not to claim success and
-           to surface the failure to the user.
-
-        The return value is the only behavioral change, and it only ever appends
-        a tool-result observation (preserving prompt caching — #282 item 4). It
-        NEVER re-executes the tool in-process (so a patch can't be double-applied)
-        and NEVER loops: the cap is enforced by the pure :func:`decide_retry`.
-        Distinct from the turn-end file-mutation *failure* footer: that surfaces
-        writes that FAILED; this verifies writes that SUCCEEDED.
-
-        Gated so the agent behaves byte-identically when the feature is off OR no
-        verifier is registered (returns ``None``). Any error is swallowed — a
-        verifier can never affect the turn.
-        """
-        if is_error:
-            return None  # only verify calls the tool reported as successful
-        try:
-            from agent.verify_policy import (
-                call_signature,
-                decide_retry,
-                register_default_verifiers,
-                verify_policy_enabled,
-            )
-
-            if not verify_policy_enabled():
-                return None
-            state = getattr(self, "_verify_policy_state", None)
-            if state is None:
-                return None
-            # #294: register the default verifiers once, behind the gate. A
-            # custom verifier registered earlier by a skill is preserved
-            # (register_default_verifiers is idempotent / non-clobbering).
-            if not state.defaults_registered:
-                register_default_verifiers(state.registry)
-                state.defaults_registered = True
-            if not state.registry.has_verifier(tool_name):
-                return None
-            outcome = state.registry.consult(tool_name, args, result)
-            if outcome.status == "skipped":
-                return None
-            state.outcomes.append(outcome)
-            if outcome.status == "error":
-                logger.debug(
-                    "verify-policy: verifier %s errored for %s: %s",
-                    outcome.verifier,
-                    tool_name,
-                    outcome.detail,
-                )
-                return None
-            if outcome.status == "ok":
-                return None
-            if outcome.status != "mismatch":
-                return None
-
-            sig = call_signature(tool_name, args)
-            attempt = state.attempts.get(sig, 0)
-            decision = decide_retry(outcome, attempt=attempt)
-            state.attempts[sig] = attempt + 1
-            return decision.feedback
-        except Exception:
-            logger.debug("verify-policy consult failed (ignored)", exc_info=True)
-            return None
-
-    @property
-    def parallel_compactor(self) -> Optional[Any]:
-        """Access the attached ParallelCompactor instance from the active context compressor."""
-        return getattr(
-            getattr(self, "context_compressor", None), "parallel_compactor", None
-        )
-
-    @property
-    def precompaction_snapshot_path(self) -> Optional[Any]:
-        """Path to the latest pre-compaction snapshot if available."""
-        compressor = getattr(self, "context_compressor", None)
-        if compressor:
-            return getattr(compressor, "snapshot_path", None)
-        return None
-
-    def read_precompaction_snapshot(
-        self, snapshot_path: Optional[Any] = None
-    ) -> Optional[Any]:
-        """Read pre-compaction snapshot if available."""
-        compressor = getattr(self, "context_compressor", None)
-        if compressor and hasattr(compressor, "read_precompaction_snapshot"):
-            return compressor.read_precompaction_snapshot(snapshot_path)
-        return None
-
-    def read_precompaction_snapshot_text(
-        self, snapshot_path: Optional[Any] = None
-    ) -> Optional[str]:
-        """Read pre-compaction snapshot formatted text if available."""
-        compressor = getattr(self, "context_compressor", None)
-        if compressor and hasattr(compressor, "read_precompaction_snapshot_text"):
-            return compressor.read_precompaction_snapshot_text(snapshot_path)
-        return None
-
-    @property
-    def context_store(self) -> Optional[Any]:
-        """Access the attached ProgrammaticContextStore instance."""
-        compressor = getattr(self, "context_compressor", None)
-        if compressor and hasattr(compressor, "context_store"):
-            return compressor.context_store
-        if not hasattr(self, "_context_store") or self._context_store is None:
-            try:
-                from evolution.lib.programmatic_context import ProgrammaticContextStore
-
-                self._context_store = ProgrammaticContextStore(
-                    session_id=self.session_id
-                )
-            except Exception:
-                self._context_store = None
-        return self._context_store
-
-    def set_context_var(self, name: str, value: Any, description: str = "") -> None:
-        """Store a named context variable that survives turns and compaction."""
-        store = self.context_store
-        if store:
-            store.set(name, value, description=description)
-
-    def get_context_var(self, name: str, default: Optional[Any] = None) -> Any:
-        """Retrieve a named context variable."""
-        store = self.context_store
-        if store:
-            return store.get(name, default=default)
-        return default
-
-    def slice_context_var(
-        self, name: str, start: Optional[int] = None, end: Optional[int] = None
-    ) -> Optional[Any]:
-        """Slice a stored context variable by start:end bounds."""
-        store = self.context_store
-        if store:
-            return store.slice(name, start=start, end=end)
-        return None
-
-    def list_context_vars(self) -> list[dict[str, Any]]:
-        """List all stored programmatic context variables."""
-        store = self.context_store
-        if store:
-            return store.list_vars()
-        return []
-
-    @property
-    def harness_state(self) -> Optional[Any]:
-        """Access the attached VersionedHarnessState instance."""
-        if not hasattr(self, "_harness_state") or self._harness_state is None:
-            try:
-                from evolution.lib.versioned_harness_state import VersionedHarnessState
-
-                init_prompt = getattr(self, "system_prompt", "") or ""
-                self._harness_state = VersionedHarnessState(
-                    initial_instructions=init_prompt, session_id=self.session_id
-                )
-            except Exception:
-                self._harness_state = None
-        return self._harness_state
-
-    def update_harness_instructions(
-        self, instructions: str, reason: str = ""
-    ) -> Optional[Any]:
-        """Update operating instructions with a new version."""
-        hs = self.harness_state
-        if hs:
-            return hs.update(instructions, reason=reason)
-        return None
-
-    def rollback_harness_instructions(
-        self, target_version: Optional[int] = None, reason: str = ""
-    ) -> Optional[Any]:
-        """Rollback operating instructions to a previous version."""
-        hs = self.harness_state
-        if hs:
-            return hs.rollback(target_version=target_version, reason=reason)
-        return None
-
-    def get_harness_instructions(self) -> str:
-        """Get current versioned harness instructions."""
-        hs = self.harness_state
-        if hs:
-            return hs.current_instructions
-        return getattr(self, "system_prompt", "") or ""
-
-    def _build_system_prompt_parts(self, system_message: str | None = None) -> dict[str, str]:
-        """Forwarder — see ``agent.system_prompt.build_system_prompt_parts``."""
-        from agent.system_prompt import build_system_prompt_parts
-
-        return build_system_prompt_parts(self, system_message=system_message)
-
     _build_system_prompt = _forward("agent.system_prompt", "build_system_prompt")
 
     # Call ID of a tool_call entry (dict or object); policy owner: ``session_rules.turns.coalesce_tool_call_id``.
@@ -1536,7 +1218,7 @@ class AIAgent(
         # place; the codex_responses adapter also surfaces commentary text via msg["reasoning"], so the
         # string branch below would otherwise drop a carrier before the sidecar is ever inspected. See
         # #82108.
-        from agent.native_compaction import has_compaction_checkpoint
+        from session_rules.checkpoints import has_compaction_checkpoint
 
         if has_compaction_checkpoint(msg.get("codex_reasoning_items")):
             return False
@@ -1652,15 +1334,12 @@ class AIAgent(
 
     def _toolguard_controlled_halt_response(self, decision: ToolGuardrailDecision) -> str:
         # Shown to the user as the reply, so no decision codes; the code stays in result["guardrail"].
-        response = (
+        return (
             f"I stopped retrying because I kept running {decision.tool_name or 'the same tool'} "
             f"{decision.count} times without making progress. The last result above shows what "
             "blocked it. Tell me how you'd like to proceed, or send `continue` and I'll try a "
             "different approach."
         )
-        if decision.fallback_directive:
-            response += f" Suggested alternative: {decision.fallback_directive}."
-        return response
 
     def _append_guardrail_observation(self, tool_name: str, function_args: dict, function_result: str, *,
                                       failed: bool, tool_call_id: str = "") -> str:
@@ -1690,72 +1369,6 @@ class AIAgent(
             # Identical-call streak / batch-cycle steer: its note IS stall_notice, riding the result
             # of the call that reached it; the turn goes on.
             self._set_tool_guardrail_halt(stall_steer)
-        if not decision.should_halt and stall_steer is None:
-            # observe_call may have raised the identical-call streak or batch-cycle halt (hard_stop_enabled, tool-agnostic).
-            streak_halt = self._tool_guardrails.halt_decision
-            if streak_halt is not None and streak_halt.code in ("identical_call_streak_halt", "identical_cycle_halt"):
-                function_result = append_toolguard_guidance(function_result, streak_halt)
-                self._set_tool_guardrail_halt(streak_halt)
-
-        # Always-on non-retryable diagnostic. Recovery dispatcher is config-gated
-        # OFF by default, so should_retry=False never reaches the model otherwise.
-        if failed and not decision.should_halt and stall_steer is None:
-            from tools.tool_failure_classifier import (
-                ToolFailureCategory,
-                classify_tool_failure,
-            )
-
-            _exit_code = None
-            if tool_name == "terminal":
-                try:
-                    _parsed = json.loads(function_result)
-                    if isinstance(_parsed, dict) and isinstance(_parsed.get("exit_code"), int):
-                        _exit_code = _parsed["exit_code"]
-                except (ValueError, TypeError):
-                    _exit_code = None
-            _nr = classify_tool_failure(
-                tool_name, function_result, exit_code=_exit_code
-            )
-            if _nr.category in {
-                ToolFailureCategory.persistent_error,
-                ToolFailureCategory.unknown,
-            }:
-                _dd = getattr(self, "_unhandled_drilldown", None)
-                if _dd is not None:
-                    try:
-                        _dd.record(tool_name, function_result or "")
-                    except Exception:
-                        pass
-            if not _nr.should_retry:
-                _nr_line = f"\n\n⚠️ Non-retryable: {_nr.category.value}. {_nr.hint}"
-                function_result = append_non_retryable_notice(function_result, _nr_line)
-
-        if failed and getattr(self, "_failure_recovery_enabled", False):
-            from tools.recovery_strategy_dispatcher import (
-                maybe_append_recovery_guidance,
-            )
-
-            function_result = maybe_append_recovery_guidance(
-                function_result,
-                tool_name,
-                failed=True,
-                enabled=True,
-                consecutive_count=decision.count,
-            )
-        if failed and getattr(self, "_failure_diagnosis_mode", "off") != "off":
-            from agent.failure_diagnosis import maybe_append_diagnosis
-
-            _sig = decision.signature
-            _key = _sig.args_hash if _sig is not None else tool_name
-            function_result = maybe_append_diagnosis(
-                function_result,
-                tool_name,
-                failed=True,
-                mode=self._failure_diagnosis_mode,
-                consecutive_count=decision.count,
-                history=getattr(self, "_hypothesis_history", None),
-                history_key=f"{tool_name}:{_key}",
-            )
         if stall_notice:
             function_result = append_tool_result_note(function_result, stall_notice)
         return function_result
@@ -1768,266 +1381,6 @@ class AIAgent(
         self._set_tool_guardrail_halt(decision)
         return toolguard_synthetic_result(decision)
 
-    def _emit_plan_before_tool_calls(self) -> None:
-        """Emit the active plan once, just before this turn's tool dispatch.
-
-        Plan-and-execute slice (#290): a safe, inert emission seam. The agent
-        locks in its plan before executing tools, and any wired
-        ``plan_callback`` receives the plan's serialized payload. If no
-        callback is registered (the default) or no plan is active, this is a
-        silent no-op.
-
-        The emission is idempotent per turn: ``self._emitted_plan_this_turn``
-        is reset at the start of ``run_conversation`` (sibling #291), so
-        multiple tool batches within one turn do not re-emit. The agent's
-        observable behavior is unchanged until a future slice (#292) opts in by
-        setting ``self.plan_callback``.
-        """
-        plan_active = getattr(self, "_active_plan", None)
-        if plan_active is not None and not getattr(self, "_plan_emitted_for_turn", False):
-            from agent.plan_schema import emit_plan
-            emit_fn = getattr(self, "_emit_status", None)
-            if emit_plan(plan_active, emit=emit_fn):
-                self._plan_emitted_for_turn = True
-
-        if getattr(self, "_emitted_plan_this_turn", False):
-            return
-        cb = getattr(self, "plan_callback", None)
-        plan = getattr(self, "active_plan", None)
-        if cb is None or plan is None:
-            return
-        try:
-            payload = plan.to_dict() if hasattr(plan, "to_dict") else dict(plan)
-            cb(payload)
-            self._emitted_plan_this_turn = True
-        except Exception:
-            logger.debug("plan_callback emission failed", exc_info=True)
-
-    def _plan_mode_enabled(self) -> bool:
-        """Whether plan-and-execute mode is opted in. **Default: off** (#292).
-
-        The final child of the plan-and-execute decomposition (#283). #290/#291
-        landed the inert seams; this gate activates the loop and planner
-        selection (#877).
-
-        Opt-in via:
-        1. ``HERMES_PLAN_MODE=1`` env var (smoke-testing / debugging), or
-        2. ``plan_mode: true`` in ``config.yaml`` under ``agent:`` or root.
-        """
-        import os
-
-        if os.environ.get("HERMES_PLAN_MODE", "").strip().lower() in (
-            "1",
-            "true",
-            "yes",
-            "on",
-        ):
-            return True
-        try:
-            from hermes_cli.config import load_config
-
-            cfg = load_config() or {}
-            agent_cfg = cfg.get("agent") or {}
-            if agent_cfg.get("plan_mode") is True:
-                return True
-            if cfg.get("plan_mode") is True:
-                return True
-        except Exception:
-            pass
-        return False
-
-    def _ensure_plan_initialized(self, user_message: str) -> None:
-        """Lock in a plan on turn start when plan mode is opted in (#292).
-
-        Integrates planner selection (issue #877) into the previously-inert
-        #290/#291 seams. When :meth:`_plan_mode_enabled` is ``False`` (the
-        default), this returns immediately and the agent runs standard ReAct.
-
-        When opted in:
-        1. On the first turn (no ``self.active_plan``), delegates to the
-           best available planner and records the resulting ``Plan`` on
-           ``self.active_plan``.
-        2. Subsequent turns reuse the existing plan until a replan triggers
-           (sibling :meth:`_lookahead_replan_check`).
-
-        Planner selection (issue #877): when ``self.client`` is available, an
-        autonomous LLM planner constructs the initial plan from
-        ``user_message`` and the toolset. When no client is available (e.g.
-        tests using mock runners), falls back to a deterministic single-step
-        plan so downstream seams still exercise the contract.
-        """
-        if not self._plan_mode_enabled():
-            return
-        if getattr(self, "active_plan", None) is not None:
-            return  # plan already locked in; replanner handles updates
-
-        from agent.plan_mode import Plan, Step
-
-        # Try autonomous planner first (#877). Requires a live client.
-        planner_client = getattr(self, "client", None)
-        if planner_client is not None and hasattr(self, "_call_llm"):
-            try:
-                from agent.planner import generate_initial_plan
-
-                plan = generate_initial_plan(
-                    agent=self,
-                    user_message=user_message,
-                    tool_names=list(getattr(self, "enabled_tools", []) or []),
-                )
-                if plan is not None and getattr(plan, "steps", None):
-                    self.active_plan = plan
-                    logger.info(
-                        "Plan mode (#292/#877): autonomous planner generated "
-                        "%d-step plan for: %.60s...",
-                        len(plan.steps),
-                        user_message,
-                    )
-                    return
-            except Exception:
-                logger.debug(
-                    "Autonomous planner failed; falling back to single-step plan",
-                    exc_info=True,
-                )
-
-        # #1032 — plan feasibility gate. Runs only inside plan mode (already
-        # checked by _plan_mode_enabled above). If the gate rejects the
-        # fallback path, raise or annotate so the agent doesn't silently
-        # proceed with an infeasible scaffold.
-        try:
-            from agent.plan_feasibility import evaluate_feasibility
-
-            decision = evaluate_feasibility(
-                user_message=user_message,
-                tools=list(getattr(self, "enabled_tools", []) or []),
-            )
-            if not decision.feasible:
-                logger.info(
-                    "Plan feasibility gate (#1032): %s (confidence=%.2f)",
-                    decision.reason,
-                    decision.confidence,
-                )
-        except Exception:
-            pass  # fail-open: advisory gate
-
-        # Fallback single-step plan: ensures active_plan is populated so
-        # _emit_plan_before_tool_calls and downstream consumers stay active.
-        self.active_plan = Plan(
-            goal=user_message,
-            steps=[Step(id=1, description=user_message, status="in_progress")],
-        )
-
-    def _lookahead_replan_check(self, last_tool_result: Any) -> None:
-        """Lookahead replan check, run once after a turn's tool dispatch (#291).
-
-        Inert seam for plan-and-execute replanning. Inspects the last tool
-        result against the active plan (if any) and delegates to
-        ``self.replanner`` when the outcome diverged from expectations.
-
-        No-op when no plan is active, when the result was successful, or when no
-        ``replanner`` callable has been wired (sibling #292); otherwise it is a
-        single controlled replanning hook.
-        """
-        plan = getattr(self, "active_plan", None)
-        replanner = getattr(self, "replanner", None)
-        if plan is None or replanner is None:
-            return
-        try:
-            replanner(self, plan, last_tool_result)
-        except Exception:
-            logger.debug("lookahead replan hook failed", exc_info=True)
-
-    def _maybe_activate_plan_mode(self, user_message: str) -> None:
-        """Build and arm an active plan for this run — only when plan mode is on (#292)."""
-        if not self._plan_mode_enabled():
-            return
-        if getattr(self, "_active_plan", None) is not None:
-            return
-        try:
-            from agent.plan_mode import build_stub_plan
-            plan = build_stub_plan(user_message)
-        except Exception:
-            plan = None
-        if plan is None:
-            return
-        if getattr(self, "_plan_feasibility_enabled", False):
-            try:
-                from agent.plan_feasibility import maybe_validate_plan
-
-                self._plan_feasibility_report = maybe_validate_plan(plan, enabled=True)
-            except Exception:
-                self._plan_feasibility_report = None
-        self._active_plan = plan
-        self._plan_emitted_for_turn = False
-        self._plan_progress = None
-
-    def _check_step_divergence_after_tool_calls(self, messages: list) -> None:
-        """Lookahead replan check, run once after a turn's tool dispatch (#291)."""
-        plan = getattr(self, "_active_plan", None)
-        if plan is None:
-            return
-
-        from agent.plan_lookahead import (
-            PlanProgress,
-            evaluate_divergence,
-            should_replan,
-            trigger_replan,
-        )
-
-        progress = getattr(self, "_plan_progress", None)
-        if not isinstance(progress, PlanProgress) or progress.plan is not plan:
-            progress = PlanProgress(plan)
-            self._plan_progress = progress
-
-        step = progress.current()
-        if step is None:
-            return
-
-        observed = self._latest_tool_observation(messages)
-        result = evaluate_divergence(observed, step)
-        if result.diverged:
-            try:
-                self._emit_status(
-                    f"↪ plan step {step.index} diverged: {result.reason}"
-                )
-            except Exception:
-                pass
-            new_plan = trigger_replan(
-                plan,
-                step,
-                observed or "",
-                result,
-                replanner=getattr(self, "_replanner", None),
-            )
-            if new_plan is not None:
-                self._active_plan = new_plan
-                self._plan_emitted_for_turn = False
-                progress.adopt(new_plan)
-                return
-        if not should_replan(result):
-            progress.advance()
-        else:
-            progress.advance()
-
-    @staticmethod
-    def _latest_tool_observation(messages: list) -> Optional[str]:
-        """Extract the most recent tool-result text from messages."""
-        if not messages:
-            return None
-        texts: list[str] = []
-        for msg in reversed(messages):
-            if not isinstance(msg, dict) or msg.get("role") != "tool":
-                break
-            content = msg.get("content")
-            if isinstance(content, str):
-                texts.append(content)
-            elif isinstance(content, list):
-                for part in content:
-                    if isinstance(part, dict) and isinstance(part.get("text"), str):
-                        texts.append(part["text"])
-        if not texts:
-            return None
-        return "\n".join(reversed(texts))
-
     def _execute_tool_calls(self, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0) -> None:
         """Execute the assistant's tool calls and append results to ``messages``.
 
@@ -2037,20 +1390,13 @@ class AIAgent(
         tool_calls = assistant_message.tool_calls
         args = (assistant_message, messages, effective_task_id, api_call_count)
         self._executing_tools = True  # allow _vprint during tool execution even with stream consumers
-        self._live_turn_messages = list(messages) if messages is not None else []
-        # getattr: test stubs built without the plan hook drive this method too.
-        emit_plan = getattr(self, "_emit_plan_before_tool_calls", None)
-        if emit_plan is not None:
-            emit_plan()
         try:
             with scoped_connection_surface(agent_connection_surface(self)):
                 if len(tool_calls) <= 1:
                     self._execute_tool_calls_sequential(*args)
                 else:
-                    from agent.tool_dispatch_helpers import _plan_tool_batch_segments
-                    active_env = get_active_env(effective_task_id)
-                    exec_cwd = Path(active_env.cwd) if active_env is not None and active_env.cwd else None
-                    segments = _plan_tool_batch_segments(tool_calls, execution_cwd=exec_cwd)
+                    from agent.tool_executor import plan_tool_execution
+                    segments = plan_tool_execution(self, tool_calls, effective_task_id)
                     if len(segments) == 1:
                         run = self._execute_tool_calls_concurrent if segments[0][0] == "parallel" else self._execute_tool_calls_sequential
                         run(*args)
@@ -2059,10 +1405,6 @@ class AIAgent(
                         execute_tool_calls_segmented(self, *args, segments=segments)
         finally:
             self._executing_tools = False
-            # getattr: test stubs built without the divergence hook drive this method too.
-            check_divergence = getattr(self, "_check_step_divergence_after_tool_calls", None)
-            if check_divergence is not None:
-                check_divergence(messages)
         # getattr: test stubs built without _set_defaults drive this method too
         if getattr(self, "_trim_after_tool_batch", False):
             # Only on normal completion: every executor frame that held a >=1 MB raw result has
@@ -2073,7 +1415,7 @@ class AIAgent(
             from hermes_cli.mem_trim import trim_memory
             trim_memory(reason="large tool result")
 
-    def _dispatch_delegate_task(self, function_args: dict) -> str:
+    def _dispatch_delegate_task(self, function_args: dict, request_id: Optional[str] = None) -> str:
         """Single call site for delegate_task dispatch; new DELEGATE_TASK_SCHEMA fields are added only here."""
         from tools.delegate_task_tool import _strip_model_hidden_task_fields
         from agent.subagents.spawn import delegate_task as _delegate_task
@@ -2088,6 +1430,7 @@ class AIAgent(
             background=not (getattr(self, "_delegate_depth", 0) > 0), images=function_args.get("images"),
             action=function_args.get("action"),
             subagent_id=function_args.get("subagent_id"), message=function_args.get("message"), parent_agent=self,
+            request_id=request_id,  # the call's tool_call_id: a resend returns the original receipt
         )
 
     _invoke_tool = _forward("agent.agent_runtime_helpers", "invoke_tool")
@@ -2109,133 +1452,6 @@ class AIAgent(
     _execute_tool_calls_concurrent = _forward("agent.tool_executor", "execute_tool_calls_concurrent")
     _execute_tool_calls_sequential = _forward("agent.tool_executor", "execute_tool_calls_sequential")
     _handle_max_iterations = _forward("agent.chat_completion_helpers", "handle_max_iterations")
-
-    @property
-    def mcp_cache(self) -> Any:
-        """Access MCP result cache singleton."""
-        from evolution.lib.mcp_cache import get_global_mcp_cache
-
-        return get_global_mcp_cache()
-
-    def get_cached_tool_result(
-        self,
-        tool_name: str,
-        params: Any,
-        scope: str = "session",
-    ) -> Optional[Any]:
-        """Retrieve cached tool result respecting ttlMs and cacheScope (SEP-2549)."""
-        sess_id = getattr(self, "session_id", None)
-        return self.mcp_cache.get(tool_name, params, scope=scope, session_id=sess_id)
-
-    def cache_tool_result(
-        self,
-        tool_name: str,
-        params: Any,
-        result: Any,
-        ttl_ms: Optional[int] = None,
-        cache_scope: str = "session",
-        metadata: Optional[dict] = None,
-    ) -> Any:
-        """Cache tool result with ttlMs and cacheScope (SEP-2549)."""
-        sess_id = getattr(self, "session_id", None)
-        return self.mcp_cache.set(
-            tool_name=tool_name,
-            params=params,
-            result=result,
-            ttl_ms=ttl_ms,
-            cache_scope=cache_scope,
-            session_id=sess_id,
-            metadata=metadata,
-        )
-
-    @property
-    def trust_monitor(self) -> Any:
-        """Access subagent trust monitor singleton."""
-        from evolution.lib.subagent_trust_monitor import get_global_trust_monitor
-
-        return get_global_trust_monitor()
-
-    def record_subagent_action(
-        self,
-        subagent_id: str,
-        tool_name: str,
-        arguments: dict,
-        provenance_sources: Optional[list] = None,
-    ) -> Any:
-        """Record subagent action with provenance for deviation tracking."""
-        return self.trust_monitor.record_action(
-            subagent_id=subagent_id,
-            tool_name=tool_name,
-            arguments=arguments,
-            provenance_sources=provenance_sources,
-        )
-
-    def check_subagent_trust(self, subagent_id: str) -> Any:
-        """Evaluate subagent behavioral deviation and obtain steering advice."""
-        return self.trust_monitor.evaluate_deviation(subagent_id=subagent_id)
-
-    @property
-    def governed_memory(self) -> Any:
-        """Access governed shared memory singleton."""
-        from evolution.lib.governed_shared_memory import get_global_governed_memory
-
-        return get_global_governed_memory()
-
-    def write_governed_memory(
-        self,
-        key: str,
-        value: Any,
-        scope: str = "task",
-        author_id: Optional[str] = None,
-        source_tool: str = "",
-        sources: Optional[list] = None,
-        supersedes_key: Optional[str] = None,
-        reader_class: Optional[str] = None,
-    ) -> Any:
-        """Write governed memory with provenance and supersession links."""
-        eff_author = author_id or getattr(self, "session_id", "agent_main")
-        return self.governed_memory.write(
-            key=key,
-            value=value,
-            author_id=eff_author,
-            scope=scope,
-            source_tool=source_tool,
-            sources=sources,
-            supersedes_key=supersedes_key,
-            reader_class=reader_class,
-        )
-
-    def read_governed_memory(
-        self, key: str, active_only: bool = True, reader_class: Optional[str] = None
-    ) -> Any:
-        """Read a governed memory record (reader-class authorization enforced)."""
-        return self.governed_memory.read(
-            key=key, active_only=active_only, reader_class=reader_class
-        )
-
-    def read_governed_memory_with_freshness(
-        self, key: str
-    ) -> tuple[Any, "FreshnessSignal"]:
-        """Read a governed memory record plus its supersession freshness signal (#3336).
-
-        Before the agent acts on an inherited constraint, this surfaces whether
-        a newer record has withdrawn it — the review signal proposed by #3336
-        (stale-constraint retrieval failure mode). Returns
-        ``(record, FreshnessSignal)`` where ``signal.status`` is ``"current"``,
-        ``"superseded"``, or ``"unknown"``.
-        """
-        from evolution.lib.governed_shared_memory import FreshnessSignal
-
-        return self.governed_memory.read_with_freshness(key)
-
-    def redistribute_subagent_memory(
-        self, superseded_subagent_id: str, successor_subagent_id: str
-    ) -> int:
-        """Re-home memory from superseded subagent to successor."""
-        return self.governed_memory.redistribute(
-            superseded_subagent_id=superseded_subagent_id,
-            successor_subagent_id=successor_subagent_id,
-        )
 
     def _conversation_root_id(self) -> Optional[str]:
         """Session-lineage ROOT id for Portal usage attribution, so one conversation keeps a single

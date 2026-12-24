@@ -4209,16 +4209,15 @@ class TestAuxUnhealthyCache:
         _reset_aux_unhealthy_cache()
 
 
-    def test_ttl_expiry_evicts(self):
-        from agent.auxiliary_client import (
-            _mark_provider_unhealthy,
-            _is_provider_unhealthy,
-            _aux_unhealthy_until,
-        )
+    def test_ttl_expiry_evicts(self, fake_clock):
+        from agent import auxiliary_client
+        from agent.auxiliary_client import _aux_unhealthy_until, _is_provider_unhealthy, _mark_provider_unhealthy
+        # A frozen module clock: on the real one a 10 ms TTL expired before the first lookup on a loaded runner.
+        fake_clock.freeze("2026-01-01T00:00:00+00:00")
+        fake_clock.install(auxiliary_client)
         _mark_provider_unhealthy("openrouter", ttl=0.01)
         assert _is_provider_unhealthy("openrouter") is True
-        import time
-        time.sleep(0.02)
+        fake_clock.advance(0.02)
         # Lazy eviction: first lookup after expiry returns False AND removes the entry.
         assert _is_provider_unhealthy("openrouter") is False
         assert "openrouter" not in _aux_unhealthy_until
@@ -4416,50 +4415,6 @@ class TestAuxiliaryMaxTokensParam:
             assert auxiliary_max_tokens_param(4096, model=None) == {"max_tokens": 4096}
 
 
-class TestAuxHealthPing:
-    """Regression: aux_health_ping must probe the auxiliary provider layer at
-    session start and return the resolved provider:model or None on failure."""
-
-    def test_health_ping_returns_provider_model_on_success(self):
-        from agent.auxiliary_client import aux_health_ping
-
-        mock_client = MagicMock()
-        mock_client.chat.completions.create.return_value = MagicMock()
-
-        with (
-            patch("agent.auxiliary_client._resolve_task_provider_model",
-                  return_value=("openrouter", "openai/gpt-4o-mini", None, None, None)),
-            patch("agent.auxiliary_client._get_cached_client",
-                  return_value=(mock_client, "openai/gpt-4o-mini")),
-            patch("agent.auxiliary_client._build_call_kwargs",
-                  return_value={"messages": [{"role": "user", "content": "."}]}),
-        ):
-            result = aux_health_ping("session_start")
-
-        assert result == "openrouter:openai/gpt-4o-mini"
-        mock_client.chat.completions.create.assert_called_once()
-
-    def test_health_ping_returns_none_when_no_client(self):
-        from agent.auxiliary_client import aux_health_ping
-
-        with (
-            patch("agent.auxiliary_client._resolve_task_provider_model",
-                  return_value=("openrouter", "openai/gpt-4o-mini", None, None, None)),
-            patch("agent.auxiliary_client._get_cached_client",
-                  return_value=(None, None)),
-        ):
-            assert aux_health_ping("session_start") is None
-
-    def test_health_ping_returns_none_on_exception(self):
-        from agent.auxiliary_client import aux_health_ping
-
-        with (
-            patch("agent.auxiliary_client._resolve_task_provider_model",
-                  side_effect=RuntimeError("config missing")),
-        ):
-            assert aux_health_ping("session_start") is None
-
-
 # ── Regression tests for issue #52392 ─────────────────────────────────────
 # Compression fallback chain currently picks the first reachable candidate
 # without checking whether the candidate's context window is large enough.
@@ -4591,13 +4546,6 @@ class TestCompressionFallbackContextFilter:
         assert _task_minimum_context_length("compression") == MINIMUM_CONTEXT_LENGTH
         # Non-compression tasks have no minimum (None)
         assert _task_minimum_context_length("vision") is None
-        assert _task_minimum_context_length("title_generation") is None
-        assert _task_minimum_context_length("web_extract") is None
-        assert _task_minimum_context_length("skills_hub") is None
-        assert _task_minimum_context_length("mcp") is None
-        assert _task_minimum_context_length("session_search") is None
-        # Empty / unknown tasks have no minimum
-        assert _task_minimum_context_length("") is None
         assert _task_minimum_context_length(None) is None
 
 

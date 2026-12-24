@@ -18,6 +18,7 @@ from hermes_cli.cli_output import print_truncated
 from hermes_cli.sessions_cmd_browse import _relative_time, _session_browse_picker
 from persistence.core.errors import PersistenceError, PermanentStoreError, AuthorityRefusal, SessionWriteGuarded
 from persistence.housekeeping.maintenance import PruneCriteria
+from session_retention import prune_with_cleanup
 
 
 def get_hermes_home():
@@ -910,11 +911,9 @@ def _cmd_prune_or_archive(args, action, *, persistence=None):
         except (GatewayClientError, OSError, TimeoutError) as exc:
             return report_owner_failure(exc)
     elif prune:
-        from session_retention import after_sessions_removed
-        outcome = persistence.maintenance.prune_sessions(
-            **bounds, criteria=criteria, exclude_active_write_guards=True, media_root=_media_root())
-        after_sessions_removed(persistence, persistence.scope.profile_dir, outcome.deleted_ids, reason="prune",
-                               sessions_dir=_sessions_dir())
+        outcome = prune_with_cleanup(
+            persistence, persistence.scope.profile_dir, _sessions_dir(), **bounds, criteria=criteria,
+            exclude_active_write_guards=True, media_root=_media_root())
         print(f"Pruned {outcome.count} session(s).")
     else:
         from session_retention import archive_sessions
@@ -1434,47 +1433,6 @@ def _cmd_stats(args, *, persistence=None):
 
 # -- dispatch -----------------------------------------------------------------
 
-def _cmd_entropy(args, *, persistence=None):
-    sid = args.session_id
-    if not sid:
-        sessions = _surface_reader(persistence).list_sessions_rich(limit=1)
-        if not sessions:
-            print("No sessions found.")
-            return
-        sid = sessions[0]["id"]
-    resolved = persistence.sessions.resolve_id(sid)
-    if not resolved:
-        print(f"Session '{sid}' not found.")
-        return
-    record = persistence.maintenance.export_session(resolved)
-    if not record:
-        print(f"Session '{resolved}' not found.")
-        return
-    from agent.entropy_eval import EntropyEngine, format_report_terminal
-    from hermes_cli.session_export import to_legacy_export_dict
-
-    data = to_legacy_export_dict(record)
-    engine = EntropyEngine()
-    report = engine.analyze(resolved, data.get("messages", []))
-    print(format_report_terminal(report))
-
-
-def _cmd_cost(args, *, persistence=None):
-    import json as _json
-    from agent.insights import InsightsEngine
-
-    engine = InsightsEngine(None, persistence=persistence)
-    report = engine.cost_breakdown(
-        days=args.days,
-        source=getattr(args, "source", None),
-        limit=getattr(args, "limit", 20),
-    )
-    if getattr(args, "json", False):
-        print(_json.dumps(report, ensure_ascii=False, indent=2))
-    else:
-        print(engine.format_cost_terminal(report))
-
-
 def _cmd_repair_profiles(args):
     from hermes_cli.sessions_cmd_repair_profiles import cmd_repair_profiles
     return cmd_repair_profiles(args)
@@ -1502,7 +1460,7 @@ _PRE_DB_HANDLERS = {
     "discard": _cmd_discard,  # a gateway control (prompt.resolve_unknown), never a direct store write
     "adopt": _cmd_adopt,  # native resumes on the owner; reads its own store read-only
 }
-_OBSERVATIONAL_DB_ACTIONS = frozenset({"list", "stats", "pinned", "entropy", "cost"})
+_OBSERVATIONAL_DB_ACTIONS = frozenset({"list", "stats", "pinned"})
 _DB_HANDLERS = {
     "list": _cmd_list, "export": _cmd_export, "delete": _cmd_delete, "rename": _cmd_rename, "pinned": _cmd_pinned,
     "prune": partial(_cmd_prune_or_archive, action="prune"), "pin": partial(_cmd_pin, pinning=True),
@@ -1511,7 +1469,6 @@ _DB_HANDLERS = {
     "clean-markers": _cmd_clean_markers, "optimize-storage": _cmd_optimize_storage,
     "repair-routing": _cmd_repair_routing, "repair-prompts": _cmd_repair_prompts, "stats": _cmd_stats,
     "refresh-prompts": _cmd_refresh_prompts,
-    "entropy": _cmd_entropy, "cost": _cmd_cost,
 }
 
 
@@ -1568,8 +1525,12 @@ def cmd_sessions(args, sessions_parser=None):
         # A reader cannot create the store; a reader on a fresh profile reports empty rather than failing.
         if observational and not path.exists():
             return _print_empty_store(action, args)
-        print("Could not open your session history database. "
-              "Run: hermes sessions repair to fix it (a backup is made first).")
+        from storage_user_copy import disk_full_notice, out_of_space
+        if out_of_space(e):  # repair needs room too, and nothing is damaged
+            print(disk_full_notice("Your session history cannot be opened until there is room."))
+        else:
+            print("Could not open your session history database. "
+                  "Run: hermes sessions repair to fix it (a backup is made first).")
         print(f"Details: {e}")
         return 1
     try:

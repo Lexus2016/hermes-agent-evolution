@@ -366,7 +366,6 @@ class TestDelegationCleanup:
         relay_runtime._reset_for_tests()
         profile_home = tmp_path / "profile-timeout"
         profile_token = set_hermes_home_override(profile_home)
-        profile_key = relay_runtime.current_profile_key()
         child_started = threading.Event()
         release_child = threading.Event()
         child_finished = threading.Event()
@@ -403,7 +402,7 @@ class TestDelegationCleanup:
 
         def run_conversation(**kwargs):
             lease = relay_runtime.SESSION_COORDINATOR.acquire_conversation(
-                profile_key=profile_key,
+                profile_key=relay_runtime.current_profile_key(),
                 session_id=child.session_id,
                 platform="subagent",
             )
@@ -439,16 +438,10 @@ class TestDelegationCleanup:
                 parent_agent=parent,
             )
 
-            # The child worker thread runs in a separate executor that
-            # _run_single_child shuts down with wait=False on timeout, so
-            # child_started may lag the returned result under CI load. Wait
-            # for the event (bounded) instead of asserting immediately.
-            assert child_started.wait(timeout=5), (
-                "child never signalled start before timeout"
-            )
+            assert child_started.is_set()
             assert result["status"] == "timeout"
             assert relay_runtime.SESSION_COORDINATOR.has_active_turn(
-                profile_key=profile_key,
+                profile_key=str(profile_home),
                 session_id=child.session_id,
             )
             relay_host.unregister_subagent.assert_not_called()
@@ -456,7 +449,7 @@ class TestDelegationCleanup:
             release_child.set()
             assert child_finished.wait(timeout=5)
             assert not relay_runtime.SESSION_COORDINATOR.has_active_turn(
-                profile_key=profile_key,
+                profile_key=str(profile_home),
                 session_id=child.session_id,
             )
         finally:

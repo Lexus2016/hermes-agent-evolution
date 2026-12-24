@@ -282,8 +282,8 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"[config-mutation-scan] baselined={summary['files_baselined']} "
         f"current={summary['files_current']} "
-        f"added={len(summary['added'])} removed={len(summary['removed'])} "
-        f"modified={len(summary['modified'])} report={report_path}"
+        f"added={len(mutations['added'])} removed={len(mutations['removed'])} "
+        f"modified={len(mutations['modified'])} report={report_path}"
     )
     if args.fail_on_changes and summary["changed_total"]:
         return 2

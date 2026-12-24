@@ -67,12 +67,6 @@ def _cached_sudo_with_typed_password(tmp_path, monkeypatch):
     sudo.write_text(_CACHED_SUDO, encoding="utf-8")
     sudo.chmod(sudo.stat().st_mode | stat.S_IXUSR)
     monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
-    # The backend's login shell rebuilds PATH from the host profile (macOS /etc/profile runs
-    # path_helper, which puts /usr/bin first), then sources ~/.profile: put the shim first there.
-    home = tmp_path / "home"
-    home.mkdir()
-    (home / ".profile").write_text(f'PATH="{bindir}:$PATH"; export PATH\n', encoding="utf-8")
-    monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv("SUDO_PASSWORD", raising=False)
     tt.set_sudo_password_callback(lambda: TYPED)
     # Typed at an earlier prompt of this session: cached, so no prompt and no NOPASSWD probe now.

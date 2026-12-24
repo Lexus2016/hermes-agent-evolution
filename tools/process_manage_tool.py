@@ -4,11 +4,6 @@ terminal(background=true) processes held by the process registry."""
 import json
 
 from terminal_backends.process_registry import _not_found, _redact_process_result, process_registry
-from terminal_backends.process_registry_results import (
-    missing_session_hint_json,
-    resolve_missing_session_id,
-    suggest_process_action,
-)
 from terminal_backends.process_registry_wait import process_deadline_floor
 from tools.registry import registry, tool_error
 
@@ -34,7 +29,7 @@ PROCESS_SCHEMA = {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["list", "poll", "log", "wait", "kill", "stop", "write", "submit", "close", "handoff"]
+                "enum": ["list", "poll", "log", "wait", "kill", "write", "submit", "close", "handoff"]
             },
             "session_id": {
                 "type": "string",
@@ -78,18 +73,10 @@ def _list_processes(task_id) -> dict:
 # action -> (handler(session_id, args) -> dict, redact output?). Output-bearing
 # actions are redacted; stdin actions return only status.
 _SESSION_ACTIONS = {
-    "poll": (
-        lambda sid, a: (
-            process_registry.poll(sid, acknowledge=True)
-            if a.get("acknowledge") is True
-            else process_registry.poll(sid)
-        ),
-        True,
-    ),
+    "poll": (lambda sid, a: process_registry.poll(sid, acknowledge=a.get("acknowledge") is True), True),
     "log": (lambda sid, a: process_registry.read_log(sid, offset=a.get("offset"), limit=a.get("limit", 200)), True),
     "wait": (lambda sid, a: process_registry.wait(sid, timeout=a.get("timeout")), True),
     "kill": (lambda sid, a: process_registry.kill_process(sid), True),
-    "stop": (lambda sid, a: process_registry.kill_process(sid), True),
     "write": (lambda sid, a: process_registry.write_stdin(sid, str(a.get("data", ""))), False),
     "submit": (lambda sid, a: process_registry.submit_stdin(sid, str(a.get("data", ""))), False),
     "close": (lambda sid, a: process_registry.close_stdin(sid), False),
@@ -109,24 +96,16 @@ def _handle_process(args, **kw):
         return json.dumps(handoff_process(session_id, args, kw.get("task_id")), ensure_ascii=False)
     if action in _SESSION_ACTIONS:
         if not session_id:
-            session_id, missing_err = resolve_missing_session_id(action, kw.get("task_id"))
-            if missing_err:
-                return tool_error(missing_err)
+            return tool_error(f"session_id is required for {action}")
         from tools.process_registry_access import resolve_actionable
-        allowed, resolved_id = resolve_actionable(session_id, kw.get("task_id"))
+        allowed, session_id = resolve_actionable(session_id, kw.get("task_id"))
         if not allowed:
             return json.dumps(_not_found(session_id), ensure_ascii=False)
         handler, redact = _SESSION_ACTIONS[action]
         from tools.process_registry_wait_policy import apply_wait_poll_policy
-        result = apply_wait_poll_policy(action, resolved_id, handler(resolved_id, args))
+        result = apply_wait_poll_policy(action, session_id, handler(session_id, args), kw.get("task_id"))
         return json.dumps(_redact_process_result(result) if redact else result, ensure_ascii=False)
-    valid_actions = {"list", "handoff"} | set(_SESSION_ACTIONS.keys())
-    suggestion = suggest_process_action(action)
-    valid_list = ", ".join(sorted(valid_actions))
-    if suggestion:
-        return tool_error(
-            f"Unknown process action: {action!r}. Did you mean '{suggestion}'? Valid actions: {valid_list}")
-    return tool_error(f"Unknown process action: {action!r}. Valid actions: {valid_list}")
+    return tool_error(f"Unknown process action: {action}. Use: list, poll, log, wait, kill, write, submit, close, handoff")
 
 
 registry.register(

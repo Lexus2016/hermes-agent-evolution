@@ -63,9 +63,12 @@ exactly mirroring ``evolution_trace_miner``'s ``weaknesses-latest.json``.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 # A recurring successful tool pattern must appear in at least this many distinct
 # successful trajectories of a task type to become a proposal.
@@ -440,7 +443,7 @@ def main(argv: list[str]) -> int:
             out = Path(prof) / "success-patterns-latest.json"
             out.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
     except Exception:  # pragma: no cover - environment dependent
-        pass
+        logger.debug("main: optional step failed", exc_info=True)
     return 0
 
 

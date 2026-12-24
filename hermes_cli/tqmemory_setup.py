@@ -85,7 +85,7 @@ def opted_out() -> bool:
         memory = (read_raw_config() or {}).get("memory")
         if isinstance(memory, dict) and memory.get("tqmemory_autoinstall") is False:
             return True
-    except Exception:
+    except Exception:  # health: allow BLE001,S110 -- optional setup must never fail an install or update
         pass
     return False
 
@@ -96,7 +96,7 @@ def _is_managed() -> bool:
         from hermes_cli.config import is_managed
 
         return bool(is_managed())
-    except Exception:
+    except Exception:  # health: allow BLE001 -- optional setup must never fail an install or update
         return False
 
 
@@ -233,7 +233,7 @@ def _register_in_config_file(config_path: Path, tqm_path: str) -> bool:
     if existed:
         try:
             loaded = read_config_doc(config_path)
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- optional setup must never fail an install or update
             logger.warning("tqmemory: cannot parse %s (%s) — skipping", config_path, exc)
             return False
         if loaded is None:
@@ -294,7 +294,7 @@ def _register_in_config_file(config_path: Path, tqm_path: str) -> bool:
             from hermes_cli.config import DEFAULT_CONFIG
 
             data["_config_version"] = DEFAULT_CONFIG.get("_config_version", 1)
-        except Exception:
+        except Exception:  # health: allow BLE001,S110 -- optional setup must never fail an install or update
             pass
 
     data["mcp_servers"] = servers
@@ -305,7 +305,7 @@ def _register_in_config_file(config_path: Path, tqm_path: str) -> bool:
             os.chmod(config_path, 0o600)
         except OSError:
             pass
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- optional setup must never fail an install or update
         logger.warning("tqmemory: failed writing %s (%s)", config_path, exc)
         return False
     return True
@@ -319,7 +319,7 @@ def _all_profile_config_paths() -> list[Path]:
 
         for prof in list_profiles():
             paths.append(Path(prof.path) / "config.yaml")
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- optional setup must never fail an install or update
         logger.debug("tqmemory: list_profiles failed (%s) — falling back", exc)
 
     if not paths:
@@ -328,8 +328,8 @@ def _all_profile_config_paths() -> list[Path]:
             from hermes_cli.config import get_config_path
 
             paths.append(Path(get_config_path()))
-        except Exception:
-            paths.append(Path.home() / ".hermes" / "config.yaml")
+        except Exception:  # health: allow BLE001 -- optional setup must never fail an install or update
+            paths.append(Path.home() / ".hermes" / "config.yaml")  # health: allow HX001 -- fallback only when no profile path can be resolved
     return paths
 
 
@@ -347,8 +347,8 @@ def ensure_tqmemory_registered(
             from hermes_cli.config import get_config_path
 
             targets = [Path(get_config_path())]
-        except Exception:
-            targets = [Path.home() / ".hermes" / "config.yaml"]
+        except Exception:  # health: allow BLE001 -- optional setup must never fail an install or update
+            targets = [Path.home() / ".hermes" / "config.yaml"]  # health: allow HX001 -- fallback only when no profile path can be resolved
 
     changed = 0
     for cfg in targets:
@@ -396,7 +396,7 @@ def verify_tqmemory(tqm_path: Optional[str] = None) -> bool:
             timeout=_VERIFY_TIMEOUT, check=False,
         )
         return res.returncode == 0
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- optional setup must never fail an install or update
         logger.debug("tqmemory: verify failed (%s)", exc)
         return False
 
@@ -460,7 +460,7 @@ def _run(cmd: list[str], timeout: int) -> subprocess.CompletedProcess:
             timeout=timeout,
             check=False,
         )
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- optional setup must never fail an install or update
         logger.debug("tqmemory: command %s failed (%s)", cmd[:2], exc)
         return subprocess.CompletedProcess(cmd, 1, "", str(exc))
 

@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sys
 from datetime import datetime, timezone, UTC
 from pathlib import Path
@@ -53,6 +54,8 @@ from typing import Any
 # is installed there as a unit (register_evolution_cron.py), so the import
 # below resolves at runtime exactly as it does in the repo checkout.
 from evolution_extract import has_hidden_chars, looks_like_injection
+
+logger = logging.getLogger(__name__)
 
 # Default targets: the file-based persistent memory stores on a standard
 # HERMES install. A directory target is walked recursively for *.md / *.json,
@@ -207,6 +210,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         summary = scan_memory_stores(targets)
     except Exception as exc:
+        logger.debug("main: using the fallback after an error", exc_info=True)
         print(f"[memory-poison-scan] FAILED: {exc}", file=sys.stderr)
         return 1
 

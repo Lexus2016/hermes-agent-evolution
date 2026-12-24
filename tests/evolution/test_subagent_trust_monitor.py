@@ -10,7 +10,6 @@ from evolution.lib.subagent_trust_monitor import (
     SubagentTrustMonitor,
     get_global_trust_monitor,
 )
-from run_agent import AIAgent
 
 
 class TestSubagentTrustMonitor:
@@ -92,27 +91,4 @@ class TestSubagentTrustMonitor:
         monitor.record_action("sub_custom", "tool_z", {})
 
         sig = monitor.evaluate_deviation("sub_custom")
-        assert sig.is_deviating is False
-
-
-class TestAIAgentTrustMonitorIntegration:
-    def test_agent_record_and_check_subagent_trust(self):
-        agent = AIAgent(
-            api_key="mock-key",
-            base_url="http://localhost:8080/v1",
-            model="test-model",
-            quiet_mode=True,
-            session_id="test_agent_trust_sess",
-        )
-
-        trace = agent.record_subagent_action(
-            subagent_id="worker_42",
-            tool_name="read_file",
-            arguments={"path": "config.yaml"},
-            provenance_sources=["local_fs"],
-        )
-        assert trace.subagent_id == "worker_42"
-
-        sig = agent.check_subagent_trust("worker_42")
-        assert isinstance(sig, DeviationSignal)
         assert sig.is_deviating is False

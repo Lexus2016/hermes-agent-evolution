@@ -32,6 +32,7 @@ reading a file, patch it" rather than "this exact 14-step run".
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 from collections import Counter
@@ -39,6 +40,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone, UTC
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = "1"
 
@@ -141,6 +144,7 @@ def _classify(tools: list[str]) -> str:
 
         return classify_by_tools(tools)
     except Exception:
+        logger.debug("_classify: using the fallback after an error", exc_info=True)
         return "general"
 
 
@@ -266,11 +270,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     min_frequency = DEFAULT_MIN_FREQUENCY
     min_score = DEFAULT_MIN_SCORE
 
-    for flag, caster in (
-        ("--evolution-dir", None),
-        ("--min-frequency", int),
-        ("--min-score", float),
-    ):
+    for flag in ("--evolution-dir", "--min-frequency", "--min-score"):
         if flag in args:
             i = args.index(flag)
             if i + 1 >= len(args):
@@ -281,9 +281,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                 if flag == "--evolution-dir":
                     evolution_dir = Path(raw)
                 elif flag == "--min-frequency":
-                    min_frequency = caster(raw)
+                    min_frequency = int(raw)
                 else:
-                    min_score = caster(raw)
+                    min_score = float(raw)
             except ValueError:
                 print(f"error: {flag} expects a number", file=sys.stderr)
                 return 2

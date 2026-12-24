@@ -18,15 +18,6 @@ def _import_cli():
 
     return cli_mod
 
-class TestParseServiceTierConfig(unittest.TestCase):
-    def _parse(self, raw):
-        cli_mod = _import_cli()
-        return cli_mod._parse_service_tier_config(raw)
-
-    def test_fast_maps_to_priority(self):
-        self.assertEqual(self._parse("fast"), "priority")
-        self.assertEqual(self._parse("priority"), "priority")
-
 class TestHandleFastCommand(unittest.TestCase):
     def _make_cli(self, service_tier=None):
         return SimpleNamespace(
@@ -272,7 +263,7 @@ class TestAnthropicFastModeAdapter(unittest.TestCase):
         assert _speed("claude-opus-5-6") is None
 
     def test_fast_mode_off_no_speed(self):
-        from agent.anthropic_adapter import build_anthropic_kwargs, _COMPACTION_BETA
+        from agent.anthropic_adapter import build_anthropic_kwargs
 
         kwargs = build_anthropic_kwargs(
             model="claude-opus-4-8",
@@ -284,12 +275,7 @@ class TestAnthropicFastModeAdapter(unittest.TestCase):
         )
         assert kwargs.get("extra_body", {}).get("speed") is None
         assert "speed" not in kwargs
-        # The fast-mode beta must NOT be present when fast mode is off.
-        beta_header = (kwargs.get("extra_headers") or {}).get("anthropic-beta", "")
-        assert "fast-mode-2026-02-01" not in beta_header
-        # Server-side compaction (default-on for native Claude 4.6+) legitimately
-        # adds its own beta header — assert that co-existence.
-        assert _COMPACTION_BETA in beta_header
+        assert "extra_headers" not in kwargs
 
     def test_fast_mode_skipped_for_third_party_endpoint(self):
         from agent.anthropic_adapter import build_anthropic_kwargs

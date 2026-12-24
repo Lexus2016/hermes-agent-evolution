@@ -101,13 +101,7 @@ def collect_runtime_readiness(
             active_delegations=max(0, int(active_delegations)),
         ),
     }
-    # Disk is advisory: a 90%+ volume must not flip the runtime from ok to
-    # degraded while state_db/config/model/gateway are healthy.
-    _core = ("state_db", "session_store", "config", "model", "gateway")
-    return {
-        "status": "ok" if all(checks[k].get("status") == "ok" for k in _core) else "degraded",
-        "checks": checks,
-    }
+    return {"status": "ok" if all(c.get("status") == "ok" for c in checks.values()) else "degraded", "checks": checks}
 
 
 __all__ = ["collect_runtime_readiness"]

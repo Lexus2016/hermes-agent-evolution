@@ -17,7 +17,7 @@ from .transcript_store import _StoredRow, transcripts_of
 _Row = dict[str, Any]
 
 _SESSION_COLUMNS = (
-    "id", "source", "model", "parent_session_id", "started_at", "ended_at", "message_count", "tool_call_count", "input_tokens", "output_tokens",
+    "id", "source", "model", "started_at", "ended_at", "message_count", "tool_call_count", "input_tokens", "output_tokens",
     "cache_read_tokens", "cache_write_tokens", "billing_provider", "billing_base_url", "billing_mode", "estimated_cost_usd",
     "actual_cost_usd", "cost_status", "cost_source", "api_call_count",
 )

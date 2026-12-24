@@ -1,7 +1,5 @@
 """CLI coverage for the public Computer Use command surface."""
 
-from __future__ import annotations
-
 import subprocess
 import sys
 from importlib import import_module
@@ -13,18 +11,8 @@ from tools.computer_use import cua_backend_driver
 
 
 
-def _run(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [sys.executable, "-m", "hermes_cli.main", "computer-use", *args],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
 
-
-def _invoke(monkeypatch: pytest.MonkeyPatch, *args: str) -> int:
-    """Run the in-process CLI and normalize its process-style exit status."""
+def _invoke(monkeypatch, *args: str) -> int:
     cli_main = import_module("hermes_cli.main")
     monkeypatch.setattr(sys, "argv", ["hermes", "computer-use", *args])
     monkeypatch.setattr(cli_main, "_prepare_agent_startup", lambda _args: None)
@@ -35,24 +23,6 @@ def _invoke(monkeypatch: pytest.MonkeyPatch, *args: str) -> int:
     return 0
 
 
-def test_computer_use_help_lists_browser_approve() -> None:
-    """Fork: browser-approve is a SHIPPED subcommand (the explicit human
-    boundary for attaching to an existing signed-in browser profile);
-    upstream removed it, the fork keeps it in-band."""
-    result = _run("--help")
-
-    assert result.returncode == 0
-    assert "browser-approve" in result.stdout
-    assert "doctor" in result.stdout
-    assert "permissions" in result.stdout
-
-
-def test_computer_use_browser_approve_rejects_missing_pid() -> None:
-    result = _run("browser-approve")
-
-    # argparse rejects the missing --pid with usage text, exit 2.
-    assert result.returncode == 2
-    assert "--pid" in result.stderr
 
 
 

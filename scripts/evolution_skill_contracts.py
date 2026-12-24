@@ -23,7 +23,7 @@ def check_repository_edits(root, base=None):
 
     def git(*args):
         return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, encoding="utf-8",
-                              errors="strict", check=True).stdout
+                              errors="strict", check=True, timeout=60).stdout
     try:
         baseline = git("rev-parse", "--verify", f"{base}^{{commit}}").strip()
         paths = set(git("diff", "--name-only", "--no-renames", "-z", baseline, "--", *roots).split("\0"))
@@ -42,5 +42,5 @@ def check_repository_edits(root, base=None):
             if error := check_contract_edit(new, old):
                 errors.append(f"{path}: {error}")
         return errors
-    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return [f"Skill contract baseline unavailable; cannot verify replay: {exc}"]

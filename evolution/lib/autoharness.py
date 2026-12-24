@@ -242,8 +242,55 @@ class HarnessSpec:
         return cls.from_dict(data)
 
 
+_CAPABILITY_HEADINGS = (
+    r"(?i)capabilities:?\s*\n((?:\s*[-*]\s+.+\n?)+)",
+    r"(?i)features:?\s*\n((?:\s*[-*]\s+.+\n?)+)",
+    r"(?i)supported operations:?\s*\n((?:\s*[-*]\s+.+\n?)+)",
+)
+
+#: First match wins, so the order is the priority.
+_CATEGORY_KEYWORDS = (
+    ("coding", ("code", "refactor", "ast", "python", "fn")),
+    ("data_processing", ("data", "json", "csv", "transform", "parse")),
+    ("search_retrieval", ("search", "retrieve", "query", "vector", "bm25")),
+    ("workflow_automation", ("workflow", "pipeline", "cron", "orchestrat")),
+)
+
+
+def _extract_capability_lines(body: str, description: str) -> list[str]:
+    """Claimed capabilities: a headed bullet list, else any bullets, else description sentences."""
+    capabilities: list[str] = []
+    for pattern in _CAPABILITY_HEADINGS:
+        m = re.search(pattern, body)
+        if m:
+            for line in m.group(1).splitlines():
+                clean_line = re.sub(r"^\s*[-*]\s+", "", line).strip()
+                if clean_line:
+                    capabilities.append(clean_line)
+            break
+
+    if not capabilities:
+        for line in body.splitlines():
+            clean = line.strip()
+            if clean.startswith(("- ", "* ")) and len(clean) > 8:
+                capabilities.append(clean[2:].strip())
+
+    if not capabilities and description:
+        capabilities = [
+            s.strip() for s in re.split(r"[;\n\.]+", description) if len(s.strip()) > 5
+        ]
+    return capabilities
+
+
+def _guess_category(lower_text: str) -> str:
+    for category, keywords in _CATEGORY_KEYWORDS:
+        if any(k in lower_text for k in keywords):
+            return category
+    return "general"
+
+
 def parse_skill_capabilities(
-    skill_def: dict[str, Any] | str,
+    skill_def: dict[str, Any] | str | Path,
 ) -> dict[str, Any]:
     """Extract skill name, category, description, and claimed capabilities from dict or markdown."""
     if isinstance(skill_def, dict):
@@ -275,7 +322,6 @@ def parse_skill_capabilities(
     name = "unnamed_skill"
     category = "general"
     description = ""
-    capabilities: list[str] = []
 
     # Check for YAML frontmatter
     fm_match = re.match(r"^---\s*\n(.*?)\n---\s*\n(.*)$", text, re.DOTALL)
@@ -297,50 +343,9 @@ def parse_skill_capabilities(
         if title_match:
             name = title_match.group(1).strip().lower().replace(" ", "_")
 
-    # Extract capability bullets
-    cap_patterns = [
-        r"(?i)capabilities:?\s*\n((?:\s*[-*]\s+.+\n?)+)",
-        r"(?i)features:?\s*\n((?:\s*[-*]\s+.+\n?)+)",
-        r"(?i)supported operations:?\s*\n((?:\s*[-*]\s+.+\n?)+)",
-    ]
-    for cp in cap_patterns:
-        m = re.search(cp, body)
-        if m:
-            bullet_block = m.group(1)
-            for line in bullet_block.splitlines():
-                clean_line = re.sub(r"^\s*[-*]\s+", "", line).strip()
-                if clean_line:
-                    capabilities.append(clean_line)
-            break
-
-    if not capabilities:
-        for line in body.splitlines():
-            clean = line.strip()
-            if clean.startswith(("- ", "* ")) and len(clean) > 8:
-                capabilities.append(clean[2:].strip())
-
-    if not capabilities and description:
-        capabilities = [
-            s.strip() for s in re.split(r"[;\n\.]+", description) if len(s.strip()) > 5
-        ]
-
-    # Category heuristic if still general
-    lower_text = text.lower()
+    capabilities = _extract_capability_lines(body, description)
     if category == "general":
-        if any(k in lower_text for k in ("code", "refactor", "ast", "python", "fn")):
-            category = "coding"
-        elif any(
-            k in lower_text for k in ("data", "json", "csv", "transform", "parse")
-        ):
-            category = "data_processing"
-        elif any(
-            k in lower_text for k in ("search", "retrieve", "query", "vector", "bm25")
-        ):
-            category = "search_retrieval"
-        elif any(
-            k in lower_text for k in ("workflow", "pipeline", "cron", "orchestrat")
-        ):
-            category = "workflow_automation"
+        category = _guess_category(text.lower())
 
     return {
         "name": name,
@@ -352,10 +357,16 @@ def parse_skill_capabilities(
 
 
 def build_harness_synthesis_prompt(
-    skill_def: dict[str, Any] | str,
+    skill_def: dict[str, Any] | str | Path,
+    context: Optional[dict[str, Any]] = None,
 ) -> str:
     """Build the prompt for synthesizing an evaluation harness spec from a skill definition."""
     parsed = parse_skill_capabilities(skill_def)
+    context_block = (
+        f"\nEvaluation context:\n{json.dumps(context, sort_keys=True, default=str)}\n"
+        if context
+        else ""
+    )
     caps_formatted = (
         "\n".join(f"- {cap}" for cap in parsed["capabilities"])
         or "- General skill execution"
@@ -368,11 +379,186 @@ Description: {parsed["description"] or "None"}
 
 Declared Capabilities:
 {caps_formatted}
-
+{context_block}
 Task:
 Synthesize an evaluation harness specification in JSON conforming to the HarnessSpec schema.
 Include test cases for nominal execution, boundary conditions, and error states.
 """
+
+
+def _coding_cases(caps: list[str]) -> list[TestCaseSpec]:
+    test_cases: list[TestCaseSpec] = []
+    for i, cap in enumerate(caps, 1):
+        test_cases.append(
+            TestCaseSpec(
+                test_id=f"test_coding_{i}_nominal",
+                name=f"Verify {cap} on valid input",
+                input_data={"mode": "nominal", "capability": cap},
+                expected_behavior=f"Skill executes {cap} cleanly and returns valid output or zero exit code.",
+                assertions=[
+                    HarnessAssertion(
+                        assertion_type="exit_code",
+                        target="return_value",
+                        expected=0,
+                        weight=1.0,
+                        description="Successful completion",
+                    ),
+                    HarnessAssertion(
+                        assertion_type="json_valid",
+                        target="stdout",
+                        expected=True,
+                        weight=0.8,
+                        description="Output contains structured JSON payload",
+                    ),
+                ],
+                timeout_sec=20.0,
+            )
+        )
+    # Add boundary/error test case
+    test_cases.append(
+        TestCaseSpec(
+            test_id=f"test_coding_{len(caps) + 1}_error_boundary",
+            name="Verify error handling on malformed input",
+            input_data={"mode": "invalid", "payload": None},
+            expected_behavior="Skill gracefully handles invalid input without uncaught exceptions.",
+            assertions=[
+                HarnessAssertion(
+                    assertion_type="output_contains",
+                    target="stderr",
+                    expected="error",
+                    weight=0.5,
+                    description="Reports error message on invalid input",
+                )
+            ],
+            timeout_sec=15.0,
+        )
+    )
+    return test_cases
+
+
+def _data_processing_cases(caps: list[str]) -> list[TestCaseSpec]:
+    test_cases: list[TestCaseSpec] = []
+    for i, cap in enumerate(caps, 1):
+        test_cases.append(
+            TestCaseSpec(
+                test_id=f"test_data_{i}_transform",
+                name=f"Validate data transformation for {cap}",
+                input_data={"operation": cap, "records_count": 10},
+                expected_behavior=f"Data pipeline transforms input correctly fulfilling {cap}.",
+                assertions=[
+                    HarnessAssertion(
+                        assertion_type="json_valid",
+                        target="stdout",
+                        expected=True,
+                        weight=1.0,
+                        description="Outputs valid transformed JSON",
+                    ),
+                    HarnessAssertion(
+                        assertion_type="execution_time_under",
+                        target="state",
+                        expected=5.0,
+                        weight=0.5,
+                        description="Completes within expected latency bound",
+                    ),
+                ],
+                timeout_sec=15.0,
+            )
+        )
+    return test_cases
+
+
+def _search_retrieval_cases(caps: list[str]) -> list[TestCaseSpec]:
+    test_cases: list[TestCaseSpec] = []
+    for i, cap in enumerate(caps, 1):
+        test_cases.append(
+            TestCaseSpec(
+                test_id=f"test_search_{i}_retrieval",
+                name=f"Verify retrieval accuracy for {cap}",
+                input_data={"query": f"test {cap}", "top_k": 5},
+                expected_behavior=f"Retrieves relevant results according to {cap}.",
+                assertions=[
+                    HarnessAssertion(
+                        assertion_type="output_contains",
+                        target="stdout",
+                        expected="results",
+                        weight=1.0,
+                        description="Contains results field",
+                    ),
+                    HarnessAssertion(
+                        assertion_type="json_valid",
+                        target="stdout",
+                        expected=True,
+                        weight=0.7,
+                        description="Structured retrieval results format",
+                    ),
+                ],
+                timeout_sec=20.0,
+            )
+        )
+    return test_cases
+
+
+def _workflow_automation_cases(caps: list[str]) -> list[TestCaseSpec]:
+    test_cases: list[TestCaseSpec] = []
+    for i, cap in enumerate(caps, 1):
+        test_cases.append(
+            TestCaseSpec(
+                test_id=f"test_workflow_{i}_step",
+                name=f"Verify workflow step {cap}",
+                input_data={"action": cap, "step_id": i},
+                expected_behavior=f"Executes workflow action {cap} with proper status tracking.",
+                assertions=[
+                    HarnessAssertion(
+                        assertion_type="exit_code",
+                        target="return_value",
+                        expected=0,
+                        weight=1.0,
+                        description="Workflow step succeeded",
+                    ),
+                    HarnessAssertion(
+                        assertion_type="output_contains",
+                        target="stdout",
+                        expected="status",
+                        weight=0.8,
+                        description="Emits status notification",
+                    ),
+                ],
+                timeout_sec=30.0,
+            )
+        )
+    return test_cases
+
+
+def _generic_cases(caps: list[str]) -> list[TestCaseSpec]:
+    test_cases: list[TestCaseSpec] = []
+    for i, cap in enumerate(caps, 1):
+        test_cases.append(
+            TestCaseSpec(
+                test_id=f"test_general_{i}",
+                name=f"Execute {cap}",
+                input_data={"task": cap},
+                expected_behavior=f"Performs {cap} successfully.",
+                assertions=[
+                    HarnessAssertion(
+                        assertion_type="exit_code",
+                        target="return_value",
+                        expected=0,
+                        weight=1.0,
+                        description="Returns success status",
+                    )
+                ],
+                timeout_sec=30.0,
+            )
+        )
+    return test_cases
+
+
+_CATEGORY_CASES = {
+    "coding": _coding_cases,
+    "data_processing": _data_processing_cases,
+    "search_retrieval": _search_retrieval_cases,
+    "workflow_automation": _workflow_automation_cases,
+}
 
 
 def _synthesize_category_test_cases(
@@ -381,158 +567,9 @@ def _synthesize_category_test_cases(
     capabilities: list[str],
 ) -> list[TestCaseSpec]:
     """Generate deterministic test case specifications for standard skill categories."""
-    test_cases: list[TestCaseSpec] = []
     caps = capabilities or ["execute basic operation"]
 
-    if category == "coding":
-        for i, cap in enumerate(caps, 1):
-            test_cases.append(
-                TestCaseSpec(
-                    test_id=f"test_coding_{i}_nominal",
-                    name=f"Verify {cap} on valid input",
-                    input_data={"mode": "nominal", "capability": cap},
-                    expected_behavior=f"Skill executes {cap} cleanly and returns valid output or zero exit code.",
-                    assertions=[
-                        HarnessAssertion(
-                            assertion_type="exit_code",
-                            target="return_value",
-                            expected=0,
-                            weight=1.0,
-                            description="Successful completion",
-                        ),
-                        HarnessAssertion(
-                            assertion_type="json_valid",
-                            target="stdout",
-                            expected=True,
-                            weight=0.8,
-                            description="Output contains structured JSON payload",
-                        ),
-                    ],
-                    timeout_sec=20.0,
-                )
-            )
-        # Add boundary/error test case
-        test_cases.append(
-            TestCaseSpec(
-                test_id=f"test_coding_{len(caps) + 1}_error_boundary",
-                name="Verify error handling on malformed input",
-                input_data={"mode": "invalid", "payload": None},
-                expected_behavior="Skill gracefully handles invalid input without uncaught exceptions.",
-                assertions=[
-                    HarnessAssertion(
-                        assertion_type="output_contains",
-                        target="stderr",
-                        expected="error",
-                        weight=0.5,
-                        description="Reports error message on invalid input",
-                    )
-                ],
-                timeout_sec=15.0,
-            )
-        )
-    elif category == "data_processing":
-        for i, cap in enumerate(caps, 1):
-            test_cases.append(
-                TestCaseSpec(
-                    test_id=f"test_data_{i}_transform",
-                    name=f"Validate data transformation for {cap}",
-                    input_data={"operation": cap, "records_count": 10},
-                    expected_behavior=f"Data pipeline transforms input correctly fulfilling {cap}.",
-                    assertions=[
-                        HarnessAssertion(
-                            assertion_type="json_valid",
-                            target="stdout",
-                            expected=True,
-                            weight=1.0,
-                            description="Outputs valid transformed JSON",
-                        ),
-                        HarnessAssertion(
-                            assertion_type="execution_time_under",
-                            target="state",
-                            expected=5.0,
-                            weight=0.5,
-                            description="Completes within expected latency bound",
-                        ),
-                    ],
-                    timeout_sec=15.0,
-                )
-            )
-    elif category == "search_retrieval":
-        for i, cap in enumerate(caps, 1):
-            test_cases.append(
-                TestCaseSpec(
-                    test_id=f"test_search_{i}_retrieval",
-                    name=f"Verify retrieval accuracy for {cap}",
-                    input_data={"query": f"test {cap}", "top_k": 5},
-                    expected_behavior=f"Retrieves relevant results according to {cap}.",
-                    assertions=[
-                        HarnessAssertion(
-                            assertion_type="output_contains",
-                            target="stdout",
-                            expected="results",
-                            weight=1.0,
-                            description="Contains results field",
-                        ),
-                        HarnessAssertion(
-                            assertion_type="json_valid",
-                            target="stdout",
-                            expected=True,
-                            weight=0.7,
-                            description="Structured retrieval results format",
-                        ),
-                    ],
-                    timeout_sec=20.0,
-                )
-            )
-    elif category == "workflow_automation":
-        for i, cap in enumerate(caps, 1):
-            test_cases.append(
-                TestCaseSpec(
-                    test_id=f"test_workflow_{i}_step",
-                    name=f"Verify workflow step {cap}",
-                    input_data={"action": cap, "step_id": i},
-                    expected_behavior=f"Executes workflow action {cap} with proper status tracking.",
-                    assertions=[
-                        HarnessAssertion(
-                            assertion_type="exit_code",
-                            target="return_value",
-                            expected=0,
-                            weight=1.0,
-                            description="Workflow step succeeded",
-                        ),
-                        HarnessAssertion(
-                            assertion_type="output_contains",
-                            target="stdout",
-                            expected="status",
-                            weight=0.8,
-                            description="Emits status notification",
-                        ),
-                    ],
-                    timeout_sec=30.0,
-                )
-            )
-    else:  # general fallback
-        for i, cap in enumerate(caps, 1):
-            test_cases.append(
-                TestCaseSpec(
-                    test_id=f"test_general_{i}",
-                    name=f"Execute {cap}",
-                    input_data={"task": cap},
-                    expected_behavior=f"Performs {cap} successfully.",
-                    assertions=[
-                        HarnessAssertion(
-                            assertion_type="exit_code",
-                            target="return_value",
-                            expected=0,
-                            weight=1.0,
-                            description="Returns success status",
-                        )
-                    ],
-                    timeout_sec=30.0,
-                )
-            )
-
-    return test_cases
+    return _CATEGORY_CASES.get(category, _generic_cases)(caps)
 
 
 def synthesize_harness_spec(
@@ -568,7 +605,8 @@ def synthesize_harness_spec(
                 return spec
         except Exception as e:
             logger.warning(
-                "LLM harness synthesis failed, falling back to heuristic: %s", e
+                "LLM harness synthesis failed, falling back to heuristic: %s", e,
+                exc_info=True,
             )
 
     test_cases = _synthesize_category_test_cases(
@@ -743,6 +781,172 @@ class HarnessDiagnosticReport:
         return cls.from_dict(data)
 
 
+def _assert_exit_code(
+    assertion: HarnessAssertion, target_val: Any, execution_output: dict[str, Any]
+) -> AssertionResult:
+    expected = assertion.expected
+    try:
+        actual_int = int(target_val) if target_val is not None else -1
+        passed = actual_int == int(expected)
+        msg = (
+            f"Exit code matches ({actual_int})"
+            if passed
+            else f"Exit code mismatch: expected {expected}, got {actual_int}"
+        )
+        return AssertionResult(
+            assertion=assertion,
+            passed=passed,
+            actual=actual_int,
+            message=msg,
+        )
+    except (ValueError, TypeError) as e:
+        return AssertionResult(
+            assertion=assertion,
+            passed=False,
+            actual=target_val,
+            message=f"Invalid exit code value: {e}",
+        )
+
+
+def _assert_output_contains(
+    assertion: HarnessAssertion, target_val: Any, execution_output: dict[str, Any]
+) -> AssertionResult:
+    expected = assertion.expected
+    actual_str = str(target_val or "")
+    exp_str = str(expected or "")
+    passed = exp_str.lower() in actual_str.lower()
+    msg = (
+        f"Output contains '{exp_str}'"
+        if passed
+        else f"Output did not contain '{exp_str}'"
+    )
+    return AssertionResult(
+        assertion=assertion,
+        passed=passed,
+        actual=actual_str[:200],
+        message=msg,
+    )
+
+
+def _assert_regex_match(
+    assertion: HarnessAssertion, target_val: Any, execution_output: dict[str, Any]
+) -> AssertionResult:
+    expected = assertion.expected
+    actual_str = str(target_val or "")
+    pattern_str = str(expected or "")
+    passed = bool(re.search(pattern_str, actual_str))
+    msg = (
+        f"Output matched pattern '{pattern_str}'"
+        if passed
+        else f"Output failed regex match '{pattern_str}'"
+    )
+    return AssertionResult(
+        assertion=assertion,
+        passed=passed,
+        actual=actual_str[:200],
+        message=msg,
+    )
+
+
+def _assert_json_valid(
+    assertion: HarnessAssertion, target_val: Any, execution_output: dict[str, Any]
+) -> AssertionResult:
+    expected = assertion.expected
+    actual_str = str(target_val or "")
+    try:
+        parsed = (
+            target_val
+            if isinstance(target_val, (dict, list))
+            else json.loads(actual_str)
+        )
+        passed = expected is True
+        msg = "Valid JSON payload"
+        return AssertionResult(
+            assertion=assertion,
+            passed=passed,
+            actual=type(parsed).__name__,
+            message=msg,
+        )
+    except (json.JSONDecodeError, TypeError) as e:
+        passed = False if expected is True else True
+        return AssertionResult(
+            assertion=assertion,
+            passed=passed,
+            actual=actual_str[:100],
+            message=f"JSON validation failed: {e}",
+        )
+
+
+def _assert_execution_time_under(
+    assertion: HarnessAssertion, target_val: Any, execution_output: dict[str, Any]
+) -> AssertionResult:
+    expected = assertion.expected
+    try:
+        actual_time = (
+            float(target_val)
+            if target_val is not None
+            else float(execution_output.get("execution_time_sec", 999.0))
+        )
+        passed = actual_time <= float(expected)
+        msg = (
+            f"Execution time {actual_time:.2f}s <= {expected}s bound"
+            if passed
+            else f"Latency bound exceeded: {actual_time:.2f}s > {expected}s"
+        )
+        return AssertionResult(
+            assertion=assertion,
+            passed=passed,
+            actual=actual_time,
+            message=msg,
+        )
+    except (ValueError, TypeError):
+        return AssertionResult(
+            assertion=assertion,
+            passed=False,
+            actual=target_val,
+            message="Invalid execution time",
+        )
+
+
+def _assert_custom_eval(
+    assertion: HarnessAssertion, target_val: Any, execution_output: dict[str, Any]
+) -> AssertionResult:
+    expected = assertion.expected
+    if callable(expected):
+        try:
+            passed = bool(expected(target_val))
+            msg = (
+                "Custom evaluation passed" if passed else "Custom evaluation failed"
+            )
+        except Exception as e:
+            logger.debug("evaluate_assertion: using the fallback after an error", exc_info=True)
+            passed = False
+            msg = f"Custom evaluation error: {e}"
+    else:
+        passed = target_val == expected
+        msg = (
+            "Value matches expected"
+            if passed
+            else f"Value mismatch: expected {expected}, got {target_val}"
+        )
+    return AssertionResult(
+        assertion=assertion,
+        passed=passed,
+        actual=target_val,
+        message=msg,
+    )
+
+
+_ASSERTION_EVALUATORS = {
+    "exit_code": _assert_exit_code,
+    "output_contains": _assert_output_contains,
+    "regex_match": _assert_regex_match,
+    "json_valid": _assert_json_valid,
+    "execution_time_under": _assert_execution_time_under,
+    "custom_eval": _assert_custom_eval,
+}
+
+
 def evaluate_assertion(
     assertion: HarnessAssertion,
     execution_output: dict[str, Any],
@@ -752,136 +956,9 @@ def evaluate_assertion(
     atype = assertion.assertion_type
     expected = assertion.expected
 
-    if atype == "exit_code":
-        try:
-            actual_int = int(target_val) if target_val is not None else -1
-            passed = actual_int == int(expected)
-            msg = (
-                f"Exit code matches ({actual_int})"
-                if passed
-                else f"Exit code mismatch: expected {expected}, got {actual_int}"
-            )
-            return AssertionResult(
-                assertion=assertion,
-                passed=passed,
-                actual=actual_int,
-                message=msg,
-            )
-        except (ValueError, TypeError) as e:
-            return AssertionResult(
-                assertion=assertion,
-                passed=False,
-                actual=target_val,
-                message=f"Invalid exit code value: {e}",
-            )
-
-    elif atype == "output_contains":
-        actual_str = str(target_val or "")
-        exp_str = str(expected or "")
-        passed = exp_str.lower() in actual_str.lower()
-        msg = (
-            f"Output contains '{exp_str}'"
-            if passed
-            else f"Output did not contain '{exp_str}'"
-        )
-        return AssertionResult(
-            assertion=assertion,
-            passed=passed,
-            actual=actual_str[:200],
-            message=msg,
-        )
-
-    elif atype == "regex_match":
-        actual_str = str(target_val or "")
-        pattern_str = str(expected or "")
-        passed = bool(re.search(pattern_str, actual_str))
-        msg = (
-            f"Output matched pattern '{pattern_str}'"
-            if passed
-            else f"Output failed regex match '{pattern_str}'"
-        )
-        return AssertionResult(
-            assertion=assertion,
-            passed=passed,
-            actual=actual_str[:200],
-            message=msg,
-        )
-
-    elif atype == "json_valid":
-        actual_str = str(target_val or "")
-        try:
-            parsed = (
-                target_val
-                if isinstance(target_val, (dict, list))
-                else json.loads(actual_str)
-            )
-            passed = expected is True
-            msg = "Valid JSON payload"
-            return AssertionResult(
-                assertion=assertion,
-                passed=passed,
-                actual=type(parsed).__name__,
-                message=msg,
-            )
-        except (json.JSONDecodeError, TypeError) as e:
-            passed = False if expected is True else True
-            return AssertionResult(
-                assertion=assertion,
-                passed=passed,
-                actual=actual_str[:100],
-                message=f"JSON validation failed: {e}",
-            )
-
-    elif atype == "execution_time_under":
-        try:
-            actual_time = (
-                float(target_val)
-                if target_val is not None
-                else float(execution_output.get("execution_time_sec", 999.0))
-            )
-            passed = actual_time <= float(expected)
-            msg = (
-                f"Execution time {actual_time:.2f}s <= {expected}s bound"
-                if passed
-                else f"Latency bound exceeded: {actual_time:.2f}s > {expected}s"
-            )
-            return AssertionResult(
-                assertion=assertion,
-                passed=passed,
-                actual=actual_time,
-                message=msg,
-            )
-        except (ValueError, TypeError):
-            return AssertionResult(
-                assertion=assertion,
-                passed=False,
-                actual=target_val,
-                message="Invalid execution time",
-            )
-
-    elif atype == "custom_eval":
-        if callable(expected):
-            try:
-                passed = bool(expected(target_val))
-                msg = (
-                    "Custom evaluation passed" if passed else "Custom evaluation failed"
-                )
-            except Exception as e:
-                passed = False
-                msg = f"Custom evaluation error: {e}"
-        else:
-            passed = target_val == expected
-            msg = (
-                "Value matches expected"
-                if passed
-                else f"Value mismatch: expected {expected}, got {target_val}"
-            )
-        return AssertionResult(
-            assertion=assertion,
-            passed=passed,
-            actual=target_val,
-            message=msg,
-        )
+    evaluator = _ASSERTION_EVALUATORS.get(atype)
+    if evaluator is not None:
+        return evaluator(assertion, target_val, execution_output)
 
     # Fallback equality
     passed = target_val == expected
@@ -910,7 +987,7 @@ def run_harness(
             exec_output = skill_runner(tc.input_data)
         except Exception as e:
             err_msg = str(e)
-            logger.warning("Error executing test case %s: %s", tc.test_id, err_msg)
+            logger.warning("Error executing test case %s: %s", tc.test_id, err_msg, exc_info=True)
             exec_output = {
                 "stdout": "",
                 "stderr": err_msg,

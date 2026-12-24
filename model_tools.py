@@ -1,4 +1,4 @@
-"""The old module name of the tool list and the call path, kept for releases and plugins until v0.27.0.
+"""The old module name of the tool list and the call path, kept for releases and plugins until v1.3.0.
 
 The code is ``tools/schemas.py`` (loading the tools and the tool list sent to the model) and
 ``tools/calls.py`` (one model tool call). Importing this module still loads the built-in and plugin
@@ -7,10 +7,10 @@ release up to v0.23.5 imports some of these names inside functions after an upda
 plugins import the public ones.
 """
 
-from tools.arg_coercion import coerce_tool_args, _parse_stringified_array_to_list  # re-exported for callers (#1681)
+from tools.arg_coercion import coerce_tool_args
 from tools.calls import (
     _AGENT_LOOP_TOOLS, _LEGACY_TOOL_ALIASES, _apply_transform_tool_result_hook, _approval_observability,
-    _derive_provenance_source_id, _emit_post_tool_call_hook, handle_function_call, suppress_post_tool_call_hook)
+    _emit_post_tool_call_hook, handle_function_call, suppress_post_tool_call_hook)
 from tools.context import CallIds as _CallIds, run_async as _run_async
 from tools.results import _sanitize_tool_error
 from tools.schemas import (

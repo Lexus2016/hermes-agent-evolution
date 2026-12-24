@@ -294,18 +294,6 @@ def _normalize_type_array(value: list, out: dict) -> None:
         out.setdefault("nullable", True)
 
 
-_ARRAY_KEYWORDS = frozenset({
-    "items",
-    "prefixItems",
-    "contains",
-    "unevaluatedItems",
-    "minItems",
-    "maxItems",
-    "uniqueItems",
-    "minContains",
-    "maxContains",
-})
-
 normalize_type_array = _normalize_type_array
 
 
@@ -380,16 +368,6 @@ def _sanitize_node(node: Any, path: str) -> Any:
             required = out.get("required", [])
             required = required if isinstance(required, list) else []
             out["required"] = required + [key for key in lifted if key not in required]
-    # ``type: [X, "array"]`` became ``anyOf`` of single-type branches; array keywords left at the
-    # top would be siblings of the union (malformed: Gemini 400s with ``anyOf[1].items: missing
-    # field``), so they move into the ``array`` branch. A plain ``type: "array"`` keeps them.
-    if isinstance(node.get("type"), list) and "array" in node["type"] and isinstance(out.get("anyOf"), list):
-        branch = next((item for item in out["anyOf"]
-                       if isinstance(item, dict) and item.get("type") == "array"), None)
-        if branch is not None:
-            for keyword in _ARRAY_KEYWORDS:
-                if keyword in out:
-                    branch[keyword] = out.pop(keyword)
     if out.get("type") == "object":
         if not isinstance(out.get("properties"), dict):
             out["properties"] = {}
@@ -462,26 +440,3 @@ def strip_slash_enum(tools: list[dict]) -> tuple[list[dict], int]:
         tools, _strip,
         "schema_sanitizer: stripped %d enum keyword(s) containing '/' "
         "from tool schemas (xAI Responses grammar-compile recovery)")
-
-
-def validate_tool_schemas(tools: list[dict]) -> list[str]:
-    """Validate tool schemas and return human-actionable issue strings."""
-    from tools.schema_validator import validate_tool_schema
-
-    issues: list[str] = []
-    for tool in tools:
-        if not isinstance(tool, dict):
-            continue
-        result = validate_tool_schema(tool)
-        if result.ok:
-            continue
-        fn = tool.get("function")
-        if isinstance(fn, dict) and isinstance(fn.get("name"), str):
-            name = fn["name"]
-        elif isinstance(tool.get("name"), str):
-            name = tool["name"]
-        else:
-            name = "<unnamed>"
-        for err in result.errors:
-            issues.append(f"{name}: {err}")
-    return issues

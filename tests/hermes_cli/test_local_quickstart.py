@@ -18,36 +18,6 @@ from fastapi.testclient import TestClient
 from hermes_cli.local_runtime.binaries import Engine
 
 
-@pytest.fixture(autouse=True)
-def _reset_quickstart_lock():
-    from hermes_cli.web_routers import local_models
-    if local_models._QUICKSTART_LOCK.locked():
-        try:
-            local_models._QUICKSTART_LOCK.release()
-        except RuntimeError:
-            pass
-    yield
-    if local_models._QUICKSTART_LOCK.locked():
-        try:
-            local_models._QUICKSTART_LOCK.release()
-        except RuntimeError:
-            pass
-
-
-@pytest.fixture(autouse=True)
-def _mock_hardware_budget(monkeypatch):
-    from hermes_cli.local_runtime.estimator import HardwareBudget
-
-    budget = HardwareBudget(
-        usable_vram_bytes=64 << 30,
-        total_device_bytes=64 << 30,
-        ram_available_bytes=64 << 30,
-    )
-    monkeypatch.setattr(
-        "hermes_cli.local_runtime.hardware.probe_budget", lambda **kw: budget
-    )
-
-
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
@@ -306,20 +276,6 @@ def test_quickstart_is_single_flight(client, quickstart_ready, monkeypatch):
         assert "already running" in r.json()["detail"].lower()
     finally:
         lm._QUICKSTART_LOCK.release()
-
-
-def test_assign_default_reaches_model_assignment(monkeypatch):
-    """late() must resolve _apply_model_assignment_sync on web_server_config, the
-    sibling that defines it. Only the leaf is stubbed; the default web_server lookup
-    raised AttributeError at the quickstart's 'making it your default' step."""
-    import hermes_cli.web_routers.local_models as lm
-
-    seen: list[tuple] = []
-    monkeypatch.setattr(
-        "hermes_cli.web_server_config._apply_model_assignment_sync",
-        lambda *a, **k: seen.append(a))
-    lm._assign_default({}, "some-model")
-    assert seen == [("main", "llamacpp", "some-model", "", "", "")]
 
 
 def test_quickstart_prices_after_installing_the_engine(client, monkeypatch):

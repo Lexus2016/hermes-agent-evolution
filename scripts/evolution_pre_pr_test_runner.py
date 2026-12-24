@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -51,6 +52,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set
 
 from evolution_validation_subset import select_subset, track_validation_cost
+
+logger = logging.getLogger(__name__)
 
 
 # ── Constants ──────────────────────────────────────────────────────────────────
@@ -107,10 +110,11 @@ def check_branch_pushed(
         try:
             proc = _sp.run(
                 args, capture_output=True, text=True, cwd=str(repo_root),
-                check=False,
+                check=False, timeout=120,
             )
             return proc.returncode, proc.stdout, proc.stderr
         except Exception as exc:  # pragma: no cover — never crash the pipeline
+            logger.debug("_run: using the fallback after an error", exc_info=True)
             return 1, "", str(exc)
 
     # 1. Current branch name
@@ -384,6 +388,9 @@ def _is_file(
 
 # ── Runner ──────────────────────────────────────────────────────────────────────
 
+#: A shard that runs longer than this is hung; it is reported as failed (rc 124).
+SHARD_TIMEOUT_S = 3600
+
 def run_shard(
     shard: TestShard,
     repo_root: Path,
@@ -413,14 +420,24 @@ def run_shard(
         )
 
     t0 = time.monotonic()
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        cwd=str(repo_root),
-        env=env,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            cwd=str(repo_root),
+            env=env,
+            check=False,
+            timeout=SHARD_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return TestResult(
+            shard=shard,
+            returncode=124,
+            stdout="",
+            stderr=str(exc),
+            elapsed_sec=time.monotonic() - t0,
+        )
     elapsed = time.monotonic() - t0
     return TestResult(
         shard=shard,
@@ -711,7 +728,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             proc = subprocess.run(
                 ["git", "diff", "--name-only", "HEAD"],
                 capture_output=True, text=True, cwd=args.repo_root or ".",
-                check=False,
+                check=False, timeout=60,
             )
             if proc.returncode == 0:
                 for line in proc.stdout.splitlines():
@@ -719,7 +736,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     if stripped and stripped.endswith(".py"):
                         changed_files.append(stripped)
         except Exception:
-            pass
+            logger.debug("main: optional step failed", exc_info=True)
 
     if not changed_files:
         print("No changed files found. Nothing to test.", file=sys.stderr)
@@ -734,10 +751,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             proc = subprocess.run(
                 ["git", "rev-parse", "--show-toplevel"],
                 capture_output=True, text=True,
-                check=False,
+                check=False, timeout=60,
             )
             repo_root = Path(proc.stdout.strip()).resolve()
         except Exception:
+            logger.debug("main: using the fallback after an error", exc_info=True)
             repo_root = Path.cwd()
 
     if not repo_root.exists():

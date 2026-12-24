@@ -12,11 +12,15 @@ from __future__ import annotations
 
 import ast
 import json
+import logging
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+logger = logging.getLogger(__name__)
 
 
 def _is_test_file(path: str) -> bool:
@@ -82,21 +86,12 @@ def find_symbol_references(
     return referencing_files
 
 
-def check_reachability(
+def _changed_sources(
     files: Sequence[dict[str, Any]],
-    repo_root: Optional[Path] = None,
-    source_contents: Optional[dict[str, str]] = None,
-) -> list[str]:
-    """Check that all newly introduced public symbols have non-test call sites.
-
-    Returns a list of violation strings (empty if all symbols are reachable).
-    """
-    if not isinstance(files, (list, tuple)) or not files:
-        return []
-
-    violations: list[str] = []
-    root = repo_root or Path(__file__).resolve().parents[1]
-
+    root: Path,
+    source_contents: Optional[dict[str, str]],
+) -> list[tuple[str, str]]:
+    """(path, content) of each changed non-test Python file that has content."""
     # Collect source files to check
     changed_sources: list[tuple[str, str]] = []
     for f in files:
@@ -117,6 +112,47 @@ def check_reachability(
                     pass
         if content:
             changed_sources.append((path, content))
+    return changed_sources
+
+
+def _referenced_by_git_grep(sym: str, defining_path: str, root: Path) -> bool:
+    """True when a non-test Python file other than *defining_path* mentions *sym*."""
+    try:
+        res = subprocess.run(
+            ["git", "grep", "-l", "-w", "-F", "-e", sym, "--", "*.py"],  # -E has no \b on BSD regex
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        logger.warning("git grep for %r failed; treating it as unreferenced", sym, exc_info=True)
+        return False
+    if res.returncode != 0:
+        return False
+    return any(
+        line.strip() and not _is_test_file(line.strip()) and line.strip() != defining_path
+        for line in res.stdout.splitlines()
+    )
+
+
+def check_reachability(
+    files: Sequence[dict[str, Any]],
+    repo_root: Optional[Path] = None,
+    source_contents: Optional[dict[str, str]] = None,
+) -> list[str]:
+    """Check that all newly introduced public symbols have non-test call sites.
+
+    Returns a list of violation strings (empty if all symbols are reachable).
+    """
+    if not isinstance(files, (list, tuple)) or not files:
+        return []
+
+    violations: list[str] = []
+    root = repo_root or Path(__file__).resolve().parents[1]
+
+    changed_sources = _changed_sources(files, root, source_contents)
 
     if not changed_sources:
         return []
@@ -138,29 +174,7 @@ def check_reachability(
     for path, content in changed_sources:
         symbols = extract_top_level_symbols(content)
         for sym in symbols:
-            # Try git grep first
-            pattern = rf"\b{sym}\b"
-            found = False
-            try:
-                res = subprocess.run(
-                    ["git", "grep", "-l", "-E", pattern, "--", "*.py"],
-                    cwd=str(root),
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                if res.returncode == 0:
-                    matching_files = [
-                        line.strip()
-                        for line in res.stdout.splitlines()
-                        if line.strip()
-                        and not _is_test_file(line.strip())
-                        and line.strip() != path
-                    ]
-                    if matching_files:
-                        found = True
-            except Exception:
-                pass
+            found = _referenced_by_git_grep(sym, path, root)
 
             if not found:
                 violations.append(

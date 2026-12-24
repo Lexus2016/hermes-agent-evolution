@@ -67,8 +67,13 @@ def _wait_for_pgid_exit(pgid: int, timeout: float = 60.0) -> bool:
 
 
 @pytest.mark.platforms("linux")
-def test_kill_process_refuses_cached_pgid_without_live_ownership(monkeypatch, caplog):
-    """A cached numeric group cannot authorize signals after its owner disappears."""
+def test_kill_process_uses_cached_pgid_if_wrapper_already_exited(monkeypatch):
+    """If the shell wrapper exits before cleanup, still kill its process group.
+
+    Without the cached pgid fallback, ``os.getpgid(proc.pid)`` raises for the
+    dead wrapper and cleanup falls back to ``proc.kill()``, which cannot reach
+    orphaned grandchildren still running in the original process group.
+    """
     env = object.__new__(LocalEnvironment)
     proc = SimpleNamespace(
         pid=12345,
@@ -91,18 +96,16 @@ def test_kill_process_refuses_cached_pgid_without_live_ownership(monkeypatch, ca
 
     env._kill_process(proc)
 
-    assert killpg_calls == []
-    assert "cleanup incomplete" in caplog.text
+    assert killpg_calls == [(67890, signal.SIGTERM), (67890, 0)]
 
 
 @pytest.mark.platforms("linux")
-def test_wait_for_process_kills_subprocess_on_keyboardinterrupt(monkeypatch):
+def test_wait_for_process_kills_subprocess_on_keyboardinterrupt():
     """When KeyboardInterrupt arrives mid-poll, the subprocess group must be
     killed before the exception is re-raised."""
     env = LocalEnvironment(cwd="/tmp")
     try:
         result_holder = {}
-        started, proc_holder = _observe_foreground_wait(env, monkeypatch)
 
         # Drive execute() on a separate thread so we can SIGNAL-interrupt it
         # via a thread-targeted exception without killing our test process.
@@ -117,10 +120,42 @@ def test_wait_for_process_kills_subprocess_on_keyboardinterrupt(monkeypatch):
 
         t = threading.Thread(target=worker, daemon=True)
         t.start()
-        # Observe the actual published handle, never an argv substring during
-        # helper startup before its private session has been established.
-        assert started.wait(20), "foreground command never reached its wait"
-        target_pid = proc_holder["proc"].pid
+        # Wait until the subprocess actually exists.  LocalEnvironment.execute
+        # does init_session() (one spawn) before the real command, so we need
+        # to wait until a sleep 30 is visible.  Use pgrep-style lookup via
+        # /proc to find the bash process running our sleep.
+        deadline = time.monotonic() + 20.0  # generous: init_session + spawn dilate under CI load
+        target_pid = None
+        while time.monotonic() < deadline:
+            # Walk our children and grand-children to find one running 'sleep 30'
+            try:
+                import psutil  # optional — fall back if absent
+                for p in psutil.Process(os.getpid()).children(recursive=True):
+                    try:
+                        if "sleep 30" in " ".join(p.cmdline()):
+                            target_pid = p.pid
+                            break
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        continue
+            except ImportError:
+                # Fall back to ps
+                ps = subprocess.run(
+                    ["ps", "-eo", "pid,ppid,pgid,cmd"], capture_output=True, text=True,
+                    check=False,
+                )
+                for line in ps.stdout.splitlines():
+                    if "sleep 30" in line and "grep" not in line:
+                        parts = line.split()
+                        if parts and parts[0].isdigit():
+                            target_pid = int(parts[0])
+                            break
+            if target_pid:
+                break
+            time.sleep(0.1)
+
+        assert target_pid is not None, (
+            "test setup: couldn't find 'sleep 30' subprocess after 5 s"
+        )
         pgid = os.getpgid(target_pid)
         assert _pgid_still_alive(pgid), "sanity: subprocess should be alive"
 
@@ -168,15 +203,15 @@ def test_wait_for_process_kills_subprocess_on_keyboardinterrupt(monkeypatch):
             pass
 
 
-def _observe_foreground_wait(env, monkeypatch):
-    started, captured = threading.Event(), {}
-    wait = env._wait_for_process
-    def observed(proc, *args, **kwargs):
-        captured["proc"] = proc
-        started.set()
-        return wait(proc, *args, **kwargs)
-    monkeypatch.setattr(env, "_wait_for_process", observed)
-    return started, captured
+def _descendant_running(marker: str):
+    import psutil
+    for p in psutil.Process(os.getpid()).children(recursive=True):
+        try:
+            if marker in " ".join(p.cmdline()):
+                return p
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return None
 
 
 def test_exit_cleanup_kills_foreground_command_still_running(monkeypatch):
@@ -187,13 +222,13 @@ def test_exit_cleanup_kills_foreground_command_still_running(monkeypatch):
 
     env = LocalEnvironment(cwd="/tmp")
     result: dict = {}
-    started, captured = _observe_foreground_wait(env, monkeypatch)
-    proc = None
     t = threading.Thread(target=lambda: result.update(env.execute("sleep 3517", timeout=600)), daemon=True)
     try:
         t.start()
-        assert started.wait(20), "foreground command never reached its wait"
-        proc = captured["proc"]
+        deadline = time.monotonic() + 20.0
+        while (proc := _descendant_running("sleep 3517")) is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert proc is not None, "test setup: foreground sleep never started"
         pgid = os.getpgid(proc.pid)
 
         terminal_tool_lifecycle.cleanup_all_environments()
@@ -203,15 +238,60 @@ def test_exit_cleanup_kills_foreground_command_still_running(monkeypatch):
         t.join(timeout=15.0)
         assert not t.is_alive() and result.get("returncode") not in (None, 0), result
     finally:
-        if proc is not None:
-            env._kill_process(proc)
+        with contextlib.suppress(Exception):
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        env.cleanup()
+
+
+@pytest.mark.platforms("linux")
+def test_exit_cleanup_waits_for_in_flight_spawn_before_killing(monkeypatch):
+    """Graceful exit cleanup must wait for an in-flight spawn to publish its handle so a command
+    already spawned in the OS cannot slip past cleanup_all_environments()."""
+    from terminal_backends import lifecycle as terminal_tool_lifecycle
+
+    env = LocalEnvironment(cwd="/tmp")
+    spawned, release = threading.Event(), threading.Event()
+    holder: list = []
+    real_run_bash = LocalEnvironment._run_bash
+
+    def gated(self, command, **kw):
+        proc = real_run_bash(self, command, **kw)
+        if "sleep 3518" in command:
+            holder.append(proc)
+            spawned.set()
+            release.wait(10)
+        return proc
+
+    monkeypatch.setattr(LocalEnvironment, "_run_bash", gated)
+    result: dict = {}
+    t = threading.Thread(target=lambda: result.update(env.execute("sleep 3518", timeout=600)), daemon=True)
+    timer = None
+    try:
+        t.start()
+        assert spawned.wait(20), "test setup: gated spawn never fired"
+        pgid = os.getpgid(holder[0].pid)
+        timer = threading.Timer(0.15, release.set)
+        timer.start()
+
+        terminal_tool_lifecycle.cleanup_all_environments()
+        assert _wait_for_pgid_exit(pgid, timeout=15.0), (
+            f"in-flight spawn survived exit cleanup:\n{_process_group_snapshot(pgid)}")
+        t.join(timeout=15.0)
+        assert not t.is_alive() and result.get("returncode") not in (None, 0), result
+    finally:
+        if timer is not None:
+            timer.cancel()
+        release.set()
+        if holder:
+            with contextlib.suppress(Exception):
+                os.killpg(os.getpgid(holder[0].pid), signal.SIGKILL)
         env.cleanup()
 
 
 # Child for the hard-exit race tests: it really os._exit()s right after the kill, like the watchdogs.
 _HARD_EXIT_RACE_CHILD = r"""
 import os, sys, threading
-from terminal_backends import environment as base
+from terminal_backends import environment_foreground as fg
 from terminal_backends.local import LocalEnvironment
 scenario, cmd = sys.argv[1], sys.argv[2]
 env = LocalEnvironment(cwd=os.getcwd())
@@ -228,9 +308,9 @@ if scenario == "spawn_before_publish":
     threading.Thread(target=env.execute, args=(cmd,), kwargs={"timeout": 600}, daemon=True).start()
     assert spawned.wait(20)
     threading.Timer(0.2, release.set).start()  # registration lands while the killer is in flight
-    base.kill_live_foreground_processes(now=True)
+    fg.kill_live_foreground_processes(now=True)
 else:  # launch_after_fence
-    base.kill_live_foreground_processes(now=True)
+    fg.kill_live_foreground_processes(now=True)
     t = threading.Thread(target=env.execute, args=(cmd,), kwargs={"timeout": 600}, daemon=True)
     t.start()
     t.join(3)
@@ -265,6 +345,7 @@ def test_hard_exit_kill_never_blocks_on_a_slow_remote_cancel(monkeypatch):
     """Modal/Daytona/Vercel cancel through a blocking SDK call; the hard-exit kill runs just before
     os._exit, so it must give those one short deadline instead of waiting them out."""
     from terminal_backends import environment as base
+    from terminal_backends import environment_foreground as fg
     from terminal_backends.environment_output import _ThreadedProcessHandle
 
     class _SdkEnv:  # the kill every SDK backend inherits: proc.kill() -> cancel_fn
@@ -273,8 +354,277 @@ def test_hard_exit_kill_never_blocks_on_a_slow_remote_cancel(monkeypatch):
 
     cancelled = threading.Event()
     handle = _ThreadedProcessHandle(lambda: ("", 0), cancel_fn=lambda: (cancelled.set(), time.sleep(8)))
-    monkeypatch.setitem(base._live_foreground, id(handle), (_SdkEnv(), handle))
+    monkeypatch.setitem(fg._live_foreground, id(handle), (_SdkEnv(), handle))
     t0 = time.monotonic()
-    base.kill_live_foreground_processes(now=True)
+    fg.kill_live_foreground_processes(now=True)
     elapsed = time.monotonic() - t0
     assert cancelled.is_set() and elapsed < 1.0, f"blocked {elapsed:.2f}s"
+
+
+def test_graceful_cleanup_signals_known_handles_before_waiting_on_stalled_spawn(monkeypatch):
+    """Already-known foreground handles must be signalled immediately even when another spawn is stalled."""
+    from terminal_backends import environment_foreground as fg
+
+    monkeypatch.setattr(fg, "_GRACEFUL_SPAWN_WAIT_S", 5.0)
+    known_killed = threading.Event()
+    stalled_entered = threading.Event()
+    release_stalled = threading.Event()
+
+    class _KnownEnv:
+        def _kill_process(self, _proc):
+            known_killed.set()
+
+    known_proc = object()
+    monkeypatch.setitem(fg._live_foreground, id(known_proc), (_KnownEnv(), known_proc))
+
+    def stalled_spawn():
+        epoch = fg._enter_foreground_spawn()
+        assert epoch is not None
+        stalled_entered.set()
+        release_stalled.wait(10.0)
+        fg._leave_foreground_spawn(_KnownEnv(), None, epoch)
+
+    spawn_thread = threading.Thread(target=stalled_spawn, daemon=True)
+    cleanup_thread = threading.Thread(target=fg.kill_live_foreground_processes, daemon=True)
+    try:
+        spawn_thread.start()
+        assert stalled_entered.wait(5.0)
+        cleanup_thread.start()
+        # Causal proof: known handle is signalled BEFORE release_stalled is ever set.
+        assert known_killed.wait(2.0), "known foreground handle was delayed by stalled spawn"
+    finally:
+        release_stalled.set()
+        spawn_thread.join(timeout=5.0)
+        cleanup_thread.join(timeout=5.0)
+
+
+@pytest.mark.platforms("linux")
+def test_graceful_cleanup_late_registration_after_timeout_self_kills(monkeypatch):
+    """A spawn that registers after graceful cleanup's wait budget expires must self-kill instead of escaping."""
+    from terminal_backends import environment_foreground as fg
+
+    monkeypatch.setattr(fg, "_GRACEFUL_SPAWN_WAIT_S", 0.05)
+    env = LocalEnvironment(cwd="/tmp")
+    spawned, release = threading.Event(), threading.Event()
+    holder: list = []
+    real_run_bash = LocalEnvironment._run_bash
+
+    def gated(self, command, **kw):
+        proc = real_run_bash(self, command, **kw)
+        if "sleep 3519" in command:
+            holder.append(proc)
+            spawned.set()
+            release.wait(10.0)
+        return proc
+
+    monkeypatch.setattr(LocalEnvironment, "_run_bash", gated)
+    result: dict = {}
+    t = threading.Thread(target=lambda: result.update(env.execute("sleep 3519", timeout=600)), daemon=True)
+    try:
+        t.start()
+        assert spawned.wait(20.0), "test setup: gated spawn never fired"
+        pgid = os.getpgid(holder[0].pid)
+
+        # Cleanup times out while the spawn is still blocked in _run_bash.
+        fg.kill_live_foreground_processes(now=False)
+        assert not release.is_set()
+
+        # Now let the spawn finish and register late; epoch ownership must kill it instead of leaking.
+        release.set()
+        assert _wait_for_pgid_exit(pgid, timeout=15.0), (
+            f"late-registered spawn escaped graceful cleanup:\n{_process_group_snapshot(pgid)}"
+        )
+        t.join(timeout=15.0)
+        assert not t.is_alive() and result.get("returncode") not in (None, 0), result
+        assert id(holder[0]) not in fg._live_foreground
+
+        # Graceful cleanup must not permanently fence subsequent commands.
+        after = env.execute("echo ok", timeout=30)
+        assert after.get("returncode") == 0 and "ok" in after.get("output", ""), after
+    finally:
+        release.set()
+        if holder:
+            with contextlib.suppress(Exception):
+                os.killpg(os.getpgid(holder[0].pid), signal.SIGKILL)
+        env.cleanup()
+
+
+def test_graceful_late_spawn_stays_visible_to_hard_shutdown_and_cleanup_is_bounded(monkeypatch):
+    """A late-registered handle stays in _live_foreground for concurrent hard shutdown, and
+    continuous new spawns arriving during draining cannot keep graceful cleanup looping past its deadline."""
+    from terminal_backends import environment_foreground as fg
+
+    monkeypatch.setattr(fg, "_GRACEFUL_SPAWN_WAIT_S", 0.05)
+    epoch = fg._enter_foreground_spawn()
+    assert epoch is not None
+    # Cleanup runs and times out while our spawn is in flight.
+    fg.kill_live_foreground_processes(now=False)
+    late_proc = object()
+    try:
+        mode = fg._leave_foreground_spawn(object(), late_proc, epoch)
+        assert mode == "graceful"
+        # Still visible in _live_foreground so a concurrent hard shutdown can force-kill it.
+        assert id(late_proc) in fg._live_foreground
+    finally:
+        fg._live_foreground.pop(id(late_proc), None)
+
+    # Deterministic churn: every kill registers the next handle synchronously while advancing a
+    # fake clock so the drain loop MUST observe live arrivals on every pass and stop at its deadline.
+    clock = [0.0]
+    monkeypatch.setattr(fg.time, "monotonic", lambda: clock[0])
+    killed_handles: list[object] = []
+    registered_handles: list[object] = []
+    max_cap = 20
+
+    class _ChurnEnv:
+        def _kill_process(self, proc):
+            killed_handles.append(proc)
+            clock[0] += 0.02
+            if len(killed_handles) < max_cap and fg._cleanup_waiters > 0:
+                ep = fg._enter_foreground_spawn()
+                assert ep is not None
+                nxt = object()
+                registered_handles.append(nxt)
+                fg._leave_foreground_spawn(self, nxt, ep)
+
+    seed = object()
+    registered_handles.append(seed)
+    monkeypatch.setitem(fg._live_foreground, id(seed), (_ChurnEnv(), seed))
+    try:
+        fg.kill_live_foreground_processes(now=False)
+        # Drain must process chained arrivals during the budget and exit once the deadline expires
+        # (an unbounded loop would run all the way to max_cap).
+        assert 2 <= len(killed_handles) < max_cap, f"killed {len(killed_handles)} handles"
+    finally:
+        for h in registered_handles:
+            fg._live_foreground.pop(id(h), None)
+
+
+def test_graceful_cleanup_self_kills_spawn_admitted_during_cleanup_and_guards_kill_errors(monkeypatch):
+    """A spawn admitted *during* graceful cleanup that registers after cleanup finishes must still
+    self-kill, and an error inside self-kill must not crash execute()."""
+    from terminal_backends import environment_foreground as fg
+
+    monkeypatch.setattr(fg, "_GRACEFUL_SPAWN_WAIT_S", 0.05)
+    cleanup_in_progress = threading.Event()
+    spawn_admitted = threading.Event()
+    admitted_epoch: list[int] = []
+
+    class _SlowEnv:
+        def _kill_process(self, _proc):
+            cleanup_in_progress.set()
+            spawn_admitted.wait(5.0)
+
+    seed = object()
+    monkeypatch.setitem(fg._live_foreground, id(seed), (_SlowEnv(), seed))
+
+    def _run_cleanup():
+        fg.kill_live_foreground_processes(now=False)
+
+    t = threading.Thread(target=_run_cleanup, daemon=True)
+    late_proc = object()
+    try:
+        t.start()
+        assert cleanup_in_progress.wait(5.0)
+        # Enter the spawn window *while* graceful cleanup is active.
+        ep = fg._enter_foreground_spawn()
+        assert ep is not None
+        admitted_epoch.append(ep)
+        spawn_admitted.set()
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+
+        # Registering after cleanup returned must still self-kill (epoch bumped on cleanup exit).
+        mode = fg._leave_foreground_spawn(_SlowEnv(), late_proc, admitted_epoch[0])
+        assert mode == "graceful"
+    finally:
+        spawn_admitted.set()
+        t.join(timeout=5.0)
+        fg._live_foreground.pop(id(late_proc), None)
+
+    # Guarded self-kill: _quiet_kill swallows errors instead of surfacing them as a command crash.
+    def _boom(_proc):
+        raise RuntimeError("kill failed")
+
+    fg._quiet_kill(_boom, object())
+
+
+@pytest.mark.platforms("linux")
+def test_graceful_cleanup_fans_out_sigterm_with_shared_grace_and_no_threads(monkeypatch, tmp_path):
+    """Multiple SIGTERM-ignoring commands must share one 1 s TERM grace window (not N seconds
+    sequentially) and succeed without spawning threads (RLIMIT_NPROC resilience)."""
+    from terminal_backends import environment_foreground as fg
+    from tests.waiting import wait_until
+
+    env = LocalEnvironment(cwd=str(tmp_path))
+    marker = 'trap "" TERM; sleep 3542'
+    threads = [
+        threading.Thread(target=lambda: env.execute(marker, timeout=600), daemon=True)
+        for _ in range(3)
+    ]
+    pgids: list[int] = []
+    try:
+        for t in threads:
+            t.start()
+
+        def all_registered():
+            with fg._live_foreground_cond:
+                procs = [p for _, p in fg._live_foreground.values() if marker in " ".join(map(str, p.args))]
+                return procs if len(procs) == 3 else []
+
+        procs = wait_until(all_registered, timeout=20.0, what="3 commands registering")
+        pgids = [os.getpgid(p.pid) for p in procs]
+
+        # Refuse thread creation from the cleanup thread to prove RLIMIT_NPROC exhaustion cannot
+        # prevent graceful cleanup from killing every command.
+        real_start = threading.Thread.start
+        cleanup_tid = threading.get_ident()
+
+        def _no_cleanup_threads(self):
+            if threading.get_ident() == cleanup_tid:
+                raise RuntimeError("can't start new thread")
+            return real_start(self)
+
+        monkeypatch.setattr(threading.Thread, "start", _no_cleanup_threads)
+        t0 = time.monotonic()
+        killed = fg.kill_live_foreground_processes(now=False)
+        elapsed = time.monotonic() - t0
+        assert killed >= 3
+        # 3 sequential 1s TERM waits would exceed 3.0s; fan-out shares one 1s grace (~1.05s).
+        assert elapsed < 2.5, f"graceful cleanup serialized TERM waits ({elapsed:.2f}s for 3 commands)"
+        for pgid in pgids:
+            assert _wait_for_pgid_exit(pgid, timeout=5.0), f"pgid {pgid} survived graceful cleanup"
+    finally:
+        for pgid in pgids:
+            with contextlib.suppress(OSError):
+                os.killpg(pgid, signal.SIGKILL)
+        for t in threads:
+            if t.is_alive():
+                t.join(timeout=15.0)
+        env.cleanup()
+
+
+def test_hard_exit_skips_blocking_remote_cancel_when_thread_start_fails(monkeypatch):
+    """If Thread.start() raises RuntimeError (e.g. RLIMIT_NPROC exhausted), now=True must never run
+    a blocking remote SDK cancel inline on the hard-exit caller, and must still kill local handles."""
+    from terminal_backends import environment_foreground as fg
+
+    remote_called = threading.Event()
+    local_killed: list[object] = []
+
+    class _RemoteEnv:
+        def _force_kill_process(self, _proc):
+            remote_called.set()
+
+    class _LocalEnv:
+        def _force_kill_process(self, proc):
+            local_killed.append(proc)
+
+    remote_proc = object()
+    local_proc = object.__new__(subprocess.Popen)
+    monkeypatch.setitem(fg._live_foreground, id(remote_proc), (_RemoteEnv(), remote_proc))
+    monkeypatch.setitem(fg._live_foreground, id(local_proc), (_LocalEnv(), local_proc))
+    monkeypatch.setattr(threading.Thread, "start", lambda self: (_ for _ in ()).throw(RuntimeError("no threads")))
+    fg.kill_live_foreground_processes(now=True)
+    assert not remote_called.is_set(), "blocking remote cancel ran inline on the hard-exit caller"
+    assert local_killed == [local_proc]

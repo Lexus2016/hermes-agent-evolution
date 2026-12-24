@@ -56,6 +56,20 @@ _OWNED_JOB_LOCK = threading.Lock()
 _LEDGER_LOCK = threading.Lock()
 
 
+# Process-local on purpose: an env var would make every child (a PTY chat, a tool shell) read as the backend.
+_serve_backend = False
+
+
+def mark_serve_backend() -> None:
+    """Record that this process is a ``hermes serve`` / ``hermes dashboard`` backend."""
+    global _serve_backend
+    _serve_backend = True
+
+
+def is_serve_backend() -> bool:
+    return _serve_backend
+
+
 def install_id(project_root: Optional[Path] = None) -> str:
     """Stable 12-hex identifier for THIS install (derived from its path)."""
     if project_root is None:
@@ -128,7 +142,7 @@ def _process_create_time(pid: Optional[int] = None) -> Optional[float]:
         import psutil
 
         return process_birth(psutil.Process(os.getpid() if pid is None else pid))
-    except Exception:  # health: allow BLE001 -- best-effort psutil probe: any failure returns None
+    except Exception:
         return None
 
 
@@ -223,7 +237,9 @@ def spawned_by_this_process(pid: int) -> bool:
 
     try:
         tag = parse_spawn_tag(psutil.Process(int(pid)).environ().get(SPAWN_ENV_VAR))
-    except (psutil.Error, OSError):
+    # SystemError: psutil's macOS C extension can fail sysctl(KERN_PROCARGS2) without raising
+    # its own AccessDenied, surfacing "proc_environ returned a result with an exception set".
+    except (psutil.Error, OSError, SystemError):
         return False
     if tag is None or tag.spawner_pid != os.getpid():
         return False
@@ -322,7 +338,7 @@ def _pid_alive_matches(
     """True/False when provable; ``None`` when psutil can't say."""
     try:
         import psutil
-    except Exception:  # health: allow BLE001 -- best-effort psutil probe: any failure returns None
+    except Exception:
         return None
     try:
         proc = psutil.Process(int(pid))
@@ -345,7 +361,7 @@ def _pid_alive_matches(
             os.name == "nt" or proc.status() != getattr(psutil, "STATUS_ZOMBIE", "zombie"))
     except psutil.NoSuchProcess:
         return False
-    except Exception:  # health: allow BLE001 -- best-effort psutil probe: any failure returns None
+    except Exception:
         return None
 
 
@@ -656,7 +672,7 @@ def reap_orphaned_backend_owner(
              and (e.get("create_time") is None or create_time is None
                   or abs(float(e["create_time"]) - float(create_time)) < 2.0)),
             None)
-    except Exception:  # health: allow BLE001 -- best-effort psutil probe: any failure returns None
+    except Exception:
         return None
     if entry is None:
         return None
