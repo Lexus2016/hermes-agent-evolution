@@ -1,0 +1,662 @@
+name: Cutover E2E
+
+# Throwaway acceptance run for the upstream-release-plus-layer cutover. Each leg is one scenario:
+# it builds a bare "origin" from the fork's main plus a candidate merge commit, installs a real
+# client from it and drives `hermes update --yes` while that client's gateway is running.
+on:
+  push:
+    branches: ['cutover-test/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cutover-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: clean-nohup, os: ubuntu-24.04, scenario: clean, supervisor: nohup}
+          - {name: clean-systemd-user, os: ubuntu-24.04, scenario: clean, supervisor: systemd}
+          - {name: clean-macos-launchd, os: macos-15, scenario: clean, supervisor: launchd}
+          - {name: v0215-channels, os: ubuntu-24.04, scenario: feishu, supervisor: nohup}
+          - {name: rollback, os: ubuntu-24.04, scenario: rollback, supervisor: nohup}
+    env:
+      SCENARIO: ${{ matrix.scenario }}
+      SUPERVISOR: ${{ matrix.supervisor }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Write harness
+        run: |
+          H="$RUNNER_TEMP/cutover/h"
+          mkdir -p "$H" "$RUNNER_TEMP/cutover/sample"
+
+          cat > "$RUNNER_TEMP/cutover/sample/mod.py" <<'EOF'
+          def hmig_sample_function():
+              return 1
+
+
+          class HmigSample:
+              pass
+
+
+          def caller():
+              return hmig_sample_function()
+          EOF
+
+          cat > "$H/to.py" <<'EOF'
+          """usage: to.py SECONDS cmd...  -- portable `timeout` (macOS has none)."""
+          import os
+          import signal
+          import subprocess
+          import sys
+
+          proc = subprocess.Popen(sys.argv[2:], start_new_session=False)
+          try:
+              sys.exit(proc.wait(timeout=int(sys.argv[1])))
+          except subprocess.TimeoutExpired:
+              print(f"TIMEOUT after {sys.argv[1]}s: {sys.argv[2:]}", flush=True)
+              proc.kill()
+              sys.exit(124)
+          EOF
+
+          cat > "$H/fake_llm.py" <<'EOF'
+          """OpenAI-compatible stub. A user message "CALL_READ <file>" or "CALL_REPO_MAP <dir>" yields that
+          tool call (only when the request carries tools); every request and tool result is logged."""
+          import itertools
+          import json
+          import re
+          import sys
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+          OUT = sys.argv[1]
+          SEQ = itertools.count(1)
+
+
+          def text(content):
+              if isinstance(content, list):
+                  return " ".join(p.get("text", "") for p in content if isinstance(p, dict))
+              return content or ""
+
+
+          def log(name, row):
+              with open(f"{OUT}/{name}", "a", encoding="utf-8") as fh:
+                  fh.write(json.dumps(row) + "\n")
+
+
+          class H(BaseHTTPRequestHandler):
+              def log_message(self, *a):
+                  pass
+
+              def send(self, body, ctype="application/json"):
+                  self.send_response(200)
+                  self.send_header("Content-Type", ctype)
+                  self.send_header("Content-Length", str(len(body)))
+                  self.end_headers()
+                  self.wfile.write(body)
+
+              def do_GET(self):
+                  self.send(json.dumps({"object": "list", "data": [{"id": "fake-model", "object": "model",
+                                                                    "context_length": 200000}]}).encode())
+
+              def do_POST(self):
+                  req = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+                  msgs = req.get("messages") or [{}]
+                  tools = [t.get("function", {}).get("name") for t in req.get("tools") or []]
+                  last = msgs[-1]
+                  call = None
+                  if last.get("role") == "tool":
+                      log("tool_results.jsonl", {"id": last.get("tool_call_id"), "content": text(last.get("content"))[:4000]})
+                  elif tools and last.get("role") == "user":
+                      m = re.search(r"CALL_(READ|REPO_MAP) (\S+)", text(last.get("content")))
+                      if m:
+                          name, key = ("read_file", "path") if m[1] == "READ" else ("repo_map", "path")
+                          call = {"id": f"call_{name}_{next(SEQ)}", "type": "function",
+                                  "function": {"name": name, "arguments": json.dumps({key: m[2]})}}
+                  log("requests.jsonl", {"tools": tools, "role": last.get("role"), "call": call and call["id"]})
+                  base = {"id": "x", "created": 1, "model": "fake-model"}
+                  usage = {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                  finish = "tool_calls" if call else "stop"
+                  msg = {"role": "assistant", "content": None if call else "HMIG-FAKE-REPLY"}
+                  if call:
+                      msg["tool_calls"] = [call]
+                  if not req.get("stream"):
+                      body = {**base, "object": "chat.completion", "usage": usage,
+                              "choices": [{"index": 0, "finish_reason": finish, "message": msg}]}
+                      return self.send(json.dumps(body).encode())
+                  delta = dict(msg)
+                  if call:
+                      delta["tool_calls"] = [{"index": 0, **call}]
+                  chunks = [
+                      {**base, "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": delta, "finish_reason": None}]},
+                      {**base, "object": "chat.completion.chunk", "usage": usage,
+                       "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]},
+                  ]
+                  body = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
+                  self.send(body.encode(), "text/event-stream")
+
+
+          ThreadingHTTPServer(("127.0.0.1", 8099), H).serve_forever()
+          EOF
+
+          cat > "$H/probe.py" <<'EOF'
+          """usage: probe.py OUT AUDIT_FILE AUDIT_LINES_BEFORE REQUESTS_BEFORE RESULTS_BEFORE  -> KEY=VALUE."""
+          import json
+          import os
+          import sys
+
+          out, audit = sys.argv[1], sys.argv[2]
+          a0, q0, r0 = map(int, sys.argv[3:6])
+
+
+          def rows(path, skip):
+              if not os.path.exists(path):
+                  return []
+              with open(path, encoding="utf-8", errors="replace") as fh:
+                  return fh.read().splitlines()[skip:]
+
+
+          reqs = [json.loads(x) for x in rows(f"{out}/requests.jsonl", q0)]
+          results = [json.loads(x) for x in rows(f"{out}/tool_results.jsonl", r0)]
+          offered = sorted({t for r in reqs for t in r["tools"]})
+          new_audit = rows(audit, a0)
+
+
+          def result(tool):
+              return " ".join(r["content"] for r in results if str(r["id"]).startswith(f"call_{tool}_"))
+
+
+          print(f"OFFERED_COUNT={len(offered)}")
+          print(f"REPO_MAP_OFFERED={'yes' if 'repo_map' in offered else 'no'}")
+          print(f"TOOL_BRIDGE={','.join(t for t in offered if t in ('tool_search', 'tool_call', 'tool_describe')) or 'none'}")
+          print(f"READ_OK={'yes' if 'hmig_sample_function' in result('read_file') else 'no'}")
+          print(f"REPO_MAP_OK={'yes' if 'HmigSample' in result('repo_map') and 'mod.py' in result('repo_map') else 'no'}")
+          print(f"AUDIT_READ={'yes' if any('read_file' in x for x in new_audit) else 'no'}")
+          print(f"AUDIT_REPO_MAP={'yes' if any('repo_map' in x for x in new_audit) else 'no'}")
+          print("REPO_MAP_RESULT=" + json.dumps(result("repo_map")[:300]))
+          EOF
+
+          cat > "$H/ro.py" <<'EOF'
+          """usage: ro.py sessions|schema|markers|integrity DB"""
+          import sqlite3
+          import sys
+
+          what, db = sys.argv[1], sys.argv[2]
+          con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+          if what == "sessions":
+              print("\n".join(r[0] for r in con.execute("select id from sessions order by id")))
+          elif what == "schema":
+              print(con.execute("select max(version) from schema_version").fetchone()[0])
+          elif what == "markers":
+              print(con.execute("select count(*) from messages where content like '%HMIG-MARKER-7f3a%'").fetchone()[0])
+          else:
+              print(con.execute("pragma quick_check").fetchone()[0])
+          EOF
+
+          cat > "$H/store.py" <<'EOF'
+          """usage: store.py SESSION_ID  -- write a session with the client's own store API."""
+          import os
+          import sys
+
+          sid = sys.argv[1]
+          sys.argv = [sys.argv[0]]
+          sys.path.insert(0, os.path.expanduser("~/.hermes/hermes-agent"))
+          import hermes_bootstrap  # noqa: E402,F401
+          from hermes_constants import get_hermes_home  # noqa: E402
+          from persistence.sqlite._registry import acquire  # noqa: E402
+          from persistence.sqlite.conversation._store import messages, sessions  # noqa: E402
+
+          holder = acquire(get_hermes_home() / "state.db")
+          sessions.create_session(holder, sid, "cli")
+          messages.append_message(holder, sid, "user", f"HMIG-MARKER-7f3a question in {sid}")
+          messages.append_message(holder, sid, "assistant", f"HMIG-MARKER-7f3a answer in {sid}")
+          EOF
+
+          cat > "$H/cron.py" <<'EOF'
+          """usage: cron.py list JOBS_JSON | cron.py diff BEFORE AFTER"""
+          import json
+          import sys
+
+
+          def load(path):
+              data = json.load(open(path, encoding="utf-8"))
+              return data.get("jobs", []) if isinstance(data, dict) else data
+
+
+          def view(job):
+              return (json.dumps(job.get("schedule"), sort_keys=True), job.get("enabled") is not False and job.get("state") != "paused")
+
+
+          if sys.argv[1] == "list":
+              for j in load(sys.argv[2]):
+                  print(j.get("name"), view(j)[1])
+              sys.exit(0)
+          before = {j.get("name"): view(j) for j in load(sys.argv[2])}
+          after = {j.get("name"): view(j) for j in load(sys.argv[3])}
+          bad = []
+          for name, (sched, on) in before.items():
+              if name not in after:
+                  bad.append(f"missing {name}")
+                  continue
+              if on and not after[name][1] and name != "evolution-upstream-sync":
+                  bad.append(f"disabled {name}")
+              if sched != after[name][0]:
+                  print(f"note: schedule of {name} changed {sched} -> {after[name][0]}")
+          print("added:", sorted(set(after) - set(before)))
+          print(f"before={len(before)} after={len(after)}")
+          print("problems:", bad)
+          sys.exit(1 if bad else 0)
+          EOF
+
+          cat > "$H/lib.sh" <<'EOF'
+          set +e +o pipefail
+          W="$RUNNER_TEMP/cutover"; H="$W/h"; HH="$HOME/.hermes"; CO="$HH/hermes-agent"
+          [ -f "$W/env.sh" ] && . "$W/env.sh"
+          # A real user's shell: no CI markers, nothing the runner adds.
+          cl() {
+            env -i HOME="$HOME" USER="$(id -un)" LOGNAME="$(id -un)" SHELL=/bin/bash LANG=en_US.UTF-8 TERM=dumb \
+              PATH="$HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/homebrew/bin" \
+              ${XDG_RUNTIME_DIR:+XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR"} \
+              ${DBUS_SESSION_BUS_ADDRESS:+DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"} "$@"
+          }
+          to() { python3 "$H/to.py" "$@"; }
+          ok() { echo "PASS|$1|${2:-}" >> "$W/results"; echo "PASS: $1 ${2:-}"; }
+          no() { echo "FAIL|$1|${2:-}" >> "$W/results"; echo "::error title=FAIL $1::${2:-}"; }
+          info() { echo "INFO|$1|${2:-}" >> "$W/results"; echo "INFO: $1 ${2:-}"; }
+          expect() { local name="$1" detail="$2"; shift 2; if "$@"; then ok "$name" "$detail"; else no "$name" "$detail"; fi; }
+          die() { no "$1" "${2:-}"; exit 1; }
+          store_py() { ls -d "$HH"/tools/python-*/bin/python3 | head -1; }
+          head_sha() { git -C "$CO" rev-parse HEAD; }
+          cfg_line() { grep -m1 -E "$1" "${2:-$HH/config.yaml}" | tr -d ' '; }
+          gw_pid() { python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["pid"])' "$HH/gateway.pid" 2>/dev/null; }
+          listener_pid() { lsof -nP -iTCP:8642 -sTCP:LISTEN -t 2>/dev/null | head -1; }
+          healthy() { curl -sf -m 2 http://127.0.0.1:8642/health >/dev/null; }
+          # wait_gateway OLD_PID SECONDS: a live gateway with another pid that owns the API port.
+          wait_gateway() {
+            local end=$((SECONDS + $2)) p
+            while [ $SECONDS -lt $end ]; do
+              p="$(gw_pid)"
+              if [ -n "$p" ] && [ "$p" != "$1" ] && kill -0 "$p" 2>/dev/null && healthy && [ "$(listener_pid)" = "$p" ]; then return 0; fi
+              sleep 2
+            done
+            return 1
+          }
+          audit_file="$HH/logs/audit-trail.jsonl"
+          count() { [ -f "$1" ] && wc -l < "$1" | tr -d ' ' || echo 0; }
+          api_turn() {  # api_turn SESSION_ID TEXT
+            python3 -c 'import json,sys;print(json.dumps({"model":"hermes-agent","messages":[{"role":"user","content":sys.argv[1]}]}))' "$2" > "$W/body.json"
+            curl -sS -m 240 http://127.0.0.1:8642/v1/chat/completions -H "Authorization: Bearer $API_KEY" \
+              -H "Content-Type: application/json" -H "X-Hermes-Session-Id: $1" --data @"$W/body.json" > "$W/turn.json"
+            grep -q HMIG-FAKE-REPLY "$W/turn.json" || { echo "turn $1 failed:"; head -c 1500 "$W/turn.json"; echo; return 1; }
+          }
+          probe() {  # probe LABEL: two tool turns through the running gateway, result in $W/probe-LABEL
+            local a q r
+            a="$(count "$audit_file")"; q="$(count "$W/requests.jsonl")"; r="$(count "$W/tool_results.jsonl")"
+            api_turn "probe-$1-read" "HMIG-MARKER-7f3a CALL_READ $W/sample/mod.py"; echo "TURN_READ=$?" > "$W/probe-$1"
+            api_turn "probe-$1-map" "CALL_REPO_MAP $W/sample"; echo "TURN_MAP=$?" >> "$W/probe-$1"
+            python3 "$H/probe.py" "$W" "$audit_file" "$a" "$q" "$r" >> "$W/probe-$1"
+            echo "--- probe $1"; cat "$W/probe-$1"
+          }
+          has() { grep -qx "$2" "$W/probe-$1"; }
+          start_gateway() {
+            case "$SUPERVISOR" in
+              nohup) cl nohup hermes gateway run > "$W/gateway.out" 2>&1 < /dev/null & ;;
+              *) cl hermes gateway start < /dev/null ;;
+            esac
+          }
+          stop_gateway() {
+            cl to 120 hermes gateway stop < /dev/null
+            local p; p="$(gw_pid)"; [ -n "$p" ] && kill "$p" 2>/dev/null
+            for _ in $(seq 30); do healthy || return 0; sleep 2; done
+          }
+          snapshot_state() {  # snapshot_state LABEL
+            python3 "$H/ro.py" sessions "$HH/state.db" > "$W/sessions.$1"
+            python3 "$H/ro.py" markers "$HH/state.db" > "$W/markers.$1"
+            cp "$HH/cron/jobs.json" "$W/jobs.$1.json" 2>/dev/null || echo '[]' > "$W/jobs.$1.json"
+          }
+          sessions_kept() {  # sessions_kept BEFORE AFTER
+            local missing; missing="$(comm -23 "$W/sessions.$1" "$W/sessions.$2")"
+            expect "sessions kept ($1 -> $2)" "$(wc -l < "$W/sessions.$1" | tr -d ' ') sessions; missing: ${missing:-none}" test -z "$missing"
+            expect "marker messages kept ($1 -> $2)" "$(cat "$W/markers.$1") -> $(cat "$W/markers.$2")" test "$(cat "$W/markers.$2")" -ge "$(cat "$W/markers.$1")"
+            expect "state.db integrity ($2)" "" test "$(python3 "$H/ro.py" integrity "$HH/state.db")" = ok
+          }
+          cron_kept() {
+            python3 "$H/cron.py" diff "$W/jobs.$1.json" "$W/jobs.$2.json" > "$W/cron.diff"
+            local rc=$?
+            cat "$W/cron.diff"
+            expect "cron jobs kept ($1 -> $2)" "$(grep -E '^(before|problems|added)' "$W/cron.diff" | tr '\n' ' ')" test "$rc" = 0
+          }
+          # run_update LABEL TARGET_SHA: unattended update with the gateway running.
+          run_update() {
+            local label="$1" target="$2" old rc start
+            old="$(gw_pid)"
+            git --git-dir="$W/origin.git" update-ref refs/heads/main "$target"
+            ( while :; do if healthy; then echo "$(date +%s) up"; else echo "$(date +%s) down"; fi; sleep 1; done ) > "$W/health.$label" &
+            local poller=$!
+            start=$SECONDS
+            cl python3 "$H/to.py" 1800 hermes update --yes < /dev/null > "$W/update-$label.log" 2>&1
+            rc=$?
+            expect "[$label] hermes update --yes exit 0" "rc=$rc in $((SECONDS - start))s" test "$rc" = 0
+            expect "[$label] checkout is at the target commit" "$(head_sha | cut -c1-11)" test "$(head_sha)" = "$target"
+            if wait_gateway "$old" 240; then
+              ok "[$label] new gateway running and serving" "pid $old -> $(gw_pid)"
+            else
+              no "[$label] new gateway running and serving" "old=$old now=$(gw_pid) listener=$(listener_pid)"
+            fi
+            sleep 5; kill $poller 2>/dev/null
+            info "[$label] longest API outage" "$(python3 -c 'import sys,itertools;r=[l.split() for l in open(sys.argv[1]) if l.strip()];best=0;i=0
+          while i<len(r):
+              if r[i][1]=="down":
+                  j=i
+                  while j<len(r) and r[j][1]=="down": j+=1
+                  best=max(best,int(r[min(j,len(r)-1)][0])-int(r[i][0]));i=j
+              else: i+=1
+          print(f"{best}s")' "$W/health.$label")"
+            expect "[$label] update verified the gateway on the new code" "$(grep -m1 -E 'default \(pid [0-9]+\)' "$W/update-$label.log" | tr -s ' ')" \
+              grep -qE "default \(pid $(gw_pid)\) @ ${target:0:8}" "$W/update-$label.log"
+          }
+          candidate() { git --git-dir="$W/origin.git" rev-parse "refs/keep/$1"; }
+          new_commit() {  # new_commit TREEISH PARENT MESSAGE
+            git --git-dir="$W/origin.git" commit-tree "$1" -p "$2" -m "$3"
+          }
+          layer_probe_checks() {  # layer_probe_checks LABEL
+            probe "$1"
+            expect "[$1] a turn through the gateway works" "read_file result returned to the model" has "$1" READ_OK=yes
+            expect "[$1] audit_trail records that turn (new entry)" "audit_trail loaded in the gateway" has "$1" AUDIT_READ=yes
+            expect "[$1] repo_map executes in the gateway" "$(grep REPO_MAP_RESULT "$W/probe-$1" | cut -c17-200)" has "$1" REPO_MAP_OK=yes
+            expect "[$1] repo_map is offered to the model by default (API platform)" "$(grep -E 'OFFERED_COUNT|TOOL_BRIDGE' "$W/probe-$1" | tr '\n' ' ')" has "$1" REPO_MAP_OFFERED=yes
+          }
+          EOF
+          echo "harness ready"
+
+      - name: Build bare origin and candidate
+        run: |
+          . "$RUNNER_TEMP/cutover/h/lib.sh"
+          export GIT_AUTHOR_NAME=hmig GIT_AUTHOR_EMAIL=hmig@example.invalid GIT_COMMITTER_NAME=hmig GIT_COMMITTER_EMAIL=hmig@example.invalid
+          git init -q --bare "$W/origin.git"
+          G="$W/origin.git"
+          to 900 git --git-dir="$G" fetch -q "https://github.com/$GITHUB_REPOSITORY.git" \
+            '+refs/heads/main:refs/heads/main' '+refs/heads/layer/v1.1.0:refs/keep/layer' '+refs/tags/*:refs/tags/*' || die "fetch fork"
+          git --git-dir="$G" symbolic-ref HEAD refs/heads/main
+          git --git-dir="$G" config uploadpack.allowFilter true
+          git --git-dir="$G" config uploadpack.allowAnySHA1InWant true
+          main=$(git --git-dir="$G" rev-parse refs/heads/main); layer=$(git --git-dir="$G" rev-parse refs/keep/layer)
+          cand=$(git --git-dir="$G" commit-tree 'refs/keep/layer^{tree}' -p "$main" -p "$layer" -m "candidate") || die "commit-tree"
+          git --git-dir="$G" update-ref refs/keep/old-main "$main"
+          git --git-dir="$G" update-ref refs/keep/candidate "$cand"
+          info "commits" "main=${main:0:11} layer=${layer:0:11} candidate=${cand:0:11}"
+          expect "origin has no v1.* tag (like the real fork)" "$(git --git-dir="$G" tag -l | tr '\n' ' ')" test -z "$(git --git-dir="$G" tag -l 'v1.*')"
+          true
+
+      - name: Install the current fork
+        if: matrix.scenario != 'feishu'
+        run: |
+          . "$RUNNER_TEMP/cutover/h/lib.sh"
+          git --git-dir="$W/origin.git" show refs/heads/main:scripts/install.sh > "$W/install-fork.sh"
+          cl env HERMES_REPO_URL="file://$W/origin.git" python3 "$H/to.py" 1800 bash "$W/install-fork.sh" --skip-setup < /dev/null > "$W/install.log" 2>&1
+          rc=$?
+          [ $rc = 0 ] || die "install current fork" "rc=$rc"
+          ok "install current fork with scripts/install.sh" "$(cl hermes --version 2>/dev/null | head -1)"
+          true
+
+      - name: Install a v0.21.5 client (channels in core)
+        if: matrix.scenario == 'feishu'
+        run: |
+          . "$RUNNER_TEMP/cutover/h/lib.sh"
+          git --git-dir="$W/origin.git" update-ref refs/heads/main "$(git --git-dir="$W/origin.git" rev-parse 'v2026.9.24^{commit}')"
+          cat > "$W/install-old.sh" <<'EOF'
+          # pre-PM client in the installer layout (~/.hermes/hermes-agent + venv/). The v2026.9.24
+          # install.sh hardcodes its clone URL, so the same layout is built by hand.
+          set -ex
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          mkdir -p "$HOME/.hermes" "$HOME/.local/bin"
+          git clone -q --filter=blob:none "$1" "$HOME/.hermes/hermes-agent"
+          cd "$HOME/.hermes/hermes-agent"
+          "$HOME/.local/bin/uv" venv -q --python 3.11 venv
+          VIRTUAL_ENV="$PWD/venv" "$HOME/.local/bin/uv" pip install -q -e ".[feishu,dingtalk,wecom,mcp,messaging]"
+          ln -sf "$PWD/venv/bin/hermes" "$HOME/.local/bin/hermes"
+          cp cli-config.yaml.example "$HOME/.hermes/config.yaml"
+          EOF
+          cl python3 "$H/to.py" 1200 bash "$W/install-old.sh" "file://$W/origin.git" > "$W/install.log" 2>&1
+          rc=$?
+          [ $rc = 0 ] || die "install v0.21.5 client" "rc=$rc"
+          ok "install v0.21.5 client" "$(cl hermes --version 2>/dev/null | head -1)"
+          expect "old config is stamped below 55" "$(cfg_line '^_config_version')" test "$(cfg_line '^_config_version')" = "_config_version:46"
+          true
+
+      - name: Seed state and start the gateway
+        run: |
+          . "$RUNNER_TEMP/cutover/h/lib.sh"
+          API_KEY="$(openssl rand -hex 24)"
+          echo "::add-mask::$API_KEY"
+          echo "export API_KEY=$API_KEY" >> "$W/env.sh"
+          echo "API_SERVER_KEY=$API_KEY" >> "$HH/.env"
+          if [ "$SCENARIO" = feishu ]; then
+            cat >> "$HH/.env" <<'EOF'
+          FEISHU_APP_ID=cli_hmigdummyapp
+          FEISHU_APP_SECRET=hmigdummysecret
+          DINGTALK_CLIENT_ID=hmigdingdummy
+          DINGTALK_CLIENT_SECRET=hmigdingsecret
+          WECOM_BOT_ID=hmigwecombot
+          WECOM_SECRET=hmigwecomsecret
+          EOF
+            for p in feishu dingtalk wecom; do cl hermes config set "platforms.$p.enabled" true < /dev/null; done
+          fi
+          nohup python3 "$H/fake_llm.py" "$W" > "$W/fake.log" 2>&1 < /dev/null &
+          for kv in "model.provider custom" "model.base_url http://127.0.0.1:8099/v1" "model.default fake-model" "model.api_key dummy" "agent.max_turns 77"; do
+            cl hermes config set $kv < /dev/null || die "config set $kv"
+          done
+          if [ "$SCENARIO" != feishu ]; then
+            cl "$(store_py)" -I "$H/store.py" hmig-pre-1 || die "seed session"
+            cl "$(store_py)" -I "$H/store.py" hmig-pre-2 || die "seed session"
+            cl hermes cron create "0 3 * * *" "hmig cron prompt" --name hmig-user-job < /dev/null || die "cron create"
+            cd "$CO" && cl "$(store_py)" -I -c "import sys,os; sys.path.insert(0,os.getcwd()); sys.argv=['scripts/register_evolution_cron.py']; import hermes_bootstrap, runpy; runpy.run_path('scripts/register_evolution_cron.py', run_name='__main__')" < /dev/null > "$W/register.log" 2>&1
+            echo "register rc=$?"; tail -5 "$W/register.log"
+            python3 "$H/cron.py" list "$HH/cron/jobs.json" | grep -q '^evolution-upstream-sync ' \
+              || cl hermes cron create "0 4 * * *" "old upstream sync" --name evolution-upstream-sync < /dev/null
+          fi
+
+          if [ "$SUPERVISOR" = systemd ]; then
+            sudo loginctl enable-linger "$(id -un)"
+            sleep 5
+            export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+            export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+            echo "export XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS" >> "$W/env.sh"
+          fi
+          case "$SUPERVISOR" in
+            nohup) start_gateway ;;
+            *) cl python3 "$H/to.py" 300 hermes gateway install --start-now --start-on-login < /dev/null 2>&1 | tail -15 ;;
+          esac
+          wait_gateway "" 240 || die "old gateway is up before the update" "pid=$(gw_pid) listener=$(listener_pid)"
+          case "$SUPERVISOR" in
+            systemd) expect "gateway runs as a systemd user service" "" test "$(cl systemctl --user show hermes-gateway -p MainPID --value)" = "$(gw_pid)" ;;
+            launchd) expect "gateway runs under launchd" "" sh -c "launchctl list | awk '\$1==\"$(gw_pid)\"' | grep -qi hermes" ;;
+          esac
+          ok "old gateway is up before the update" "pid $(gw_pid)"
+
+          if [ "$SCENARIO" = feishu ]; then
+            api_turn hmig-old-turn "HMIG-MARKER-7f3a hello from the old client" || die "turn on the old client"
+            for _ in $(seq 45); do grep -q 'feishu connected' "$HH/logs/gateway.log" && break; sleep 2; done
+            for p in feishu dingtalk; do
+              expect "baseline: old gateway loads $p from core" "" grep -qE "(✓ $p connected|Connecting to $p)" "$HH/logs/gateway.log"
+            done
+            expect "baseline: old gateway tries wecom" "" grep -q "Connecting to wecom" "$HH/logs/gateway.log"
+          else
+            probe baseline
+            expect "baseline: probe works on the old code" "read_file and core repo_map" has baseline REPO_MAP_OK=yes
+          fi
+          snapshot_state pre
+          echo "config before: $(cfg_line '^_config_version') schema=$(python3 "$H/ro.py" schema "$HH/state.db")"
+          cfg_line '^_config_version' > "$W/cfg.pre"; python3 "$H/ro.py" schema "$HH/state.db" > "$W/schema.pre"
+          echo "jobs:"; python3 "$H/cron.py" list "$W/jobs.pre.json"
+          true
+
+      - name: Update to the candidate and assert
+        run: |
+          . "$RUNNER_TEMP/cutover/h/lib.sh"
+          cand="$(candidate candidate)"
+          run_update cutover "$cand"
+          snapshot_state post
+          sessions_kept pre post
+          cron_kept pre post
+          expect "no evolution-layer step failed" "$(grep -m3 '⚠ Evolution layer' "$W/update-cutover.log" | tr -s ' ')" sh -c "! grep -q '⚠ Evolution layer' '$W/update-cutover.log'"
+          v="$(cl hermes --version 2>/dev/null | head -1)"
+          expect "version reports the upstream release floor" "$v" sh -c "echo '$v' | grep -q 'v1\.1\.0'"
+          expect "the layer step ran during the update" "" grep -q "Applying the evolution layer" "$W/update-cutover.log"
+          expect "config value kept" "$(cfg_line 'max_turns:')" test "$(cfg_line 'max_turns:')" = "max_turns:77"
+
+          # pre-layer-backup: the copy must be the pre-update state, not a migrated one.
+          id="$(grep -m1 -oE 'Pre-update snapshot: [^ ]+' "$W/update-cutover.log" | awk '{print $3}')"
+          b="$HH/pre-layer-backup/$id"
+          echo "snapshot id=$id"; ls -la "$HH/pre-layer-backup" "$b" 2>&1
+          expect "pre-layer-backup holds the update's pre-update snapshot" "$id" test -f "$b/state.db" -a -f "$b/config.yaml"
+          expect "pre-layer-backup has the pre-migration config" "$(cfg_line '^_config_version' "$b/config.yaml") (before: $(cat "$W/cfg.pre"))" test "$(cfg_line '^_config_version' "$b/config.yaml")" = "$(cat "$W/cfg.pre")"
+          expect "pre-layer-backup has the pre-migration schema" "$(python3 "$H/ro.py" schema "$b/state.db" 2>&1) (before: $(cat "$W/schema.pre"))" test "$(python3 "$H/ro.py" schema "$b/state.db")" = "$(cat "$W/schema.pre")"
+          echo "$id" > "$W/backup.id"
+          shasum -a 256 "$b/state.db" | cut -d' ' -f1 > "$W/backup.sha"
+
+          if [ "$SCENARIO" = feishu ]; then
+            # No restart by us: wait for the gateway the update started to pick the channels up.
+            since_start() { awk '/Starting Hermes Gateway/{buf=""} {buf=buf $0 "\n"} END{printf "%s", buf}' "$HH/logs/gateway.log"; }
+            for _ in $(seq 90); do since_start | grep -q "Connecting to feishu" && break; sleep 2; done
+            cl hermes plugins list < /dev/null > "$W/plugins.txt" 2>&1
+            for p in feishu dingtalk wecom; do
+              expect "$p plugin installed and enabled after the update" "$(grep -E "│ $p " "$W/plugins.txt" | tr -s ' ' | cut -c1-60)" sh -c "test -d '$HH/plugins/$p' && grep -E '│ $p ' '$W/plugins.txt' | grep -vq 'not enabled'"
+            done
+            for p in feishu dingtalk wecom; do
+              expect "gateway loads $p after the update without a manual restart" "" sh -c "awk '/Starting Hermes Gateway/{buf=\"\"} {buf=buf \$0 \"\\n\"} END{printf \"%s\", buf}' '$HH/logs/gateway.log' | grep -q 'Connecting to $p'"
+            done
+            info "feishu connection after update (dummy credentials)" "$(since_start | grep -m1 -oE '(✓|✗) feishu[^|]*' || echo none)"
+            if ! since_start | grep -q "Connecting to feishu"; then
+              old="$(gw_pid)"; stop_gateway; start_gateway; wait_gateway "$old" 180; sleep 60
+              info "feishu after one manual restart" "$(since_start | grep -m1 -oE '(Connecting to feishu|✓ feishu connected)' || echo 'still absent')"
+            fi
+            grep -E "feishu|Feishu" "$W/update-cutover.log" | head -8
+          else
+            layer_probe_checks cutover
+            expect "gateway pid unchanged during the probe (no hidden restart)" "$(gw_pid)" grep -qE "default \(pid $(gw_pid)\)" "$W/update-cutover.log"
+            expect "existing audit log still verifies" "$(cl hermes audit verify < /dev/null 2>&1 | tail -1 | cut -c1-150)" cl hermes audit verify
+            echo "--- plugin lines in gateway/agent logs"; grep -hE "repo_map|audit_trail" "$HH/logs/agent.log" "$HH/logs/gateway.log" | tail -8 | cut -c1-240
+          fi
+          true
+
+      - name: Second update keeps the pre-layer backup
+        if: matrix.scenario == 'clean'
+        run: |
+          . "$RUNNER_TEMP/cutover/h/lib.sh"
+          export GIT_AUTHOR_NAME=hmig GIT_AUTHOR_EMAIL=hmig@example.invalid GIT_COMMITTER_NAME=hmig GIT_COMMITTER_EMAIL=hmig@example.invalid
+          export GIT_INDEX_FILE="$W/idx" GIT_DIR="$W/origin.git"
+          git read-tree refs/keep/candidate
+          oid=$(echo forward | git hash-object -w --stdin)
+          git update-index --add --cacheinfo "100644,$oid,HMIG_forward.txt"
+          next=$(git commit-tree "$(git write-tree)" -p refs/keep/candidate -m "forward")
+          unset GIT_INDEX_FILE GIT_DIR
+          run_update second "$next"
+          id="$(cat "$W/backup.id")"
+          echo "state-snapshots:"; ls "$HH/state-snapshots"; echo "pre-layer-backup:"; ls "$HH/pre-layer-backup"
+          expect "pre-layer-backup unchanged after the next update" "$(ls "$HH/pre-layer-backup" | tr '\n' ' ')" test "$(ls "$HH/pre-layer-backup" | tr '\n' ' ')" = "$id "
+          expect "pre-layer-backup state.db untouched" "" test "$(shasum -a 256 "$HH/pre-layer-backup/$id/state.db" | cut -d' ' -f1)" = "$(cat "$W/backup.sha")"
+          info "state-snapshots after the second update" "$(ls "$HH/state-snapshots" | tr '\n' ' ')"
+          layer_probe_checks second
+          true
+
+      - name: Roll back with a forward commit carrying the old tree
+        if: matrix.scenario == 'rollback'
+        run: |
+          . "$RUNNER_TEMP/cutover/h/lib.sh"
+          export GIT_AUTHOR_NAME=hmig GIT_AUTHOR_EMAIL=hmig@example.invalid GIT_COMMITTER_NAME=hmig GIT_COMMITTER_EMAIL=hmig@example.invalid
+          # Real use on the new code first: a resumed pre-update session and a session born after it.
+          api_turn hmig-pre-1 "HMIG-MARKER-7f3a resume on new code" || no "resume a pre-update session on the new code"
+          cl "$(store_py)" -I "$H/store.py" hmig-post-migration || die "seed post-migration session"
+          info "state before rollback" "config $(cfg_line '^_config_version') schema $(python3 "$H/ro.py" schema "$HH/state.db")"
+          snapshot_state mig
+          rb=$(new_commit 'refs/keep/old-main^{tree}' "$(candidate candidate)" "rollback: old tree")
+          run_update rollback "$rb"
+          snapshot_state rb
+          sessions_kept mig rb
+          cron_kept mig rb
+          expect "turn on the rolled-back code" "" api_turn hmig-after-rollback "HMIG-MARKER-7f3a after rollback"
+          expect "resume a pre-update session on the rolled-back code" "" api_turn hmig-pre-1 "HMIG-MARKER-7f3a again"
+          info "version after rollback" "$(cl hermes --version 2>/dev/null | head -1)"
+          id="$(cat "$W/backup.id")"
+          expect "pre-layer-backup survives the rollback update" "$id" test -f "$HH/pre-layer-backup/$id/state.db"
+
+          # Recovery drill: /backup snapshot restore only reads state-snapshots, so the copy goes back there.
+          stop_gateway
+          cp -R "$HH/pre-layer-backup/$id" "$HH/state-snapshots/$id"
+          cl "$(store_py)" -I -c "import sys,os; sys.path.insert(0,os.path.expanduser('~/.hermes/hermes-agent')); sys.argv=['x']; import hermes_bootstrap; from hermes_cli.backup import restore_quick_snapshot as r; sys.exit(0 if r('$id') else 1)" > "$W/restore.log" 2>&1
+          rc=$?
+          expect "restore_quick_snapshot from the pre-layer copy" "$(tail -2 "$W/restore.log" | tr '\n' ' ' | cut -c1-200)" test "$rc" = 0
+          expect "restored config is pre-migration" "$(cfg_line '^_config_version')" test "$(cfg_line '^_config_version')" = "$(cat "$W/cfg.pre")"
+          expect "restored schema is pre-migration" "$(python3 "$H/ro.py" schema "$HH/state.db")" test "$(python3 "$H/ro.py" schema "$HH/state.db")" = "$(cat "$W/schema.pre")"
+          start_gateway; wait_gateway "" 240
+          expect "old code serves a turn on the restored state" "" api_turn hmig-after-restore "HMIG-MARKER-7f3a after restore"
+          true
+
+      - name: Roll back the migrated channel client (informational)
+        if: matrix.scenario == 'feishu'
+        run: |
+          . "$RUNNER_TEMP/cutover/h/lib.sh"
+          export GIT_AUTHOR_NAME=hmig GIT_AUTHOR_EMAIL=hmig@example.invalid GIT_COMMITTER_NAME=hmig GIT_COMMITTER_EMAIL=hmig@example.invalid
+          rb=$(new_commit 'refs/keep/old-main^{tree}' "$(candidate candidate)" "rollback: old tree")
+          old="$(gw_pid)"
+          git --git-dir="$W/origin.git" update-ref refs/heads/main "$rb"
+          cl python3 "$H/to.py" 1800 hermes update --yes < /dev/null > "$W/update-rollback.log" 2>&1
+          info "[channels rollback] update exit code" "$?"
+          wait_gateway "$old" 240; sleep 60
+          since_start() { awk '/Starting Hermes Gateway/{buf=""} {buf=buf $0 "\n"} END{printf "%s", buf}' "$HH/logs/gateway.log"; }
+          for p in feishu dingtalk wecom; do
+            if since_start | grep -q "Connecting to $p"; then info "[channels rollback] $p" "still loads"; else info "[channels rollback] $p" "LOST after rollback"; fi
+          done
+          grep -E "Left plugin|requires hermes" "$W/update-rollback.log" | head -5
+          true
+
+      - name: Verdict
+        if: always()
+        run: |
+          W="$RUNNER_TEMP/cutover"
+          {
+            echo "## ${{ matrix.name }}"
+            echo "| status | check | detail |"; echo "|---|---|---|"
+            awk -F'|' '{d=$3; for(i=4;i<=NF;i++) d=d "/" $i; printf "| %s | %s | %s |\n",$1,$2,d}' "$W/results"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "=== VERDICT ${{ matrix.name }}"; cat "$W/results"
+          ! grep -q '^FAIL' "$W/results"
+
+      - name: Decisive logs
+        if: failure()
+        run: |
+          W="$RUNNER_TEMP/cutover"; HH="$HOME/.hermes"
+          quiet() { grep -vE 'MiB|KiB|^\s*$|kB │' "$1" | cut -c1-260; }
+          for f in "$W"/install.log; do echo "::group::install.log tail"; quiet "$f" | tail -60; echo "::endgroup::"; done
+          for f in "$W"/update-*.log; do [ -f "$f" ] && { echo "::group::$(basename "$f")"; quiet "$f" | tail -90; echo "::endgroup::"; }; done
+          for f in gateway.log agent.log errors.log; do
+            echo "::group::$f"; tail -80 "$HH/logs/$f" 2>/dev/null | cut -c1-260; echo "::endgroup::"
+          done
+          echo "::group::processes and ports"; ps ax -o pid,ppid,etime,command | grep -E "hermes|gateway" | grep -v grep | cut -c1-200; lsof -nP -iTCP:8642 2>/dev/null; echo "::endgroup::"
+          echo "::group::fake llm requests"; tail -12 "$W/requests.jsonl" 2>/dev/null | cut -c1-400; echo; tail -5 "$W/tool_results.jsonl" 2>/dev/null | cut -c1-400; echo "::endgroup::"
+
+      - name: Collect logs
+        if: always()
+        run: |
+          W="$RUNNER_TEMP/cutover"; mkdir -p "$W/out"
+          cp "$W"/*.log "$W"/results "$W"/requests.jsonl "$W"/tool_results.jsonl "$W"/probe-* "$W/out/" 2>/dev/null
+          cp "$HOME/.hermes/logs/gateway.log" "$HOME/.hermes/logs/errors.log" "$W/out/" 2>/dev/null
+          true
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: cutover-${{ matrix.name }}
+          path: ${{ runner.temp }}/cutover/out
+          retention-days: 7
