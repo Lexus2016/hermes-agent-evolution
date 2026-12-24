@@ -32,7 +32,7 @@ if os.name == "posix":
 PROJECT_ROOT = Path(_startup_fast.project_root_str())
 
 from gateway.config import coerce_systemd_watchdog_seconds, load_gateway_config
-from gateway.status import terminate_pid
+from gateway.status import get_process_start_time, terminate_pid
 from agent.deadline import poll_until
 from utils.env import env_var_enabled
 from gateway.restart import (
@@ -77,6 +77,7 @@ from hermes_cli.gateway_bundled_env import systemd_env_line as _systemd_env_line
 from hermes_cli.gateway_ld_library_path import durable_ld_library_path
 from hermes_cli.gateway_systemd_unit_text import SystemIdentity, UnitText, account_identity, account_ids, render_systemd_unit, resolved_unit_account, unit_service_user, unknown_group
 from hermes_cli.gateway_restart_watcher import watcher_source
+from hermes_cli.stalled_drain import stalled_drain_watch
 logger = logging.getLogger(__name__)
 
 # Shared ``subprocess.run`` kwargs for text-mode probes (stdout/stderr captured, decode-tolerant).
@@ -275,21 +276,20 @@ def _request_gateway_self_restart(pid: int) -> bool:
 def _graceful_restart_via_sigusr1(pid: int, drain_timeout: float, *, on_progress=None) -> bool:
     """SIGUSR1 (drain-aware restart) a gateway PID and wait for exit; False if unsent or it outlived the timeout.
 
-    gateway/run.py maps SIGUSR1 to ``request_restart(via_service=True)``: refuse new turns, drain,
-    ``stop()``, exit; the supervisor relaunches. ``drain_timeout`` must cover after-turn wait + the full stop
-    envelope — pass ``resolve_restart_exit_wait_budget(...)``. ``on_progress`` (zero-arg) runs on every poll so
-    a long wait can report what the gateway is still holding for (``update_cmd_drain_report``).
+    gateway/run.py maps SIGUSR1 to ``request_restart(via_service=True)`` (drain, exit, supervisor relaunch).
+    ``drain_timeout`` covers the after-turn wait + stop: pass ``resolve_restart_exit_wait_budget(...)``. ``on_progress``
+    runs on every poll (``update_cmd_drain_report``). Stuck draining with nothing in flight: ``stalled_drain`` kills.
     """
     if not hasattr(signal, "SIGUSR1") or pid <= 0:
         return False
+    watch = stalled_drain_watch(pid, born=get_process_start_time(pid), then=on_progress)  # identity signalled
     try:
         os.kill(pid, signal.SIGUSR1)  # windows-footgun: ok — POSIX signal, guarded by hasattr(signal, 'SIGUSR1') above
     except ProcessLookupError:
         return True
     except (PermissionError, OSError):
         return False
-
-    return _wait_for_pid_exit(pid, max(drain_timeout, 1.0), on_progress=on_progress)
+    return _wait_for_pid_exit(pid, max(drain_timeout, 1.0), on_progress=watch)
 
 
 def _wait_for_pid_exit(pid: int, timeout: float, *, on_progress=None) -> bool:
