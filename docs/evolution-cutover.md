@@ -26,7 +26,7 @@ previous `main` commit; rollback needs it.
   - copies the pre-update state snapshot of each profile to `pre-layer-backup/` (once);
   - installs and registers Turbo-Quant Memory (opt out: `HERMES_NO_TQMEMORY=1`, or
     `memory.tqmemory_autoinstall: false` in `config.yaml`);
-  - adds the `evolution-cron-autopause` job to every profile that has a cron job;
+  - adds the `hermes-cron-autopause` job to every profile that has a cron job;
   - reconciles Evolution cron jobs in profiles that already have `evolution-*` jobs, and pauses the
     removed `evolution-upstream-sync` job.
 - Jobs that need GitHub push access are not registered without an authenticated `gh`.

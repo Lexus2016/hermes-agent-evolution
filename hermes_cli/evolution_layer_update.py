@@ -31,7 +31,9 @@ LAYER_SCHEMA_VERSION = 35
 OBSOLETE_JOBS = frozenset({"evolution-upstream-sync"})
 _OBSOLETE_REASON = "evolution: the upstream-sync stage no longer exists"
 #: Guards every cron job of a profile, so it is no sign that the profile runs the pipeline.
-AUTOPAUSE_JOB = "evolution-cron-autopause"
+#: Not ``evolution-*``: the old fork takes any such job as opting into the pipeline, so a rollback
+#: would switch eleven jobs on in profiles that never ran it.
+AUTOPAUSE_JOB = "hermes-cron-autopause"
 _AUTOPAUSE_DEFINITION = "cron-autopause.yaml"
 #: Written once the home has had the job, so a removal is never undone.
 AUTOPAUSE_MARKER = ".evolution_layer_autopause"
