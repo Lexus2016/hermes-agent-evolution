@@ -597,6 +597,8 @@ jobs:
           git update-index --add --cacheinfo "100644,$oid,HMIG_forward.txt"
           next=$(git commit-tree "$(git write-tree)" -p refs/keep/candidate -m "forward")
           unset GIT_INDEX_FILE GIT_DIR
+          # The layer says "the next update tries again": give that retry a snapshot and see what it keeps.
+          if [ "$BACKUP" = false ]; then cl hermes config set updates.pre_update_backup quick < /dev/null; fi
           run_update second "$next"
           id="$(cat "$W/backup.id")"
           echo "state-snapshots:"; ls "$HH/state-snapshots"; echo "pre-layer-backup:"; ls "$HH/pre-layer-backup"
@@ -604,7 +606,15 @@ jobs:
             expect "pre-layer-backup unchanged after the next update" "$(ls "$HH/pre-layer-backup" | tr '\n' ' ')" test "$(ls "$HH/pre-layer-backup" | tr '\n' ' ')" = "$id "
             expect "pre-layer-backup state.db untouched" "" test "$(shasum -a 256 "$HH/pre-layer-backup/$id/state.db" | cut -d' ' -f1)" = "$(cat "$W/backup.sha")"
           else
-            info "pre-layer-backup after the second update" "$(ls "$HH/pre-layer-backup" 2>&1 | tr '\n' ' ')"
+            kept="$(ls "$HH/pre-layer-backup" 2>/dev/null | head -1)"
+            if [ -n "$kept" ]; then
+              b="$HH/pre-layer-backup/$kept"
+              got="$(cfg_line '^_config_version' "$b/config.yaml") schema=$(python3 "$H/ro.py" schema "$b/state.db")"
+              expect "the copy a retry keeps is still pre-migration" "kept $kept: $got (before: $(cat "$W/cfg.pre") schema=$(cat "$W/schema.pre"))" \
+                test "$got" = "$(cat "$W/cfg.pre") schema=$(cat "$W/schema.pre")"
+            else
+              info "pre-layer-backup after the retry" "none"
+            fi
           fi
           info "state-snapshots after the second update" "$(ls "$HH/state-snapshots" | tr '\n' ' ')"
           layer_probe_checks second
