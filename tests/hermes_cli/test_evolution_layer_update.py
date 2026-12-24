@@ -346,3 +346,12 @@ def test_registrar_does_not_fall_back_when_the_selection_is_broken(tmp_path, mon
     monkeypatch.setattr("pm.environments.selected_venv", broken)
 
     assert _registrar()._find_venv_python(tmp_path) is None
+
+
+def test_autopause_job_name_does_not_opt_an_older_checkout_into_the_pipeline():
+    """The old fork treats every ``evolution-*`` job as consent; after a rollback that must not fire."""
+    from hermes_cli.evolution_layer_update import AUTOPAUSE_JOB
+
+    assert not AUTOPAUSE_JOB.startswith("evolution-")
+    definition = Path(__file__).resolve().parents[2] / "cron" / "evolution" / "cron-autopause.yaml"
+    assert f"name: {AUTOPAUSE_JOB}\n" in definition.read_text(encoding="utf-8")

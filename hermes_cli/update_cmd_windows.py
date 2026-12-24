@@ -77,7 +77,9 @@ def _wait_for_windows_update_gateway_exit(pids: list[int], *, timeout: float) ->
     """Wait for the given gateway PIDs to exit, returning survivors."""
     if not pids:
         return set()
-    from gateway.status import _pid_exists
+    from gateway.status import _pid_exists, get_process_start_time
+    from hermes_cli.stalled_drain import stalled_drain_watch
+    watches = [stalled_drain_watch(pid, born=get_process_start_time(pid)) for pid in pids]
 
     def _alive(pid: int) -> bool:
         try:
@@ -89,6 +91,8 @@ def _wait_for_windows_update_gateway_exit(pids: list[int], *, timeout: float) ->
 
     def _all_gone() -> bool:
         nonlocal remaining
+        for watch in watches:
+            watch()
         remaining = {pid for pid in remaining if _alive(pid)}
         return not remaining
 
