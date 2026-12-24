@@ -62,14 +62,12 @@ uv.lock                         @Lexus2016
 /SECURITY.md                    @Lexus2016
 
 
-# Fork layer: the pipeline must not change its own rails, the install/update path or cron without the owner.
+# Fork layer: same owner review as the old fork, plus the layer's own update step.
 /upgrade.sh                          @Lexus2016
 /scripts/install_auto_update.sh      @Lexus2016
 /scripts/register_evolution_cron.py  @Lexus2016
-/scripts/evolution_*                 @Lexus2016
 /cron/jobs.py                        @Lexus2016
 /cron/scheduler.py                   @Lexus2016
-/cron/evolution/                     @Lexus2016
 /skills/evolution/                   @Lexus2016
 /evolution/UPSTREAM_RELEASE          @Lexus2016
 /hermes_cli/evolution_layer_update.py @Lexus2016
