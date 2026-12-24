@@ -19,18 +19,26 @@ def _gate_reported(names):
     return any(_GATE_NAME.fullmatch(name) for name in names)
 
 
+# GitHub check names are "<caller job name in ci.yaml> / <called job name>". They are constants here
+# on purpose (a PR must not redefine its own gate by editing YAML);
+# tests/scripts/test_evolution_ci_names.py fails when they drift from .github/workflows.
+TEST_SLICE_JOB = re.compile(r"Python tests / Run tests \((\d+)/(\d+)\)")
+TEST_SLICE_STEP = "Run tests"
+LINT_JOB = "Python lints / Python lints"
+E2E_SLICES = 5
+# A gate is (check name, step that must have succeeded inside it).
+SKILLS_SPEC = (LINT_JOB, "Run skills spec check")
+FOOTGUNS = (LINT_JOB, "Run static guards")
+E2E = tuple((f"Python tests / e2e ({i}/{E2E_SLICES})", "Run e2e tests") for i in range(1, E2E_SLICES + 1))
+
 # All applicable policies apply to mixed changes. Parity is required; gains cannot
 # buy regressions. GRASP's baseline-expanded budget is intentionally not used.
+# The aggregate GATE is required for every class on top of these.
 CLASS_GATES = {
-    "memory-skill": (GATE, "Python lints / Agent Skills spec check (blocking)"),
-    "tool": (GATE, "Python tests / e2e"),
-    "control": (GATE, "Python tests / e2e", "Python lints / Windows footguns (blocking)"),
-    "plugin": (GATE, "Python tests / e2e"),
-}
-VALIDATION_STEPS = {
-    "Python tests / e2e": "Run e2e tests",
-    "Python lints / Windows footguns (blocking)": "Run footgun checker",
-    "Python lints / Agent Skills spec check (blocking)": "Run skills spec check",
+    "memory-skill": (SKILLS_SPEC,),
+    "tool": E2E,
+    "control": (*E2E, FOOTGUNS),
+    "plugin": E2E,
 }
 MAX_EVIDENCE_AGE_SECONDS = 7 * 24 * 60 * 60
 
@@ -76,7 +84,8 @@ def _baseline_evidence(run, head, slug, runner):
         path = item.get("filename", "")
         old = item.get("previous_filename", path)
         baseline_test = old.startswith(("tests/", "evals/")) and item.get("status") != "added"
-        machinery = (path.startswith((".github/", "scripts/ci/", "scripts/run_tests", "scripts/check"))
+        machinery = (path.startswith((".github/", "scripts/ci/", "scripts/run_tests", "scripts/check",
+                                     "scripts/evolution_skills_spec.py"))
                      or Path(path).name in {"conftest.py", "pytest.ini", "setup.cfg", "sitecustomize.py", "usercustomize.py"})
         if baseline_test or machinery:
             raise ValueError(f"Independent baseline validation changed: {path}; requires human review")
@@ -86,6 +95,11 @@ def _baseline_evidence(run, head, slug, runner):
 def _passed(job, head, run_id):
     return (job.get("head_sha") == head and job.get("run_id") == run_id
             and job.get("status") == "completed" and job.get("conclusion") == "success")
+
+
+def _step_passed(job, name):
+    return any(s.get("name") == name and s.get("status") == "completed" and s.get("conclusion") == "success"
+               for s in job.get("steps", []))
 
 
 def verify_receipt(files, head, slug, runner, *, now=None):
@@ -115,31 +129,24 @@ def verify_receipt(files, head, slug, runner, *, now=None):
         run_id, attempt = int(run["id"]), int(run["run_attempt"])
         pages = _api(runner, f"repos/{slug}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
         jobs = [j for p in pages for j in p.get("jobs", [])]
-        passed = {j.get("name") for j in jobs if _passed(j, head, run_id)}
-        for job in jobs:
-            required_step = VALIDATION_STEPS.get(job.get("name"))
-            if required_step and not any(s.get("name") == required_step and s.get("status") == "completed"
-                                         and s.get("conclusion") == "success" for s in job.get("steps", [])):
-                passed.discard(job.get("name"))
+        passed = {j.get("name"): j for j in jobs if _passed(j, head, run_id)}
         # Base-controlled regression data must actually run, not merely be collected.
         slices = {}
         for job in jobs:
-            match = re.fullmatch(r"Python tests / Run tests slice (\d+)/(\d+)", job.get("name", ""))
+            match = TEST_SLICE_JOB.fullmatch(job.get("name", ""))
             if match:
                 index, total = map(int, match.groups())
-                step = f"Run tests (slice {index}/{total})"
-                if not _passed(job, head, run_id) or not any(s.get("name") == step and s.get("conclusion") == "success"
-                                                          and s.get("status") == "completed" for s in job.get("steps", [])):
+                if not _passed(job, head, run_id) or not _step_passed(job, TEST_SLICE_STEP):
                     raise ValueError("Independent baseline test slice did not execute successfully")
                 slices[index] = total
         if not slices or set(slices.values()) != {len(slices)} or set(slices) != set(range(1, len(slices) + 1)):
             raise ValueError("Missing complete independent baseline regression test slices")
-        missing = sorted(
-            gate for cls in classes for gate in CLASS_GATES[cls]
-            if not (_gate_reported(passed) if gate == GATE else gate in passed)
-        )
+        missing = {f"{name} [{step}]" for cls in classes for name, step in CLASS_GATES[cls]
+                   if name not in passed or not _step_passed(passed[name], step)}
+        if not _gate_reported(passed):
+            missing.add(GATE)
         if missing:
-            raise ValueError("Missing successful class validation: " + ", ".join(missing))
+            raise ValueError("Missing successful class validation: " + ", ".join(sorted(missing)))
         record.update(run_id=run_id, run_attempt=attempt, validated_at=run["updated_at"], baseline=baseline,
                       validation_scope="unchanged baseline regression suite", test_slices=len(slices))
         return record, []

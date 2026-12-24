@@ -85,6 +85,7 @@ HIGH_RISK_GLOBS: tuple[str, ...] = (
     "tools/approval.py",
     "scripts/evolution_merge_gate.py",
     "scripts/evolution_admission.py",
+    "scripts/evolution_skills_spec.py",
     "scripts/register_evolution_cron.py",
     # The rest of the autonomous self-modification machinery: the per-stage job
     # definitions (their prompts CARRY the safety instructions — incl. this
