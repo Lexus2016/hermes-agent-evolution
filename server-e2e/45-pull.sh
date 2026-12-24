@@ -2,6 +2,7 @@
 # A client that only does `git pull` and restarts the service: no `hermes update`, no hermes CLI first.
 . /opt/cut/h/lib.sh
 G="$W/origin.git"
+[ "$LEG" != pull-nostamp ] || rm -f "$REPO/install-stamp.json"
 info "install-stamp.json before the pull" "$([ -f "$REPO/install-stamp.json" ] && echo present || echo ABSENT)"
 old_pid="$(main_pid)"; CUT_UPTIME="$(uptime_s)"; since="$(date '+%Y-%m-%d %H:%M:%S')"
 git --git-dir="$G" update-ref refs/heads/main "$CAND"

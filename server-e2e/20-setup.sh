@@ -30,9 +30,11 @@ if [ "$LEG" = pull-installer ]; then
   echo "export REPO=$REPO HERMES=$HERMES" >> "$W/env.sh"
   ok "installed with scripts/install.sh" "checkout=$REPO hermes=$HERMES"
 else
-  # A manual clone that is older than today's main: clone at main^, later move to main.
-  ref "$PREV"
-  [ "$LEG" != pull-manual ] || ref "$OLD"
+  # The server's clone and .venv are older than PM: on today's main every dependency is marked
+  # python >= 3.14, so `uv pip install -e .[all]` into a fresh 3.11 .venv installs nothing and the CLI
+  # dies on `import ruamel`. Clone at the last pre-PM main, then let the nightly script bring it here.
+  git --git-dir="$G" cat-file -e "$PREPM:pm/__init__.py" 2>/dev/null && die "PREPM predates PM"
+  ref "$PREPM"
   git clone -q "file://$G" "$REPO" || die "clone"
   cd "$REPO" || die "cd repo"
   "$UV" venv -q --python 3.11 .venv || die "uv venv 3.11"
@@ -72,18 +74,32 @@ register
 "$HERMES" cron create "0 3 * * *" "hmig cron prompt" --name hmig-user-job < /dev/null || die "cron create"
 "$HERMES" cron create "0 3 * * *" "hmig paused prompt" --name hmig-user-paused < /dev/null || die "cron create paused"
 
-# Past nights before the gateway service existed: this is where the old updater builds PM's state.
-case "$LEG" in cron-*|pull-server) bash "$H/night.sh" setup-unchanged ;; esac
-
-"$HERMES" gateway install --start-now --start-on-login < /dev/null > "$OUT/gateway-install.log" 2>&1
-echo "gateway install rc=$?"; tail -25 "$OUT/gateway-install.log"
-wait_serving 300 || { snap setup-gateway-failed; journalctl _SYSTEMD_USER_UNIT=hermes-gateway.service --no-pager | tail -50; die "old gateway is up under systemd --user"; }
-
-# A night that moves HEAD, on the old code: main^ -> main.
+gateway_install() {
+  "$HERMES" gateway install "$@" --start-now --start-on-login < /dev/null > "$OUT/gateway-install.log" 2>&1
+  echo "gateway install $* rc=$?"; tail -25 "$OUT/gateway-install.log"
+}
+gateway_up() {
+  wait_serving 300 || { snap "setup-gateway-failed-$1"; journalctl _SYSTEMD_USER_UNIT=hermes-gateway.service --no-pager | tail -50; die "gateway is up under systemd --user ($1)"; }
+}
+gateway_install
+gateway_up first
 case "$LEG" in
-  cron-*|pull-server) ref "$OLD"; bash "$H/night.sh" setup-moved restart-always ;;
+  cron-*|pull-server|pull-nostamp)
+    # The server's history: nights of the same script, on the fork as it was then.
+    snap pre-pm
+    ref "$PREV"; bash "$H/night.sh" history-to-prev
+    ref "$OLD"; bash "$H/night.sh" history-to-old
+    bash "$H/night.sh" history-unchanged
+    info "rc of the history nights" "$(grep -hE '^rc\[(update|pip|register|gateway-restart)\]' "$OUT"/night-history-*.log | tr '\n' ' ')"
+    expect "the old server says Already up to date on a quiet night" "" grep -qiE 'already up to date|up to date with' "$OUT/night-history-unchanged.log"
+    if ! grep -q '^ExecStart="/root/hermes-agent-evolution/.hermes/bin/hermes" "gateway" "run"' "$HOME/.config/systemd/user/hermes-gateway.service"; then
+      info "unit ExecStart after the history nights differs from the server, regenerating" "$(grep -m1 '^ExecStart=' "$HOME/.config/systemd/user/hermes-gateway.service")"
+      gateway_install --force
+    fi
+    gateway_up after-history
+    expect "old unit has the server's ExecStart" "$(grep -m1 '^ExecStart=' "$HOME/.config/systemd/user/hermes-gateway.service")" \
+      grep -q '^ExecStart="/root/hermes-agent-evolution/.hermes/bin/hermes" "gateway" "run"' "$HOME/.config/systemd/user/hermes-gateway.service" ;;
 esac
-[ "$LEG" != pull-manual ] || expect "manual clone never ran hermes update: no install stamp" "" test ! -f "$REPO/install-stamp.json"
 wait_serving 300 || die "old gateway serves after the old nights" "pid=$(main_pid) listener=$(listener_pid)"
 expect "checkout is on old main" "$(head_sha | cut -c1-11)" test "$(head_sha)" = "$OLD"
 unit="$HOME/.config/systemd/user/hermes-gateway.service"

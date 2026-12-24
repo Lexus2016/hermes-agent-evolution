@@ -12,6 +12,7 @@ git --git-dir="$G" config uploadpack.allowAnySHA1InWant true
 old=$(git --git-dir="$G" rev-parse refs/heads/main)
 prev=$(git --git-dir="$G" rev-parse 'refs/heads/main^')
 src=$(git --git-dir="$G" rev-parse refs/keep/cand-src)
+prepm=$(git --git-dir="$G" rev-parse '39fc142b7e6^1') || die "pre-PM commit"
 tree=$(git --git-dir="$G" rev-parse "$src^{tree}")
 if [ -s "$H/fix.patch" ]; then
   export GIT_INDEX_FILE="$W/idx"
@@ -24,9 +25,10 @@ fi
 cand=$(git --git-dir="$G" commit-tree "$tree" -p "$old" -p "$src" -m "Merge candidate/v1.1.0") || die "commit-tree"
 git --git-dir="$G" update-ref refs/keep/old "$old"
 git --git-dir="$G" update-ref refs/keep/prev "$prev"
+git --git-dir="$G" update-ref refs/keep/prepm "$prepm"
 git --git-dir="$G" update-ref refs/keep/candidate "$cand"
 info "commits" "prev=${prev:0:11} old-main=${old:0:11} candidate-branch=${src:0:11} merge-on-main=${cand:0:11}"
-{ echo "export OLD=$old PREV=$prev CAND=$cand"; } >> "$W/env.sh"
+{ echo "export OLD=$old PREV=$prev PREPM=$prepm CAND=$cand"; } >> "$W/env.sh"
 API_KEY="$(openssl rand -hex 24)"
 echo "export API_KEY=$API_KEY" >> "$W/env.sh"
 setsid nohup python3 -I "$H/fake_llm.py" "$W" > "$OUT/fake.log" 2>&1 < /dev/null &
