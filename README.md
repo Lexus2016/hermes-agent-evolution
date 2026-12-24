@@ -1,3 +1,8 @@
+> **This is Hermes Agent Evolution**, a fork of NousResearch/hermes-agent with a thin layer on top. The install
+> commands below fetch upstream Hermes. To join this fork run
+> `curl -fsSL https://raw.githubusercontent.com/Lexus2016/hermes-agent-evolution/main/upgrade.sh | bash`
+> after installing; see [docs/evolution-cutover.md](docs/evolution-cutover.md).
+
 <p align="center">
   <a href="https://hermesagent.com/"><img src="assets/banner.png" alt="Hermes Agent" width="100%"></a>
 </p>

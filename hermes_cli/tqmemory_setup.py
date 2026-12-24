@@ -32,7 +32,6 @@ from __future__ import annotations
 
 import logging
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -104,9 +103,13 @@ def _is_managed() -> bool:
 # Binary / uv resolution
 # ---------------------------------------------------------------------------
 
-def _candidate_bins() -> list[Path]:
+def _locate(name: str) -> Optional[str]:
+    """``name`` on PATH, then in the per-user bin dirs a service PATH often omits."""
+    from hermes_platform.resolver import locate_command
+
     home = Path.home()
-    return [home / ".local" / "bin", home / ".cargo" / "bin"]
+    found = locate_command(name, known_dirs=(str(home / ".local" / "bin"), str(home / ".cargo" / "bin")))
+    return next(iter(found.command), None)
 
 
 def _find_uv() -> Optional[str]:
@@ -117,14 +120,7 @@ def _find_uv() -> Optional[str]:
             return str(launcher)
     except (ImportError, AttributeError, ValueError, OSError):
         pass  # health: allow S110 -- PM optional or uv launcher not present
-    found = shutil.which("uv")
-    if found:
-        return found
-    for base in _candidate_bins():
-        cand = base / "uv"
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return str(cand)
-    return None
+    return _locate("uv")
 
 
 def resolve_binary() -> Optional[str]:
@@ -135,14 +131,10 @@ def resolve_binary() -> Optional[str]:
     yields a dead MCP ("No such file or directory") even though it shows
     "enabled".
     """
-    found = shutil.which(BINARY)
-    if found:
-        return str(Path(found).resolve()) if not Path(found).is_symlink() else found
-    for base in _candidate_bins():
-        cand = base / BINARY
-        if cand.exists() and os.access(cand, os.X_OK):
-            return str(cand)
-    return None
+    found = _locate(BINARY)
+    if found and not Path(found).is_symlink():
+        return str(Path(found).resolve())
+    return found
 
 
 # ---------------------------------------------------------------------------

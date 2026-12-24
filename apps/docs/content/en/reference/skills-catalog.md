@@ -57,6 +57,19 @@ If a skill is missing from this list but present in the repo, the catalog is reg
 | [`email-inbox-triage`](../user-guide/skills/bundled/email/email-email-inbox-triage.md) | Triage an inbox: prioritize threads, draft replies safely. | `email/email-inbox-triage` |
 | [`himalaya`](../user-guide/skills/bundled/email/email-himalaya.md) | Himalaya CLI: IMAP/SMTP email from terminal. | `email/himalaya` |
 
+## evolution
+
+| Skill | Description | Path |
+|-------|-------------|------|
+| [`evolution-analysis`](../user-guide/skills/bundled/evolution/evolution-evolution-analysis.md) | Analyze issues and PRs to prioritize implementation. | `evolution/evolution-analysis` |
+| [`evolution-extract`](../user-guide/skills/bundled/evolution/evolution-evolution-extract.md) | Extract one paper's technique into a validated draft. | `evolution/evolution-extract` |
+| [`evolution-implementation`](../user-guide/skills/bundled/evolution/evolution-evolution-implementation.md) | Implement selected issues and self-update. | `evolution/evolution-implementation` |
+| [`evolution-integration`](../user-guide/skills/bundled/evolution/evolution-evolution-integration.md) | Merge green evolution PRs into main and self-update. | `evolution/evolution-integration` |
+| [`evolution-introspection`](../user-guide/skills/bundled/evolution/evolution-evolution-introspection.md) | Find session blockers and file improvement issues. | `evolution/evolution-introspection` |
+| [`evolution-issues`](../user-guide/skills/bundled/evolution/evolution-evolution-issues.md) | Create GitHub issues and PRs based on research findings. | `evolution/evolution-issues` |
+| [`evolution-orchestrator`](../user-guide/skills/bundled/evolution/evolution-evolution-orchestrator.md) | Fan a research sub-task out to parallel workers. | `evolution/evolution-orchestrator` |
+| [`evolution-research`](../user-guide/skills/bundled/evolution/evolution-evolution-research.md) | Research other agents, papers, and trends. | `evolution/evolution-research` |
+
 ## media
 
 | Skill | Description | Path |

@@ -85,29 +85,20 @@ jobs:
   os-tests:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ matrix.timeout || 30 }}
+    # Standard runners have 3-4 cores: the slow files stretch well past their times on a big box,
+    # so the job cap and the per-file cap below are wide. No HERMES_TEST_WORKERS: the runner
+    # starts one worker per CPU under CI.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
-          # One job: on 12 vCPU the whole lane takes ~3.4 min (two slices took ~2.5 min
-          # each, and every slice bills its own setup and rounded-up minute).
-          # 16 workers on 12 vCPU: with 12 the VM idles ~22% (files wait on child
-          # processes and sockets); 16 cut the test step 162 -> 139 s (median of 7 runs
-          # each), and 20 was no faster (3 runs).
           - name: macOS-only tests
             runner: macos-latest
             marker: macos
-            workers: '16'
-          # 16 vCPU (16 workers, as on 32): the job takes ~4 min instead of ~3.2, still
-          # ~2 min ahead of the slowest required jobs, for half the price per minute.
-          # Not more workers than cores: these files spawn nested PowerShell trees, and
-          # CPU-count parallelism already starves cold child startup before the
-          # fixture's idle deadline.
           - name: Windows-only tests
             runner: windows-2025
             marker: windows
-            workers: '16'
     steps:
       # macOS has no Blacksmith git mirror (Linux and Windows do), so a plain checkout
       # downloads the whole depth-1 tree from GitHub: 12-80 s, ~20 s typical. Seeding
@@ -326,8 +317,7 @@ jobs:
             -m "platforms and not integration" \
             -v --tb=short
         env:
-          # Per row: see the matrix comments.
-          HERMES_TEST_WORKERS: ${{ matrix.workers }}
+          HERMES_TEST_FILE_TIMEOUT: '900'
           # Belt-and-suspenders with tests/conftest.py's env blanking: no
           # test may reach a real provider API.
           OPENROUTER_API_KEY: ''
@@ -351,21 +341,13 @@ jobs:
         uses: ./.github/actions/check-clean-worktree
 
   os-tests-win-arm64:
-    # One 16-core job (16 workers). Each of the two slices it replaced spent ~170 s
-    # of its ~330 s on checkout, native build deps and setup-pm, and GitHub bills
-    # every job's minutes rounded up: one job pays that setup, one runner queue and
-    # one rounding instead of two. Not 32 cores: the step is CPU-bound (32 workers on
-    # 16 cores doubled the summed file time), but at 32 cores
-    # test_install_ps1_pinned_git_extract.py alone (~115-130 s, one test) sets the
-    # step's length, so the job got ~90 s shorter for ~1.6x the price per run. Not 8
-    # cores: there test_failed_setup_never_runs_child_and_releases_handles
-    # (tests/hermes_cli/test_local_runtime_processes.py) failed in 2 of 7 runs.
+    # One job on a standard arm64 runner (one worker per CPU, see os-tests).
     # Separated from os-tests so pull requests outside ARM64 paths skip it while
     # push, dispatch, and release runs still execute it.
     name: Windows-only tests (arm64)
     if: inputs.windows_arm64
     runs-on: windows-11-arm
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - name: Checkout code
         uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
@@ -429,7 +411,7 @@ jobs:
             -m "platforms and not integration" \
             -v --tb=short
         env:
-          HERMES_TEST_WORKERS: '16'
+          HERMES_TEST_FILE_TIMEOUT: '900'
           OPENROUTER_API_KEY: ''
           OPENAI_API_KEY: ''
           NOUS_API_KEY: ''
