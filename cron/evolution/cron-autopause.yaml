@@ -1,4 +1,4 @@
-name: evolution-cron-autopause
+name: hermes-cron-autopause
 # Hourly at :17 — minute 17 is free of every other evolution schedule (see
 # tests/scripts/test_evolution_cron_stagger.py, issue #1673).
 schedule: "17 * * * *"
