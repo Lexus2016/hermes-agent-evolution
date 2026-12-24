@@ -43,7 +43,9 @@ jobs:
     # on the split without a planning job.
     name: Run tests (${{ matrix.slice }}/8)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # A slice takes 18-25 min on 4 vCPU, and test_plugin_identity_property.py alone outlasts 600 s
+    # under six workers: both caps are wider than on a 16-core box.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -121,7 +123,7 @@ jobs:
           HERMES_TEST_FORKSERVER: "1"
           HERMES_TEST_POOLED: "1"
           HERMES_TEST_WORKERS: 6
-          HERMES_TEST_FILE_TIMEOUT: 600
+          HERMES_TEST_FILE_TIMEOUT: 900
           # Ensure tests don't accidentally call real APIs
           OPENROUTER_API_KEY: ""
           OPENAI_API_KEY: ""
