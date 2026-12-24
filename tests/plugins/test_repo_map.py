@@ -1,8 +1,8 @@
 """Tests for the bundled ``repo_map`` plugin (``plugins/repo_map/``).
 
 Ported from the fork's ``tools/repo_map.py`` and ``tests/tools/test_repo_map.py``. Every case loads the
-plugin through the process plugin manager with ``plugins.enabled`` set in a temp ``HERMES_HOME``, then
-calls the tool through ``model_tools.handle_function_call``, the path the agent loop takes. Assertions
+plugin through the process plugin manager from a temp ``HERMES_HOME`` that does not list it in
+``plugins.enabled``, then calls the tool through ``model_tools.handle_function_call``, the path the agent loop takes. Assertions
 read the tool's JSON output, not the plugin's internals.
 """
 
@@ -43,7 +43,7 @@ def _discover(home: Path, config: dict):
 
 @pytest.fixture
 def repo_map_on(hermes_home):
-    manager = _discover(hermes_home, {"plugins": {"enabled": [PLUGIN]}})
+    manager = _discover(hermes_home, {"plugins": {"enabled": ["disk-cleanup"]}})
     yield manager
     plugins._reset_plugin_managers_for_tests()
 
@@ -65,7 +65,7 @@ def _call(args: dict, name: str = PLUGIN) -> dict:
 
 
 class TestPluginLoading:
-    def test_enabled_bundled_plugin_loads_and_registers_its_tool(self, repo_map_on):
+    def test_unlisted_bundled_plugin_loads_and_registers_its_tool(self, repo_map_on):
         [row] = [p for p in repo_map_on.list_plugins() if p["name"] == PLUGIN]
         assert row["enabled"] is True, row
         assert row["source"] == "bundled", row
@@ -81,8 +81,8 @@ class TestPluginLoading:
         )
         assert PLUGIN in {d["function"]["name"] for d in raw}
 
-    def test_without_opt_in_the_plugin_stays_off(self, hermes_home, repo):
-        manager = _discover(hermes_home, {})
+    def test_plugins_disabled_keeps_it_unloaded(self, hermes_home, repo):
+        manager = _discover(hermes_home, {"plugins": {"disabled": [PLUGIN]}})
         [row] = [p for p in manager.list_plugins() if p["name"] == PLUGIN]
         assert row["enabled"] is False, row
         assert "Unknown tool" in _call({"path": str(repo)})["error"]

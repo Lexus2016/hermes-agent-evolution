@@ -1,7 +1,6 @@
 """What ``hermes update`` applies for the evolution layer, run for real against temp Hermes homes.
 
-The Turbo-Quant Memory install and every GitHub call are boundaries replaced everywhere; PM's
-publication of a plugin selection is too, except in the test that exercises it.
+The Turbo-Quant Memory install and every GitHub call are boundaries replaced everywhere.
 """
 
 from __future__ import annotations
@@ -13,10 +12,7 @@ import pytest
 
 from cron.jobs import create_job, load_jobs, pause_job, remove_job, use_cron_store
 from hermes_cli import evolution_layer_update as layer
-from hermes_cli.config import load_config, save_config
-from tests.pm.test_worker import _current_environment
-
-pytest_plugins = ("tests.pm.test_worker",)
+from hermes_cli.backup import create_quick_snapshot
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -43,77 +39,57 @@ def home(tmp_path, monkeypatch):
     return root
 
 
-@pytest.fixture(autouse=True)
-def _commit_plugin_selection_without_building_an_environment(request, monkeypatch):
-    if "pm_publishes" in request.node.name:
-        return  # that test runs PM's real publication
-
-    def admit(enabled, disabled, **_kwargs):
-        cfg = load_config()
-        cfg["plugins"] = {"enabled": sorted(enabled), "disabled": sorted(disabled)}
-        save_config(cfg)
-
-    monkeypatch.setattr("hermes_cli.plugins_admission.admit_plugin_set_change", admit)
-
-
-def _plugins(home: Path) -> tuple[set, set]:
-    import hermes_yaml as yaml
-
-    section = yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8")).get("plugins") or {}
-    return set(section.get("enabled") or []), set(section.get("disabled") or [])
-
-
 def _jobs(home: Path) -> dict[str, dict]:
     with use_cron_store(home):
         return {job["name"]: job for job in load_jobs()}
 
 
-def test_plugins_enabled_in_every_profile_and_no_jobs_without_opt_in(home):
+def test_no_jobs_and_no_config_change_without_opt_in(home):
     sibling = _make_home(home / "profiles" / "work")
 
     layer.apply_layer_update(REPO_ROOT)
 
     for profile in (home, sibling):
-        assert {"audit_trail", "repo_map", "disk-cleanup"} <= _plugins(profile)[0]
-        assert "probe-model" in (profile / "config.yaml").read_text(encoding="utf-8")
+        assert (profile / "config.yaml").read_text(encoding="utf-8") == _CONFIG
         assert _jobs(profile) == {}
         assert not (profile / "scripts").exists()
 
 
-def test_pm_publishes_the_layer_plugins_for_every_profile(request, tmp_path, monkeypatch):
-    request.getfixturevalue("client")  # before ``home``: PM's worker needs the real uv on PATH
-    home = request.getfixturevalue("home")
-    _current_environment(tmp_path, monkeypatch, [])
-    sibling = _make_home(home / "profiles" / "work")
+def _kept(home: Path) -> list[str]:
+    root = home / layer.BACKUP_DIR
+    return sorted(path.name for path in root.iterdir()) if root.is_dir() else []
 
-    layer.enable_layer_plugins()
+
+def test_the_first_pre_update_snapshot_of_every_profile_is_kept_once(home):
+    sibling = _make_home(home / "profiles" / "work")
+    first = {profile: create_quick_snapshot(label="pre-update", hermes_home=profile, keep=1)
+             for profile in (home, sibling)}
+    (home / "config.yaml").write_text("model:\n  default: hand-snapshot\n", encoding="utf-8")
+    create_quick_snapshot(label="manual", hermes_home=home)  # newer, but not the updater's
+
+    layer.apply_layer_update(REPO_ROOT)
+    for profile in (home, sibling):  # the next update prunes the snapshot and takes another
+        create_quick_snapshot(label="pre-update", hermes_home=profile, keep=1)
+    layer.apply_layer_update(REPO_ROOT)
 
     for profile in (home, sibling):
-        assert _plugins(profile)[0] == {"audit_trail", "repo_map", "disk-cleanup"}
-        text = (profile / "config.yaml").read_text(encoding="utf-8")
-        assert "# owner note" in text and "probe-model" in text
-    written = [(profile / "config.yaml").read_bytes() for profile in (home, sibling)]
-    layer.enable_layer_plugins()
-    assert [(profile / "config.yaml").read_bytes() for profile in (home, sibling)] == written
+        assert _kept(profile) == [first[profile]]
+        assert not (profile / "state-snapshots" / first[profile]).exists()
+        copy = profile / layer.BACKUP_DIR / first[profile]
+        assert (copy / "config.yaml").read_text(encoding="utf-8") == _CONFIG
+        assert (copy / "manifest.json").is_file()
 
 
-def test_a_later_disable_or_removal_is_never_overridden(home):
-    layer.apply_layer_update(REPO_ROOT)
-    cfg = load_config()
-    cfg["plugins"] = {"enabled": ["disk-cleanup"], "disabled": ["audit_trail"]}  # repo_map removed by hand
-    save_config(cfg)
-
+def test_without_a_snapshot_the_backup_waits_for_the_next_update(home, capsys):
     layer.apply_layer_update(REPO_ROOT)
 
-    assert _plugins(home) == ({"disk-cleanup"}, {"audit_trail"})
+    assert capsys.readouterr().out.count("no pre-update state snapshot") == 1
+    assert not (home / layer.BACKUP_MARKER).exists()
 
-
-def test_a_disable_made_before_the_first_run_wins(home):
-    (home / "config.yaml").write_text("plugins:\n  enabled: []\n  disabled: [repo_map]\n", encoding="utf-8")
-
+    snapshot = create_quick_snapshot(label="pre-update")
     layer.apply_layer_update(REPO_ROOT)
 
-    assert _plugins(home) == ({"audit_trail"}, {"repo_map"})
+    assert _kept(home) == [snapshot]
 
 
 def test_opted_in_profile_is_reconciled_by_the_real_registrar(home):
@@ -167,19 +143,21 @@ def test_a_paused_or_removed_autopause_job_stays_that_way(home, opted_in):
 
 def test_a_failing_step_prints_one_line_and_the_rest_still_runs(home, monkeypatch, capsys):
     def refuse(*_args, **_kwargs):
-        raise RuntimeError("resolver offline\nsecond line")
+        raise OSError("disk full\nsecond line")
 
+    create_quick_snapshot(label="pre-update")
     ran = []
-    monkeypatch.setattr("hermes_cli.plugins_admission.admit_plugin_set_change", refuse)
+    monkeypatch.setattr(layer.shutil, "copytree", refuse)
     monkeypatch.setattr(layer, "reconcile_evolution_cron", ran.append)
 
     layer.apply_layer_update(REPO_ROOT)
 
     out = capsys.readouterr().out
-    assert "enabling plugins for active profile failed: resolver offline" in out
+    assert "pre-layer backup for active profile failed: disk full" in out
     assert "second line" not in out
     assert ran == [REPO_ROOT]
-    assert not (home / layer.PLUGIN_MARKER).exists()  # retried by the next update
+    assert not (home / layer.BACKUP_MARKER).exists()  # retried by the next update
+    assert _kept(home) == []
 
 
 def test_a_checkout_without_the_layer_is_left_alone(home, tmp_path):
@@ -215,7 +193,7 @@ def test_registrar_uses_the_selected_environment(tmp_path, monkeypatch, relative
     python.parent.mkdir(parents=True)
     python.write_text("", encoding="utf-8")
     python.chmod(0o755)
-    monkeypatch.setattr("hermes_cli.runtime_paths.selected_venv", lambda _root: tmp_path / "generation")
+    monkeypatch.setattr("pm.environments.selected_venv", lambda _root: tmp_path / "generation")
 
     assert _registrar()._find_venv_python(tmp_path) == str(python)
 
@@ -229,6 +207,6 @@ def test_registrar_does_not_fall_back_when_the_selection_is_broken(tmp_path, mon
     def broken(_root):
         raise RuntimeError("dependency environment is missing")
 
-    monkeypatch.setattr("hermes_cli.runtime_paths.selected_venv", broken)
+    monkeypatch.setattr("pm.environments.selected_venv", broken)
 
     assert _registrar()._find_venv_python(tmp_path) is None

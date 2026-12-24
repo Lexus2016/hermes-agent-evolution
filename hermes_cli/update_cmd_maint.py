@@ -1194,7 +1194,7 @@ def _print_post_update_notices_and_self_heals() -> None:
         # Legacy HERMES_NEMO_RELAY_ATIF_*/ATOF_* vars produce no traces since the Relay cutover;
         # generate each profile's relay-plugins.toml instead of leaving exports silently dead.
         ('Relay exporter migration failed: %s', _migrate_relay_exporter_env),
-        # Layer plugins, tqmemory and Evolution cron. Runs after the config migration on purpose.
+        # Pre-layer snapshot, tqmemory and Evolution cron. Runs after the config migration on purpose.
         ('Evolution layer update failed: %s', _apply_evolution_layer),
     ):
         with _best_effort(message):

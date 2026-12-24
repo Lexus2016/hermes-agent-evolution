@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import time
@@ -25,6 +26,8 @@ try:
     import fcntl
 except ImportError:  # Windows: appends are not locked across processes
     fcntl = None
+
+logger = logging.getLogger(__name__)
 
 GENESIS = "genesis"
 DEFAULT_RETENTION_DAYS = 90
@@ -58,6 +61,7 @@ def _audit_settings() -> dict[str, Any]:
     try:
         cfg = load_config_readonly()
     except Exception:
+        logger.debug("_audit_settings: using the fallback after an error", exc_info=True)
         return {}
     return (cfg.get("security") or {}).get("audit") or {}
 

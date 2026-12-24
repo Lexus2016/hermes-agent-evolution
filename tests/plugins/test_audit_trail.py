@@ -1,9 +1,9 @@
 """Behaviour of the bundled ``audit_trail`` plugin, driven through the real plugin manager.
 
-The plugin is enabled the way a user enables it: ``plugins.enabled`` in a temp home's config.yaml,
-then ``discover_plugins(force=True)``. Tool calls go through ``tools.calls.handle_function_call`` (real
-dispatch, real post_tool_call emission) against a probe tool in the real registry. Delegation payloads
-go through ``hermes_cli.plugins.invoke_hook``. Readback runs ``hermes audit ...`` through the real
+The plugin is on by default: the temp home's config.yaml does not list it in ``plugins.enabled``, and only
+``plugins.disabled`` switches it off. Loading is ``discover_plugins(force=True)``. Tool calls go through
+``tools.calls.handle_function_call`` (real dispatch, real post_tool_call emission) against a probe tool in
+the real registry. Delegation payloads go through ``hermes_cli.plugins.invoke_hook``. Readback runs ``hermes audit ...`` through the real
 top-level parser (``hermes_cli.main._build_cli_parser``), so the command is parsed and run as the CLI runs it.
 """
 
@@ -51,7 +51,7 @@ def _audit_home(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
-    (home / "config.yaml").write_text(yaml.safe_dump({"plugins": {"enabled": ["audit_trail"]}}))
+    (home / "config.yaml").write_text(yaml.safe_dump({"plugins": {"enabled": ["disk-cleanup"]}}))
     plugins_mod._reset_plugin_managers_for_tests()
     plugins_mod.discover_plugins(force=True)
     yield home
@@ -82,6 +82,21 @@ def test_plugin_loads_through_the_real_manager_and_registers_its_surface():
     assert "audit" in manager._cli_commands
     assert plugins_mod.has_hook("post_tool_call")
     assert plugins_mod.has_hook("subagent_stop")
+
+
+def test_plugins_disabled_keeps_it_unloaded(monkeypatch, _audit_home):
+    (_audit_home / "config.yaml").write_text(yaml.safe_dump({"plugins": {"disabled": ["audit_trail"]}}))
+    plugins_mod._reset_plugin_managers_for_tests()
+    plugins_mod.discover_plugins(force=True)
+
+    call_path.handle_function_call(PROBE_TOOL, {"msg": "quiet"}, task_id="t-0", session_id="sess-0")
+
+    assert not plugins_mod.get_plugin_manager()._plugins["audit_trail"].enabled
+    assert not _log_path(_audit_home).exists()
+    monkeypatch.setattr(sys, "argv", ["hermes", "audit", "list"])
+    parser, _ = _build_cli_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(["audit", "list"])
 
 
 def test_tool_call_is_logged_and_read_back_through_hermes_audit(capsys, monkeypatch):
@@ -181,7 +196,6 @@ def test_edited_entry_breaks_verification(capsys, monkeypatch, _audit_home):
 
 def test_security_audit_disabled_in_config_records_nothing(_audit_home):
     (_audit_home / "config.yaml").write_text(yaml.safe_dump({
-        "plugins": {"enabled": ["audit_trail"]},
         "security": {"audit": {"enabled": False}},
     }))
 

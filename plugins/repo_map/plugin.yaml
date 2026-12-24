@@ -1,5 +1,6 @@
 name: repo_map
+kind: backend
 version: "1.0.0"
-description: "Ranked bird's-eye overview of Python classes, functions and methods in a directory tree, with file:line locations and reference-count rank. Stdlib ast only, read-only, Python files only. Opt-in."
+description: "Ranked bird's-eye overview of Python classes, functions and methods in a directory tree, with file:line locations and reference-count rank. Stdlib ast only, read-only, Python files only. On by default; switch it off with plugins.disabled."
 provides_tools:
   - repo_map

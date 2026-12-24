@@ -1,7 +1,8 @@
 """audit_trail: records every tool call and subagent delegation in the hash-chained audit log.
 
-Bundled plugins ship off. Turn it on with ``plugins.enabled: [audit_trail]``; ``hermes audit`` then
-verifies, lists, shows and prunes the log (``cli.py``). The on-disk format is the fork's (``trail.py``),
+On by default (``kind: backend`` loads a bundled plugin without ``plugins.enabled``, so a gateway that
+``hermes update`` restarts before its maintenance tail already runs it); ``plugins.disabled: [audit_trail]``
+switches it off. ``hermes audit`` verifies, lists, shows and prunes the log (``cli.py``). The on-disk format is the fork's (``trail.py``),
 so an existing log keeps verifying. ``security.audit.enabled: false`` still switches recording off and
 ``security.audit.retention_days`` still sets the prune window.
 """

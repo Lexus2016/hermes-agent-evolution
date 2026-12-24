@@ -1,6 +1,6 @@
 """What ``hermes update`` owes an install that carries the evolution layer.
 
-Independent, idempotent and unattended steps: enable the bundled layer plugins once per profile,
+Independent, idempotent and unattended steps: keep a copy of each profile's pre-update state snapshot,
 configure Turbo-Quant Memory, give every profile that runs cron jobs the auto-pause job, and reconcile
 the Evolution cron jobs of profiles that already have them.
 No step may fail the update: a failure prints one line and the next step still runs.
@@ -19,14 +19,13 @@ from typing import Iterator
 
 from hermes_constants import get_hermes_home
 
-LAYER_PLUGINS = ("audit_trail", "repo_map")
-#: Per-home list of layer plugins already offered, so a later disable or removal is never overridden.
-PLUGIN_MARKER = ".evolution_layer_plugins"
+#: Updates keep one state snapshot; the first one seen is copied here so rollback survives later updates.
+BACKUP_DIR = "pre-layer-backup"
+#: Written once the home has its copy, so no later snapshot joins or replaces it.
+BACKUP_MARKER = ".evolution_layer_backup"
 #: Jobs whose stage the layer no longer ships.
 OBSOLETE_JOBS = frozenset({"evolution-upstream-sync"})
 _OBSOLETE_REASON = "evolution: the upstream-sync stage no longer exists"
-#: ``plugins.enabled`` became an allow-list here; writing it earlier would skip grandfathering user plugins.
-_PLUGIN_OPT_IN_VERSION = 21
 #: Guards every cron job of a profile, so it is no sign that the profile runs the pipeline.
 AUTOPAUSE_JOB = "evolution-cron-autopause"
 _AUTOPAUSE_DEFINITION = "cron-autopause.yaml"
@@ -59,35 +58,38 @@ def _profile_homes() -> list[tuple[str, Path]]:
     return [("active profile", active), *_sibling_profile_homes(active)]
 
 
-def _enable_in_home(label: str, home: Path) -> None:
-    from hermes_cli.config import read_user_config_raw
-    from hermes_cli.plugins_cmd import _set_plugin_enabled
+def _keep_snapshot(label: str, home: Path) -> None:
+    from hermes_cli.backup import list_quick_snapshots, quick_snapshot_dir
+    from hermes_cli.backup_atomic import publish_private_tree
 
-    marker = home / PLUGIN_MARKER
-    handled = set(marker.read_text(encoding="utf-8").split()) if marker.is_file() else set()
-    pending = [name for name in LAYER_PLUGINS if name not in handled]
-    if not pending:
+    marker = home / BACKUP_MARKER
+    if marker.exists():
         return
-    config = read_user_config_raw(home / "config.yaml")
-    if (config and "enabled" not in (config.get("plugins") or {})
-            and int(config.get("_config_version") or 0) < _PLUGIN_OPT_IN_VERSION):
-        return  # not migrated yet: retried by the next update
-    for name in pending:
-        # False means the user already disabled it: that is a decision, so it is recorded too.
-        if _set_plugin_enabled(name, enable=True, unless_disabled=True):
-            print(f"  ✓ {label}: enabled plugin {name}")
-        handled.add(name)
-        marker.write_text("".join(f"{item}\n" for item in sorted(handled)), encoding="utf-8")
+    # Newest first. Manual ``/snapshot`` entries share the directory, so select by label.
+    newest = next((meta["id"] for meta in list_quick_snapshots(limit=sys.maxsize, hermes_home=home)
+                   if meta.get("label") == "pre-update"), None)
+    source = quick_snapshot_dir(newest, home) if newest else None
+    if source is None:
+        print(f"  ⚠ {label}: no pre-update state snapshot to keep; the next update tries again")
+        return
+    target = home / BACKUP_DIR / source.name
+    if not target.is_dir():  # already published when only the marker write failed
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        staging = target.with_name(f".{source.name}.partial")
+        shutil.rmtree(staging, ignore_errors=True)
+        try:
+            shutil.copytree(source, staging)
+            publish_private_tree(staging, target)  # owner-only: the snapshot holds .env and auth.json
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)  # a full disk must not keep half a copy
+    marker.touch()
+    print(f"  ✓ {label}: kept pre-update snapshot in {target}")
 
 
-def enable_layer_plugins() -> None:
-    active = get_hermes_home()
+def keep_pre_layer_snapshot() -> None:
     for label, home in _profile_homes():
-        # A sibling without config.yaml was never configured; the config migration skips it too.
-        if home != active and not (home / "config.yaml").is_file():
-            continue
-        with _one_line_on_failure(f"enabling plugins for {label}"), _bound_home(home):
-            _enable_in_home(label, home)
+        with _one_line_on_failure(f"pre-layer backup for {label}"):
+            _keep_snapshot(label, home)
 
 
 def setup_tqmemory() -> None:
@@ -213,7 +215,7 @@ def apply_layer_update(project_root: Path) -> None:
     print()
     print("→ Applying the evolution layer...")
     for what, step in (
-        ("plugin enable", enable_layer_plugins),
+        ("pre-layer backup", keep_pre_layer_snapshot),
         ("tqmemory setup", setup_tqmemory),
         ("cron auto-pause", lambda: register_autopause(project_root)),
         ("cron reconcile", lambda: reconcile_evolution_cron(project_root)),
