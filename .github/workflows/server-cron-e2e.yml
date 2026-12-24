@@ -1,0 +1,62 @@
+name: Server cron cutover E2E
+
+# Throwaway release-blocker test. A root-owned install shaped like the owner's server (manual clone,
+# CPython 3.11 .venv, bash wrapper, systemd --user gateway) is updated by a real root crontab whose
+# script moves git BEFORE `hermes update`. The pull-* legs cover a bare `git pull` + restart.
+on:
+  push:
+    branches: ['cutover-test/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: server-cron-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  leg:
+    name: ${{ matrix.leg }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [cron-stamped, cron-nostamp, pull-server, pull-manual, pull-installer]
+    env:
+      LEG: ${{ matrix.leg }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+      - name: Prepare root
+        run: sudo bash server-e2e/boot.sh
+      - name: Build bare origin and candidate
+        run: sudo /opt/cut/h/as-root.sh "$LEG" "$GITHUB_REPOSITORY" 10-origin.sh
+      - name: Install the old fork and live on it
+        run: sudo /opt/cut/h/as-root.sh "$LEG" "$GITHUB_REPOSITORY" 20-setup.sh
+      - name: Seed state on the old code
+        run: sudo /opt/cut/h/as-root.sh "$LEG" "$GITHUB_REPOSITORY" 30-seed.sh
+      - name: Cutover night (real root crontab)
+        if: startsWith(matrix.leg, 'cron-')
+        run: sudo /opt/cut/h/as-root.sh "$LEG" "$GITHUB_REPOSITORY" 40-cutover-cron.sh
+      - name: Later nights with nothing new
+        if: startsWith(matrix.leg, 'cron-') && !cancelled()
+        run: sudo /opt/cut/h/as-root.sh "$LEG" "$GITHUB_REPOSITORY" 50-later-nights.sh
+      - name: Bare git pull and restart
+        if: startsWith(matrix.leg, 'pull-')
+        run: sudo /opt/cut/h/as-root.sh "$LEG" "$GITHUB_REPOSITORY" 45-pull.sh
+      - name: Verdict
+        if: always()
+        run: sudo /opt/cut/h/as-root.sh "$LEG" "$GITHUB_REPOSITORY" 90-verdict.sh
+      - name: Collect logs
+        if: always()
+        run: sudo /opt/cut/h/as-root.sh "$LEG" "$GITHUB_REPOSITORY" 95-collect.sh
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: server-${{ matrix.leg }}
+          path: /opt/cut/out
+          retention-days: 7
