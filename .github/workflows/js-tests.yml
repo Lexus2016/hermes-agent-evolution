@@ -154,16 +154,24 @@ jobs:
         env:
           BASE_SHA: ${{ inputs.base_sha }}
         run: |
+          base=""
           if [[ -n "$BASE_SHA" && ! "$BASE_SHA" =~ ^0+$ ]]; then
             if git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$BASE_SHA"; then
-              echo "base=${BASE_SHA}" >> "$GITHUB_OUTPUT"
+              base="$BASE_SHA"
             else
               echo "::warning::Could not fetch push base commit ${BASE_SHA}; falling back to HEAD^1"
-              echo "base=" >> "$GITHUB_OUTPUT"
             fi
-          else
-            echo "base=" >> "$GITHUB_OUTPUT"
           fi
+          # Cutover only: a base without the fork marker is the fork's pre-cutover main, against
+          # which every upstream line counts as new. Compare with the upstream release instead.
+          if [[ -f evolution/UPSTREAM_RELEASE ]] && git cat-file -e "${base:-HEAD^1}^{commit}" 2>/dev/null \
+              && ! git cat-file -e "${base:-HEAD^1}:evolution/UPSTREAM_RELEASE" 2>/dev/null; then
+            tag="v$(tr -d '[:space:]' < evolution/UPSTREAM_RELEASE)"
+            git fetch --no-tags --depth=1 https://github.com/NousResearch/hermes-agent.git "refs/tags/$tag"
+            base="$(git rev-parse 'FETCH_HEAD^{commit}')"
+            echo "::notice::Comparison base predates the cutover; linting warnings against upstream $tag ($base)."
+          fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
 
       # Typechecks are incremental (scripts/build/run-tsrs.mjs `withIncremental`): the checker's
       # build info for each project lives under node_modules/.cache/hermes-tsbuildinfo (web's

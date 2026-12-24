@@ -75,6 +75,13 @@ jobs:
           # supply chain) and the base branch tip (blob size compares against HEAD^1).
           fetch-depth: 0
 
+      # One-time cutover PR: the base-comparing checks below then judge the layer alone.
+      - id: cutover
+        if: ${{ !cancelled() }}
+        uses: ./.github/actions/evolution-cutover-base
+        with:
+          event_name: ${{ inputs.event_name }}
+
       # ── Always: policy guards on the bare checkout ────────────────────────────────────────
 
       # PR infographics are rendered to an image-provider URL and embedded in the PR
@@ -311,7 +318,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BASE_REF: ${{ github.base_ref }}
-          _HERMES_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          _HERMES_PR_BASE_SHA: ${{ steps.cutover.outputs.base || github.event.pull_request.base.sha }}
           _HERMES_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: python3 scripts/ci/scan_supply_chain.py patterns
 
@@ -333,7 +340,7 @@ jobs:
         if: ${{ !cancelled() && inputs.event_name == 'pull_request' && inputs.deps }}
         env:
           BASE_REF: ${{ github.base_ref }}
-          _HERMES_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          _HERMES_PR_BASE_SHA: ${{ steps.cutover.outputs.base || github.event.pull_request.base.sha }}
           _HERMES_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: python3 scripts/ci/scan_supply_chain.py dependency-bounds
 

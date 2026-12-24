@@ -46,6 +46,9 @@ jobs:
 
       - name: Run the catalog tests
         env:
+          # Same cap as tests.yml: test_plugin_identity_property.py takes ~370s on a
+          # standard GitHub-hosted runner, over the runner's 300s default.
+          HERMES_TEST_FILE_TIMEOUT: 600
           OPENROUTER_API_KEY: ""
           OPENAI_API_KEY: ""
           NOUS_API_KEY: ""

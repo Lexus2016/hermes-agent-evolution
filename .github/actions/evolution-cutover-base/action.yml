@@ -1,0 +1,44 @@
+name: Evolution cutover comparison base
+description: >-
+  One time only, for the pull request that moves the fork onto the layer: when HEAD^1 lacks
+  evolution/UPSTREAM_RELEASE it is the fork's pre-cutover main, against which every upstream line
+  counts as new. Graft the upstream release tag in as HEAD^1 instead, so this job's HEAD^1
+  comparisons judge the layer alone. Does nothing once main has the marker. origin/main stays put:
+  the contributor check walks history from it, and the old fork commits belong to it.
+inputs:
+  event_name:
+    description: The orchestrator's event name. Only a pull_request checkout has a base to replace.
+    required: true
+  upstream_url:
+    description: Repository that carries the release tag.
+    default: https://github.com/NousResearch/hermes-agent.git
+outputs:
+  base:
+    description: The upstream release commit when the cutover applies, otherwise empty.
+    value: ${{ steps.base.outputs.base }}
+runs:
+  using: composite
+  steps:
+    - id: base
+      shell: bash
+      env:
+        EVENT_NAME: ${{ inputs.event_name }}
+        UPSTREAM_URL: ${{ inputs.upstream_url }}
+      run: |
+        set -euo pipefail
+        base=""
+        if [[ "$EVENT_NAME" == pull_request && -f evolution/UPSTREAM_RELEASE ]] \
+            && git cat-file -e "HEAD^1^{commit}" 2>/dev/null \
+            && ! git cat-file -e "HEAD^1:evolution/UPSTREAM_RELEASE" 2>/dev/null; then
+          tag="v$(tr -d '[:space:]' < evolution/UPSTREAM_RELEASE)"
+          # No --depth: a shallow fetch would cut the history the merge-base checks walk.
+          git fetch --no-tags "$UPSTREAM_URL" "refs/tags/$tag"
+          base="$(git rev-parse 'FETCH_HEAD^{commit}')"
+          if ! git merge-base --is-ancestor "$base" HEAD; then
+            echo "::error::upstream $tag ($base) is not an ancestor of the checked-out commit"
+            exit 1
+          fi
+          git replace --graft HEAD "$base" "$(git rev-parse HEAD^2)"
+          echo "::notice::Comparison base predates the cutover; checking against upstream $tag ($base)."
+        fi
+        echo "base=$base" >> "$GITHUB_OUTPUT"

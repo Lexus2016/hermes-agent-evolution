@@ -55,6 +55,11 @@ jobs:
           # and force a ~79s server-side pack recomputation.
           fetch-depth: 0
 
+      # Every HEAD^1 comparison below then judges the layer alone (one-time cutover PR).
+      - uses: ./.github/actions/evolution-cutover-base
+        with:
+          event_name: ${{ inputs.event_name }}
+
       - uses: ./.github/actions/setup-pm
         id: setup
         with:
@@ -77,6 +82,29 @@ jobs:
           --only ${{ inputs.python
             && 'footguns,detached-spawns,install-root,backend-imports,config-writers,config-readers,dotenv-readers,profile-create-entry,tool-discovery,packaged-imports,os-marker-fakes,desktop-design-tokens,shims'
             || 'desktop-design-tokens' }}
+
+      # Agent Skills spec (#125). evolution_admission.py requires this step for skill changes,
+      # by name. The setup-pm interpreter has no project dependencies here (no extras), so the
+      # YAML parser comes from the isolated CI-tools environment.
+      - name: Run skills spec check
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: python -m scripts.ci.python_packages ruamel.yaml==0.18.16 -- scripts/evolution_skills_spec.py skills
+
+      # ── Evolution security scans (stdlib static scans, no network) ─────────────────────────
+
+      # BenchJack defense (arXiv:2605.12673): the evolution pipeline's evaluator stays isolated
+      # from the implementer. Blocking.
+      - name: Evaluator isolation check (#1807)
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: python scripts/evolution_isolation_check.py
+
+      # LLM-judge prompts must not interpolate untrusted agent content without data delimiters.
+      # Advisory until the templates are fixed.
+      - name: LLM-judge prompt safety scan (#1808, advisory)
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 3
+        run: python scripts/evolution_judge_safety_scan.py
 
       # ── Advisory footgun-family reports (pull requests, python lane) ──────────────────────
 
