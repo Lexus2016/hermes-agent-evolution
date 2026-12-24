@@ -57,7 +57,7 @@ apk add --no-cache -q bash git curl >/dev/null 2>&1 || { echo "HARNESS: apk add 
 git config --global safe.directory '*'
 git config --global url."file://$ORIGIN".insteadOf https://github.com/NousResearch/hermes-agent.git
 echo "=== libc: $(ldd --version 2>&1 | head -n1)"
-bash /work/install.sh --non-interactive </dev/null
+HERMES_REPO_URL=https://github.com/NousResearch/hermes-agent.git bash /work/install.sh --non-interactive </dev/null
 echo "=== install rc=$?"
 echo "=== probes"
 for exe in "$HOME"/.hermes/tools/*/uv "$HOME"/.hermes/tools/*/bin/python3 "$HOME"/.hermes/tools/*/bin/node \

@@ -220,6 +220,7 @@ def new_sandbox(root: Path, origin: Path | None = None, *, pythonpath: Path | No
     (root / "tmp").mkdir(exist_ok=True)
     env["TMPDIR"] = str(root / "tmp")
     env["SHELL"] = "/bin/bash"
+    env["HERMES_REPO_URL"] = OFFICIAL_HTTPS
     # A fresh machine: ~/.local/bin is NOT on PATH yet; the installer must wire it up.
     if origin is not None:
         (home / ".gitconfig").write_text(
