@@ -296,10 +296,10 @@ def run_boot_bootstrap(project_root: Path) -> dict:
     forget_launch_currency()
     # A gateway restarted between a checkout move and `hermes update` boots first: it migrates
     # here and on its first state.db open, so the layer's copy has to exist before either.
-    from hermes_cli.evolution_layer_update import take_pre_layer_copy
+    from hermes_cli.evolution_layer_update import take_pre_layer_copy_at_boot
 
     with contextlib.redirect_stdout(sys.stderr):  # a command's stdout may be machine-read
-        take_pre_layer_copy(project_root)
+        take_pre_layer_copy_at_boot(project_root)
     lock = _RecordLock(record)
     if not lock.acquire():
         return {"home": "lost-race"}

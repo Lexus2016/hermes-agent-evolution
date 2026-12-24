@@ -373,3 +373,18 @@ def test_a_boot_that_migrates_first_still_keeps_the_pre_layer_state(home, monkey
     assert "_config_version: 56" in (copy / "config.yaml").read_text(encoding="utf-8")
     with contextlib.closing(sqlite3.connect(copy / "state.db")) as db:
         assert db.execute("SELECT version FROM schema_version").fetchone() == (34,)
+
+
+@pytest.mark.parametrize("config_version, schema", [(56, None), (61, 35)])
+def test_a_boot_with_nothing_to_protect_writes_and_prints_nothing(home, capsys, config_version, schema):
+    """Daemons and the dashboard boot too: a home without pre-layer data is left alone."""
+    from hermes_cli.evolution_layer_update import take_pre_layer_copy_at_boot
+
+    _set_state(home, config_version, schema or 34)
+    if schema is None:
+        (home / "state.db").unlink()
+
+    take_pre_layer_copy_at_boot(REPO_ROOT)
+
+    assert not (home / "pre-layer-backup").exists()
+    assert capsys.readouterr() == ("", "")
