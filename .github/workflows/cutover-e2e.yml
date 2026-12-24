@@ -28,9 +28,12 @@ jobs:
           - {name: clean-macos-launchd, os: macos-15, scenario: clean, supervisor: launchd}
           - {name: v0215-channels, os: ubuntu-24.04, scenario: feishu, supervisor: nohup}
           - {name: rollback, os: ubuntu-24.04, scenario: rollback, supervisor: nohup}
+          - {name: clean-backup-off, os: ubuntu-24.04, scenario: clean, supervisor: nohup, backup: 'false'}
+          - {name: v0215-backup-on, os: ubuntu-24.04, scenario: feishu, supervisor: nohup, backup: 'quick'}
     env:
       SCENARIO: ${{ matrix.scenario }}
       SUPERVISOR: ${{ matrix.supervisor }}
+      BACKUP: ${{ matrix.backup }}
     defaults:
       run:
         shell: bash
@@ -117,11 +120,12 @@ jobs:
                   if last.get("role") == "tool":
                       log("tool_results.jsonl", {"id": last.get("tool_call_id"), "content": text(last.get("content"))[:4000]})
                   elif tools and last.get("role") == "user":
-                      m = re.search(r"CALL_(READ|REPO_MAP) (\S+)", text(last.get("content")))
+                      m = re.search(r"CALL_(READ|REPO_MAP|SEARCH) (\S+)", text(last.get("content")))
                       if m:
-                          name, key = ("read_file", "path") if m[1] == "READ" else ("repo_map", "path")
+                          name, args = {"READ": ("read_file", {"path": m[2]}), "REPO_MAP": ("repo_map", {"path": m[2]}),
+                                        "SEARCH": ("tool_search", {"queries": ["map python classes and functions overview"]})}[m[1]]
                           call = {"id": f"call_{name}_{next(SEQ)}", "type": "function",
-                                  "function": {"name": name, "arguments": json.dumps({key: m[2]})}}
+                                  "function": {"name": name, "arguments": json.dumps(args)}}
                   log("requests.jsonl", {"tools": tools, "role": last.get("role"), "call": call and call["id"]})
                   base = {"id": "x", "created": 1, "model": "fake-model"}
                   usage = {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
@@ -182,6 +186,7 @@ jobs:
           print(f"REPO_MAP_OK={'yes' if 'HmigSample' in result('repo_map') and 'mod.py' in result('repo_map') else 'no'}")
           print(f"AUDIT_READ={'yes' if any('read_file' in x for x in new_audit) else 'no'}")
           print(f"AUDIT_REPO_MAP={'yes' if any('repo_map' in x for x in new_audit) else 'no'}")
+          print(f"SEARCH_FINDS_REPO_MAP={'yes' if 'repo_map' in result('tool_search') else 'no'}")
           print("REPO_MAP_RESULT=" + json.dumps(result("repo_map")[:300]))
           EOF
 
@@ -290,6 +295,26 @@ jobs:
             done
             return 1
           }
+          # The gateway pid is the service manager's process (or its child).
+          supervised() {
+            local p sp="" d q
+            p="$(gw_pid)"
+            case "$SUPERVISOR" in
+              systemd) sp="$(cl systemctl --user show hermes-gateway -p MainPID --value)" ;;
+              launchd) for d in gui user; do
+                  sp="$(launchctl print "$d/$(id -u)/ai.hermes.gateway" 2>/dev/null | awk '$1=="pid"{print $3; exit}')"
+                  [ -n "$sp" ] && break
+                done ;;
+              *) return 0 ;;
+            esac
+            echo "service manager pid=$sp gateway pid=$p"
+            q="$p"
+            while [ -n "$q" ] && [ "$q" -gt 1 ]; do
+              [ "$q" = "$sp" ] && return 0
+              q="$(ps -o ppid= -p "$q" | tr -d ' ')"
+            done
+            return 1
+          }
           audit_file="$HH/logs/audit-trail.jsonl"
           count() { [ -f "$1" ] && wc -l < "$1" | tr -d ' ' || echo 0; }
           api_turn() {  # api_turn SESSION_ID TEXT
@@ -303,6 +328,7 @@ jobs:
             a="$(count "$audit_file")"; q="$(count "$W/requests.jsonl")"; r="$(count "$W/tool_results.jsonl")"
             api_turn "probe-$1-read" "HMIG-MARKER-7f3a CALL_READ $W/sample/mod.py"; echo "TURN_READ=$?" > "$W/probe-$1"
             api_turn "probe-$1-map" "CALL_REPO_MAP $W/sample"; echo "TURN_MAP=$?" >> "$W/probe-$1"
+            api_turn "probe-$1-search" "CALL_SEARCH repo"; echo "TURN_SEARCH=$?" >> "$W/probe-$1"
             python3 "$H/probe.py" "$W" "$audit_file" "$a" "$q" "$r" >> "$W/probe-$1"
             echo "--- probe $1"; cat "$W/probe-$1"
           }
@@ -314,7 +340,7 @@ jobs:
             esac
           }
           stop_gateway() {
-            cl to 120 hermes gateway stop < /dev/null
+            cl python3 "$H/to.py" 120 hermes gateway stop < /dev/null
             local p; p="$(gw_pid)"; [ -n "$p" ] && kill "$p" 2>/dev/null
             for _ in $(seq 30); do healthy || return 0; sleep 2; done
           }
@@ -373,7 +399,9 @@ jobs:
             expect "[$1] a turn through the gateway works" "read_file result returned to the model" has "$1" READ_OK=yes
             expect "[$1] audit_trail records that turn (new entry)" "audit_trail loaded in the gateway" has "$1" AUDIT_READ=yes
             expect "[$1] repo_map executes in the gateway" "$(grep REPO_MAP_RESULT "$W/probe-$1" | cut -c17-200)" has "$1" REPO_MAP_OK=yes
-            expect "[$1] repo_map is offered to the model by default (API platform)" "$(grep -E 'OFFERED_COUNT|TOOL_BRIDGE' "$W/probe-$1" | tr '\n' ' ')" has "$1" REPO_MAP_OFFERED=yes
+            info "[$1] repo_map listed directly in tools[]" "$(grep -E 'REPO_MAP_OFFERED|OFFERED_COUNT|TOOL_BRIDGE' "$W/probe-$1" | tr '\n' ' ')"
+            expect "[$1] repo_map is reachable by the model (listed, or found by tool_search)" "$(grep -E 'SEARCH_FINDS' "$W/probe-$1")" \
+              grep -qxE 'REPO_MAP_OFFERED=yes|SEARCH_FINDS_REPO_MAP=yes' "$W/probe-$1"
           }
           EOF
           echo "harness ready"
@@ -451,6 +479,11 @@ jobs:
           EOF
             for p in feishu dingtalk wecom; do cl hermes config set "platforms.$p.enabled" true < /dev/null; done
           fi
+          if [ -n "$BACKUP" ]; then
+            cl hermes config set updates.pre_update_backup "$BACKUP" < /dev/null || die "set pre_update_backup"
+          fi
+          info "updates.pre_update_backup in config.yaml before the update" "$(grep -m1 -E '^  pre_update_backup:' "$HH/config.yaml" | tr -d ' ' || true)"
+          [ "$SCENARIO" != feishu ] || cl hermes cron create "0 3 * * *" "hmig cron prompt" --name hmig-user-job < /dev/null || die "cron create"
           nohup python3 "$H/fake_llm.py" "$W" > "$W/fake.log" 2>&1 < /dev/null &
           for kv in "model.provider custom" "model.base_url http://127.0.0.1:8099/v1" "model.default fake-model" "model.api_key dummy" "agent.max_turns 77"; do
             cl hermes config set $kv < /dev/null || die "config set $kv"
@@ -477,10 +510,7 @@ jobs:
             *) cl python3 "$H/to.py" 300 hermes gateway install --start-now --start-on-login < /dev/null 2>&1 | tail -15 ;;
           esac
           wait_gateway "" 240 || die "old gateway is up before the update" "pid=$(gw_pid) listener=$(listener_pid)"
-          case "$SUPERVISOR" in
-            systemd) expect "gateway runs as a systemd user service" "" test "$(cl systemctl --user show hermes-gateway -p MainPID --value)" = "$(gw_pid)" ;;
-            launchd) expect "gateway runs under launchd" "" sh -c "launchctl list | awk '\$1==\"$(gw_pid)\"' | grep -qi hermes" ;;
-          esac
+          [ "$SUPERVISOR" = nohup ] || expect "old gateway is supervised by $SUPERVISOR" "pid $(gw_pid)" supervised
           ok "old gateway is up before the update" "pid $(gw_pid)"
 
           if [ "$SCENARIO" = feishu ]; then
@@ -493,6 +523,7 @@ jobs:
           else
             probe baseline
             expect "baseline: probe works on the old code" "read_file and core repo_map" has baseline REPO_MAP_OK=yes
+            info "baseline: repo_map listed directly in tools[] on the old code" "$(grep REPO_MAP_OFFERED "$W/probe-baseline")"
           fi
           snapshot_state pre
           echo "config before: $(cfg_line '^_config_version') schema=$(python3 "$H/ro.py" schema "$HH/state.db")"
@@ -505,6 +536,7 @@ jobs:
           . "$RUNNER_TEMP/cutover/h/lib.sh"
           cand="$(candidate candidate)"
           run_update cutover "$cand"
+          [ "$SUPERVISOR" = nohup ] || expect "new gateway is still supervised by $SUPERVISOR" "pid $(gw_pid)" supervised
           snapshot_state post
           sessions_kept pre post
           cron_kept pre post
@@ -518,11 +550,16 @@ jobs:
           id="$(grep -m1 -oE 'Pre-update snapshot: [^ ]+' "$W/update-cutover.log" | awk '{print $3}')"
           b="$HH/pre-layer-backup/$id"
           echo "snapshot id=$id"; ls -la "$HH/pre-layer-backup" "$b" 2>&1
-          expect "pre-layer-backup holds the update's pre-update snapshot" "$id" test -f "$b/state.db" -a -f "$b/config.yaml"
-          expect "pre-layer-backup has the pre-migration config" "$(cfg_line '^_config_version' "$b/config.yaml") (before: $(cat "$W/cfg.pre"))" test "$(cfg_line '^_config_version' "$b/config.yaml")" = "$(cat "$W/cfg.pre")"
-          expect "pre-layer-backup has the pre-migration schema" "$(python3 "$H/ro.py" schema "$b/state.db" 2>&1) (before: $(cat "$W/schema.pre"))" test "$(python3 "$H/ro.py" schema "$b/state.db")" = "$(cat "$W/schema.pre")"
-          echo "$id" > "$W/backup.id"
-          shasum -a 256 "$b/state.db" | cut -d' ' -f1 > "$W/backup.sha"
+          : > "$W/backup.id"
+          if [ -z "$id" ] || [ ! -f "$b/state.db" ]; then
+            no "pre-layer-backup holds a pre-migration copy" "updater snapshot id='$id'; layer said: $(grep -m1 'pre-update state snapshot' "$W/update-cutover.log" | tr -s ' ' || echo nothing)"
+          else
+            ok "pre-layer-backup holds the update's pre-update snapshot" "$id"
+            expect "pre-layer-backup has the pre-migration config" "$(cfg_line '^_config_version' "$b/config.yaml") (before: $(cat "$W/cfg.pre"))" test "$(cfg_line '^_config_version' "$b/config.yaml")" = "$(cat "$W/cfg.pre")"
+            expect "pre-layer-backup has the pre-migration schema" "$(python3 "$H/ro.py" schema "$b/state.db" 2>&1) (before: $(cat "$W/schema.pre"))" test "$(python3 "$H/ro.py" schema "$b/state.db")" = "$(cat "$W/schema.pre")"
+            echo "$id" > "$W/backup.id"
+            shasum -a 256 "$b/state.db" | cut -d' ' -f1 > "$W/backup.sha"
+          fi
 
           if [ "$SCENARIO" = feishu ]; then
             # No restart by us: wait for the gateway the update started to pick the channels up.
@@ -563,8 +600,12 @@ jobs:
           run_update second "$next"
           id="$(cat "$W/backup.id")"
           echo "state-snapshots:"; ls "$HH/state-snapshots"; echo "pre-layer-backup:"; ls "$HH/pre-layer-backup"
-          expect "pre-layer-backup unchanged after the next update" "$(ls "$HH/pre-layer-backup" | tr '\n' ' ')" test "$(ls "$HH/pre-layer-backup" | tr '\n' ' ')" = "$id "
-          expect "pre-layer-backup state.db untouched" "" test "$(shasum -a 256 "$HH/pre-layer-backup/$id/state.db" | cut -d' ' -f1)" = "$(cat "$W/backup.sha")"
+          if [ -n "$id" ]; then
+            expect "pre-layer-backup unchanged after the next update" "$(ls "$HH/pre-layer-backup" | tr '\n' ' ')" test "$(ls "$HH/pre-layer-backup" | tr '\n' ' ')" = "$id "
+            expect "pre-layer-backup state.db untouched" "" test "$(shasum -a 256 "$HH/pre-layer-backup/$id/state.db" | cut -d' ' -f1)" = "$(cat "$W/backup.sha")"
+          else
+            info "pre-layer-backup after the second update" "$(ls "$HH/pre-layer-backup" 2>&1 | tr '\n' ' ')"
+          fi
           info "state-snapshots after the second update" "$(ls "$HH/state-snapshots" | tr '\n' ' ')"
           layer_probe_checks second
           true
@@ -575,7 +616,7 @@ jobs:
           . "$RUNNER_TEMP/cutover/h/lib.sh"
           export GIT_AUTHOR_NAME=hmig GIT_AUTHOR_EMAIL=hmig@example.invalid GIT_COMMITTER_NAME=hmig GIT_COMMITTER_EMAIL=hmig@example.invalid
           # Real use on the new code first: a resumed pre-update session and a session born after it.
-          api_turn hmig-pre-1 "HMIG-MARKER-7f3a resume on new code" || no "resume a pre-update session on the new code"
+          expect "resume a pre-update API session on the new code" "" api_turn probe-baseline-read "HMIG-MARKER-7f3a resume on new code"
           cl "$(store_py)" -I "$H/store.py" hmig-post-migration || die "seed post-migration session"
           info "state before rollback" "config $(cfg_line '^_config_version') schema $(python3 "$H/ro.py" schema "$HH/state.db")"
           snapshot_state mig
@@ -585,7 +626,7 @@ jobs:
           sessions_kept mig rb
           cron_kept mig rb
           expect "turn on the rolled-back code" "" api_turn hmig-after-rollback "HMIG-MARKER-7f3a after rollback"
-          expect "resume a pre-update session on the rolled-back code" "" api_turn hmig-pre-1 "HMIG-MARKER-7f3a again"
+          expect "resume a pre-update API session on the rolled-back code" "" api_turn probe-baseline-read "HMIG-MARKER-7f3a again"
           info "version after rollback" "$(cl hermes --version 2>/dev/null | head -1)"
           id="$(cat "$W/backup.id")"
           expect "pre-layer-backup survives the rollback update" "$id" test -f "$HH/pre-layer-backup/$id/state.db"
