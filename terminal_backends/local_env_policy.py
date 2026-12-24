@@ -217,7 +217,10 @@ def _build_adapter_secret_env() -> frozenset:
 # discovers provider plugins that expect a fully initialized auth registry.
 _PROVIDER_ENV_BLOCKLIST = _build_provider_env_blocklist()
 _ADAPTER_SECRET_ENV = _build_adapter_secret_env()
-_HERMES_PROVIDER_ENV_BLOCKLIST = _PROVIDER_ENV_BLOCKLIST | _ADAPTER_SECRET_ENV
+# Evolution layer: the fork's higher-privilege GitHub PATs (PRIVATE mode merge/push, the bot PAT).
+# Tier 1 like GITHUB_TOKEN, and in the blocklist for the consumers that read only that set.
+_FORK_GITHUB_TOKEN_ENV = frozenset({"GITHUB_PRIVATE_TOKEN", "GITHUB_EVOLUTION_TOKEN"})
+_HERMES_PROVIDER_ENV_BLOCKLIST = _PROVIDER_ENV_BLOCKLIST | _ADAPTER_SECRET_ENV | _FORK_GITHUB_TOKEN_ENV
 
 _HOME_ADAPTER_SECRET_CACHE: dict[str, tuple] = {}
 
@@ -781,7 +784,8 @@ _ALWAYS_STRIP_KEYS: frozenset[str] = frozenset({
     "HERMES_PROXY_TOKEN",
     # Remote-compute / infrastructure secrets
     "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET", "DAYTONA_API_KEY",
-}) | _ADAPTER_SECRET_ENV | _left_core_env(secrets_only=True) | _secret_source_bootstrap_env() | DEPLOYMENT_STAMP_ENV
+}) | _ADAPTER_SECRET_ENV | _left_core_env(secrets_only=True) | _secret_source_bootstrap_env() | DEPLOYMENT_STAMP_ENV \
+    | _FORK_GITHUB_TOKEN_ENV
 # ^ every declared adapter secret, every secret source's bootstrap token and every deployment stamp is Tier 1
 _ALWAYS_STRIP_FOLDED: frozenset[str] = frozenset(k.upper() for k in _ALWAYS_STRIP_KEYS)
 

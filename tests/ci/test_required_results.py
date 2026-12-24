@@ -354,3 +354,11 @@ def test_gate_scripts_run_from_the_gate_jobs_sparse_checkout(tmp_path):
     report = subprocess.run([sys.executable, "-I", "-S", "scripts/ci/timings_report.py", "--help"], cwd=tmp_path, env=env,
                             capture_output=True, text=True, timeout=60, check=False)
     assert report.returncode == 0, report.stderr
+
+
+def test_os_tests_gated_off_by_the_workflow_may_skip_only_outside_a_release():
+    needs = {"detect": {"result": "success", "outputs": {"python": "true"}},
+             "tests": {"result": "success"}, "tests-os": {"result": "skipped"}}
+    assert not evaluate_gate(needs)["ok"]
+    assert evaluate_gate(needs, allow_skipped=["tests-os"])["ok"]
+    assert not evaluate_gate(needs, release=True, allow_skipped=["tests-os"])["ok"]

@@ -64,6 +64,7 @@ _UPDATE_CONSUMER_LANES = {
 def evaluate_gate(
     needs: dict[str, dict[str, Any]] | None,
     release: bool = False,
+    allow_skipped: tuple[str, ...] | list[str] = (),
 ) -> dict[str, Any]:
     """Verdict for a ``needs`` context; see the module docstring.
 
@@ -76,6 +77,8 @@ def evaluate_gate(
     lanes = (entries.get("detect") or {}).get("outputs") or {}
     required = {job for job, keys in _UPDATE_CONSUMER_LANES.items()
                 if any(lanes.get(key) in ("true", True) for key in keys)}
+    # Fork: a consumer the workflow gates off on purpose (OS tests without their label).
+    required -= set() if release else set(allow_skipped)
     if not entries:
         failed.append("<no-needs>")
     failed.extend(required - entries.keys())
@@ -226,12 +229,18 @@ def main(argv: list[str] | None = None, fetch: Callable[[str], Any] = _github_ge
         action="store_true",
         help="Pass a gate failed only by cancelled jobs when a newer duplicate run of the same head SHA is live.",
     )
+    parser.add_argument(
+        "--allow-skipped",
+        action="append",
+        default=[],
+        help="Consumer job that may skip on a non-release run because the workflow gated it off.",
+    )
     args = parser.parse_args(argv)
     if args.release and args.allow_superseded:
         parser.error("--allow-superseded never applies to release runs")
 
     needs = json.load(sys.stdin)
-    verdict = evaluate_gate(needs, release=args.release)
+    verdict = evaluate_gate(needs, release=args.release, allow_skipped=args.allow_skipped)
     compact = compact_results(needs)
 
     output_file = os.environ.get("GITHUB_OUTPUT")

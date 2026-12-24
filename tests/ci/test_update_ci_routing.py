@@ -153,7 +153,10 @@ def _run_workflow(rel: str, *, inputs: dict[str, Any], detect: dict[str, Any] | 
             all_ran = all(n in ran for n in needs)
             ctx = {
                 "inputs": inputs,
-                "github": {"event_name": event_name, "ref_type": "branch"},
+                # Fork: the OS lanes are gated on the `run-os-tests` label. It is a cost switch, not
+                # a routing rule, so the replay applies it and asks whether a set lane reaches its suite.
+                "github": {"event_name": event_name, "ref_type": "branch",
+                           "event": {"pull_request": {"labels": [{"name": "run-os-tests"}]}}},
                 "needs": {n: {"outputs": (ran.get(n) or {}).get("outputs", {}),
                               "result": "success" if n in ran else "skipped"} for n in needs},
                 "__status__": {"always": True, "success": all_ran, "failure": False, "cancelled": False},

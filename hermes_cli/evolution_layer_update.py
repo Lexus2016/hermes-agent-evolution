@@ -4,13 +4,14 @@ Independent, idempotent and unattended steps: keep a copy of each profile's pre-
 configure Turbo-Quant Memory, give every profile that runs cron jobs the auto-pause job, and reconcile
 the Evolution cron jobs of profiles that already have them.
 No step may fail the update: a failure prints one line and the next step still runs.
-Both updaters also call :func:`take_pre_layer_copy` before anything migrates that state.
+Both updaters and the boot bootstrap call :func:`take_pre_layer_copy` before anything migrates that state.
 """
 
 from __future__ import annotations
 
 import contextlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -38,6 +39,7 @@ _AUTOPAUSE_DEFINITION = "cron-autopause.yaml"
 #: Written once the home has had the job, so a removal is never undone.
 AUTOPAUSE_MARKER = ".evolution_layer_autopause"
 _REGISTRAR_TIMEOUT_S = 300
+_BACKUP_LOCK_TIMEOUT_S = 240  # under the gateway start watchdog (300 s)
 
 
 @contextlib.contextmanager
@@ -139,15 +141,32 @@ def _keep_older_snapshot(label: str, home: Path) -> None:
     print(f"  ✓ {label}: kept the earlier state snapshot in {target}")
 
 
+@contextlib.contextmanager
+def _backup_lock(home: Path) -> Iterator[None]:
+    """An updater and a booting gateway may both ask: nobody migrates while the other still copies."""
+    from pm.filesystem import lock_path
+
+    fd = lock_path(home / f"{BACKUP_MARKER}.lock", timeout=_BACKUP_LOCK_TIMEOUT_S)
+    if fd is None:
+        raise TimeoutError("another process is still taking the copy")
+    try:
+        yield
+    finally:
+        os.close(fd)
+
+
 def keep_pre_layer_snapshot() -> None:
     for label, home in _profile_homes():
         with _one_line_on_failure(f"pre-layer backup for {label}"):
             marker = home / BACKUP_MARKER
             if marker.exists():
                 continue
-            keep = _keep_older_snapshot if _already_migrated(home) else _snapshot_now
-            keep(label, home)
-            marker.touch()
+            with _backup_lock(home):
+                if marker.exists():
+                    continue
+                keep = _keep_older_snapshot if _already_migrated(home) else _snapshot_now
+                keep(label, home)
+                marker.touch()
 
 
 def take_pre_layer_copy(project_root: Path) -> None:

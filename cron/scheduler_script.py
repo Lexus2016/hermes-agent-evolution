@@ -449,14 +449,35 @@ def _script_argv(
     return [python_exe, str(path)], env_overlay, None
 
 
+def _overlay_profile_env(env: dict[str, str]) -> None:
+    """Evolution layer, deliberate (#124): a cron script gets every variable of its profile's
+    ``.env``, over the sanitized env and read at each run, so a key added after the scheduler
+    started is seen. Existing client jobs depend on it. The home is the one the script itself was
+    resolved under (``_resolve_script_path``), so never another profile's file. Every script gets
+    ``HERMES_HOME``; a value in ``.env`` wins over it."""
+    hermes_home = _sched._get_hermes_home()
+    env["HERMES_HOME"] = str(hermes_home)
+    try:
+        from hermes_cli.env_loader import resolve_home_dotenv
+
+        env.update(resolve_home_dotenv(hermes_home, include_managed=False))
+    except (OSError, ValueError) as exc:  # unreadable or undecodable: the script still runs
+        logger.warning("Cron script runs without the profile .env (%s)", type(exc).__name__)
+    from hermes_constants import get_subprocess_home
+
+    if profile_home := get_subprocess_home():
+        env["HOME"] = profile_home
+
+
 def _run_job_script(
     script_path: str, workdir: Optional[str] = None,
     cancel_event: Optional[_CancelEventLike] = None, interpreter: Optional[str] = None,
 ) -> tuple[bool, str]:
     """Execute a cron job's script and return ``(success, output)``; on failure *output* is the
-    error message for the LLM to report. Env goes through ``build_subprocess_env`` (SECURITY.md
-    §2.3). ``workdir`` sets the subprocess cwd only; the Python process cwd is NEVER mutated (an
-    ``os.chdir()`` would leak into concurrent gateway sessions).
+    error message for the LLM to report. Env goes through ``build_subprocess_env``, then the
+    profile's ``.env`` is laid over it (:func:`_overlay_profile_env`). ``workdir`` sets the
+    subprocess cwd only; the Python process cwd is NEVER mutated (an ``os.chdir()`` would leak into
+    concurrent gateway sessions).
 
     Args: script_path: Path to the script. Relative paths are resolved against HERMES_HOME/scripts/.
     Absolute and ~-prefixed paths are also validated to ensure they stay within the scripts dir. workdir:
@@ -503,6 +524,7 @@ def _run_job_script(
         # in terminal.env_passthrough from that scope (#114209). The factory snapshots the process
         # env itself — no raw copy at the spawn site (test_subprocess_env_guard).
         env = build_subprocess_env(strip_launch_profile=True)
+        _overlay_profile_env(env)  # after the scrub, on purpose
         env.update(env_overlay)
         # Subprocess cwd only (default: scripts-dir parent). NEVER os.chdir() the process.
         # Use the job's workdir as the subprocess cwd when configured, otherwise default to the scripts-dir
