@@ -156,6 +156,13 @@ class TestSymbols:
         assert len(capped["symbols"]) == 10 and capped["truncated"] is True
         assert capped["total_symbols"] == 50
 
+    def test_unusable_arguments_fall_back_to_the_defaults(self, repo_map_on, repo, monkeypatch):
+        _write(repo, "here.py", "def here():\n    pass\n")
+        monkeypatch.chdir(repo)
+        for args in ({"path": "", "max_symbols": 0}, {"max_symbols": "many"}, {"unknown": 1}):
+            result = _call(args)
+            assert {s["name"] for s in result["symbols"]} == {"here"}, (args, result)
+
     def test_non_python_and_unparseable_files_are_skipped(self, repo_map_on, repo):
         _write(repo, "good.py", "def good():\n    pass\n")
         _write(repo, "bad.py", "def bad(:\n    pass\n")
