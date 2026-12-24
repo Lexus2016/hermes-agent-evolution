@@ -74,6 +74,15 @@ After difficult/iterative tasks, offer to save as a skill. If a skill you loaded
   email:
     - email-inbox-triage: Triage an inbox: prioritize threads, draft replies safely.
     - himalaya: Himalaya CLI: IMAP/SMTP email from terminal.
+  evolution:
+    - evolution-analysis: Analyze issues and PRs to prioritize implementation.
+    - evolution-extract: Extract one paper's technique into a validated draft.
+    - evolution-implementation: Implement selected issues and self-update.
+    - evolution-integration: Merge green evolution PRs into main and self-update.
+    - evolution-introspection: Find session blockers and file improvement issues.
+    - evolution-issues: Create GitHub issues and PRs based on research findings.
+    - evolution-orchestrator: Fan a research sub-task out to parallel workers.
+    - evolution-research: Research other agents, papers, and trends.
   - youtube-content: YouTube transcripts to summaries, threads, blogs.
   - obsidian: Read, search, create, and edit notes in the Obsidian vault.
   productivity:

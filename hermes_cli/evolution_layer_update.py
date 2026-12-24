@@ -13,7 +13,6 @@ import contextlib
 import json
 from pathlib import Path
 import shutil
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -74,12 +73,20 @@ def _already_migrated(state: Path) -> bool:
     database = state / "state.db"
     if not database.is_file():
         return False
+    from persistence import PersistenceError
+    from persistence.core.admin import AdminUnsupported
+    from persistence_assembly import open_store_admin
+
     try:
-        with contextlib.closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)) as db:
-            row = db.execute("SELECT version FROM schema_version LIMIT 1").fetchone()
-    except sqlite3.Error:
+        # Naming the provider keeps a file check from loading (and seeding) the current home.
+        admin = open_store_admin(database, provider="sqlite")
+        if isinstance(admin, AdminUnsupported):
+            return False
+        version = admin.schema_version_of(database, timeout_s=5)
+    # RuntimeError: resolving a symlink loop on Python 3.11 and 3.12.
+    except (PersistenceError, RuntimeError):
         return False  # no readable version: the config stamp alone decides
-    return bool(row) and row[0] >= LAYER_SCHEMA_VERSION
+    return version is not None and version >= LAYER_SCHEMA_VERSION
 
 
 def _snapshot_now(label: str, home: Path) -> None:

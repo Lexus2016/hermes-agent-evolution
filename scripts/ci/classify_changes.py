@@ -692,6 +692,7 @@ _E2E_LANES: dict[str, tuple[str, ...]] = {
         "hermes_cli/main.py",  # `hermes desktop --build-only`
         "hermes_cli/venv_sync.py",
         "hermes_cli/source_stamp.py",
+        "hermes_cli/evolution_layer_update.py",  # source_completion's pre-migration state copy
         # Imported by the Desktop build's scripts (scripts/build/desktop.mjs closure).
         "apps/desktop/product-identity.cjs",
         "scripts/msix-shared.mjs",
