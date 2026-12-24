@@ -606,6 +606,7 @@ def _stop_gateways(token: dict, entries: list[dict]) -> None:
     doing live work is left running with its restart pending (``_leave_running``) and the pause rolls
     back: the budget bounds this wait, never the gateway's work."""
     from hermes_cli import update_pause_record as pause_record
+    from hermes_cli.stalled_drain import stalled_drain_watch
     from hermes_cli.update_cmd_drain_report import drain_progress_reporter
     if token.get("force"):
         from hermes_cli.update_cmd_force_stop import force_stop_gateways
@@ -647,6 +648,8 @@ def _stop_gateways(token: dict, entries: list[dict]) -> None:
     )
     print(f"  ⏳ Waiting up to {budget:.0f}s for in-flight turns on {_names(waiting)} to finish before the update...")
     ticks = [drain_progress_reporter(Path(e["home"]) if e.get("home") else None, budget_s=budget) for e in waiting]
+    ticks += [stalled_drain_watch(e["pid"], Path(e["home"]) if e.get("home") else None, born=e.get("ct"))
+              for e in waiting]
     deadline = time.monotonic() + budget
     while waiting and time.monotonic() < deadline:
         if is_cancel_requested():
