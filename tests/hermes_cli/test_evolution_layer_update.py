@@ -355,3 +355,21 @@ def test_autopause_job_name_does_not_opt_an_older_checkout_into_the_pipeline():
     assert not AUTOPAUSE_JOB.startswith("evolution-")
     definition = Path(__file__).resolve().parents[2] / "cron" / "evolution" / "cron-autopause.yaml"
     assert f"name: {AUTOPAUSE_JOB}\n" in definition.read_text(encoding="utf-8")
+
+
+def test_a_boot_that_migrates_first_still_keeps_the_pre_layer_state(home, monkeypatch):
+    """A gateway restarted between the checkout move and `hermes update` runs the boot migration."""
+    from hermes_cli import boot_bootstrap, post_update
+
+    _set_state(home, 56, 34)
+    # The fixture's PATH has no git to read the revision with.
+    monkeypatch.setattr(boot_bootstrap, "current_install_identity", lambda _root: "a" * 40)
+    monkeypatch.setattr(post_update, "BOOT_HOME_STEPS", (("migrate_config", lambda: _set_state(home, 61, 35)),))
+
+    boot_bootstrap.run_boot_bootstrap(REPO_ROOT)
+
+    assert "_config_version: 61" in (home / "config.yaml").read_text(encoding="utf-8")
+    [copy] = _kept(home)
+    assert "_config_version: 56" in (copy / "config.yaml").read_text(encoding="utf-8")
+    with contextlib.closing(sqlite3.connect(copy / "state.db")) as db:
+        assert db.execute("SELECT version FROM schema_version").fetchone() == (34,)

@@ -16,6 +16,7 @@ is gone does this revision's maintenance.
 from __future__ import annotations
 
 from pm.environments import install_state_dir
+import contextlib
 import json
 import logging
 import os
@@ -293,6 +294,12 @@ def run_boot_bootstrap(project_root: Path) -> dict:
     # This revision's maintenance is not on record yet: whoever runs it (here, or a launch that wins
     # the lock) can change a selection after this launch's currency verdict.
     forget_launch_currency()
+    # A gateway restarted between a checkout move and `hermes update` boots first: it migrates
+    # here and on its first state.db open, so the layer's copy has to exist before either.
+    from hermes_cli.evolution_layer_update import take_pre_layer_copy
+
+    with contextlib.redirect_stdout(sys.stderr):  # a command's stdout may be machine-read
+        take_pre_layer_copy(project_root)
     lock = _RecordLock(record)
     if not lock.acquire():
         return {"home": "lost-race"}
