@@ -458,9 +458,9 @@ def _overlay_profile_env(env: dict[str, str]) -> None:
     hermes_home = _sched._get_hermes_home()
     env["HERMES_HOME"] = str(hermes_home)
     try:
-        from dotenv import dotenv_values
+        from hermes_cli.env_loader import resolve_home_dotenv
 
-        env.update((k, v) for k, v in dotenv_values(hermes_home / ".env").items() if v is not None)
+        env.update(resolve_home_dotenv(hermes_home, include_managed=False))
     except (OSError, ValueError) as exc:  # unreadable or undecodable: the script still runs
         logger.warning("Cron script runs without the profile .env (%s)", type(exc).__name__)
     from hermes_constants import get_subprocess_home
