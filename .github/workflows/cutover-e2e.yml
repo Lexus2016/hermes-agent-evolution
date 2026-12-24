@@ -547,14 +547,15 @@ jobs:
           expect "config value kept" "$(cfg_line 'max_turns:')" test "$(cfg_line 'max_turns:')" = "max_turns:77"
 
           # pre-layer-backup: the copy must be the pre-update state, not a migrated one.
-          id="$(grep -m1 -oE 'Pre-update snapshot: [^ ]+' "$W/update-cutover.log" | awk '{print $3}')"
+          # The layer takes its own copy, named <timestamp>-pre-layer.
+          id="$(ls "$HH/pre-layer-backup" 2>/dev/null | grep -- '-pre-layer$' | head -1)"
           b="$HH/pre-layer-backup/$id"
           echo "snapshot id=$id"; ls -la "$HH/pre-layer-backup" "$b" 2>&1
           : > "$W/backup.id"
           if [ -z "$id" ] || [ ! -f "$b/state.db" ]; then
-            no "pre-layer-backup holds a pre-migration copy" "updater snapshot id='$id'; layer said: $(grep -m1 'pre-update state snapshot' "$W/update-cutover.log" | tr -s ' ' || echo nothing)"
+            no "pre-layer-backup holds a pre-migration copy" "layer copy id='$id'; layer said: $(grep -m1 -iE 'pre-layer' "$W/update-cutover.log" | tr -s ' ' || echo nothing)"
           else
-            ok "pre-layer-backup holds the update's pre-update snapshot" "$id"
+            ok "pre-layer-backup holds the layer copy" "$id"
             expect "pre-layer-backup has the pre-migration config" "$(cfg_line '^_config_version' "$b/config.yaml") (before: $(cat "$W/cfg.pre"))" test "$(cfg_line '^_config_version' "$b/config.yaml")" = "$(cat "$W/cfg.pre")"
             expect "pre-layer-backup has the pre-migration schema" "$(python3 "$H/ro.py" schema "$b/state.db" 2>&1) (before: $(cat "$W/schema.pre"))" test "$(python3 "$H/ro.py" schema "$b/state.db")" = "$(cat "$W/schema.pre")"
             echo "$id" > "$W/backup.id"
