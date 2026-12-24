@@ -177,6 +177,18 @@ def take_pre_layer_copy(project_root: Path) -> None:
         keep_pre_layer_snapshot()
 
 
+def take_pre_layer_copy_at_boot(project_root: Path) -> None:
+    """A booting process copies only when it is about to migrate real data: a pre-layer ``state.db``.
+
+    Every launch path boots (gateway, dashboard, daemons), so a fresh or current home must get no
+    new file and no output.
+    """
+    with _one_line_on_failure("pre-layer backup"):
+        if any((home / "state.db").is_file() and not (home / BACKUP_MARKER).exists()
+               and not _already_migrated(home) for _, home in _profile_homes()):
+            take_pre_layer_copy(project_root)
+
+
 def setup_tqmemory() -> None:
     from hermes_cli.tqmemory_setup import reconcile_tqmemory
 
