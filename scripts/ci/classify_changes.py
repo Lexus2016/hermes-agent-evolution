@@ -604,6 +604,7 @@ _E2E_LANES: dict[str, tuple[str, ...]] = {
         # The fork layer's steps, run by every update.
         "hermes_cli/evolution_layer_update.py",
         "hermes_cli/tqmemory_setup.py",
+        "hermes_cli/stalled_drain.py",  # the update restart waits
         "hermes_cli/old_updater",
         # The downgrade refusal (hermes_cli/update_downgrade_guard.py) and the search-index notice
         # (hermes_cli/update_cmd_maint.py) read state.db through the store admin: its contract, the
