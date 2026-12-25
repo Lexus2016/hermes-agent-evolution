@@ -230,3 +230,27 @@ def test_a_broken_upstream_target_is_refused_before_the_second_move(tmp_path, mo
     assert refused.value.path == "hermes_constants.py"
     assert _git(clone, "rev-parse", "HEAD") == commits[1]
     assert not interrupted_pull_marker(clone).exists()
+
+
+def test_a_fork_with_its_own_commits_is_not_told_to_merge_upstream_by_hand(tmp_path, monkeypatch, capsys):
+    for name, value in _env(tmp_path).items():
+        if name.startswith("GIT_") or name == "HOME":
+            monkeypatch.setenv(name, value)
+    upstream = tmp_path / "upstream"
+    upstream.mkdir()
+    _git(upstream, "init", "-q", "-b", "main")
+    _git(upstream, "commit", "-qm", "base", "--allow-empty")
+    origin = tmp_path / "origin"
+    _git(tmp_path, "clone", "-q", str(upstream), str(origin))
+    _git(origin, "commit", "-qm", "fork layer", "--allow-empty")
+    clone = tmp_path / "clone"
+    _git(tmp_path, "clone", "-q", str(origin), str(clone))
+    _git(clone, "remote", "add", "upstream", str(upstream))
+    before = _git(clone, "rev-parse", "HEAD")
+
+    assert _sync_with_upstream_if_needed(["git"], clone, assume_yes=True) is True
+
+    out = capsys.readouterr().out
+    assert "upstream sync is skipped" in out, out
+    assert "git pull" not in out, out
+    assert _git(clone, "rev-parse", "HEAD") == before
