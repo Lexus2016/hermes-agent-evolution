@@ -50,8 +50,22 @@ def test_has_any_credentials_uses_stored_gh_auth_not_network(monkeypatch):
     assert m.has_any_credentials() is True
 
 
+def test_missing_gh_with_a_stored_login_is_not_denied(monkeypatch, tmp_path):
+    """cron has a bare PATH: a stored (keyring) login must read as "cannot check", never "no access"."""
+    hosts = tmp_path / ".config" / "gh" / "hosts.yml"
+    hosts.parent.mkdir(parents=True)
+    hosts.write_text("github.com:\n    user: someone\n    git_protocol: https\n")
+    m = _mod()
+    monkeypatch.setattr(m.Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(m.shutil, "which", lambda *_, **__: None)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_PRIVATE_TOKEN", raising=False)
+    assert m.classify() == m.INCONCLUSIVE
+
+
 def test_has_any_credentials_false_without_token_or_gh(monkeypatch):
     m = _mod()
+    monkeypatch.setattr(m, "_gh_has_stored_auth", lambda: False)
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     monkeypatch.delenv("GITHUB_PRIVATE_TOKEN", raising=False)
     monkeypatch.setattr(m.shutil, "which", lambda _: None)

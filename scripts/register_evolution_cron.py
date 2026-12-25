@@ -565,6 +565,10 @@ def _held_back_by_write_access(run: _Run, name: str, class_a: bool, existing: di
     # inconclusive → leave existing class A untouched; do not create new
     if class_a and run.write_state == "denied":
         if existing and existing.get("id"):
+            # Already paused: keep its reason, or restored access would resume a job paused by hand.
+            if not existing.get("enabled", True) or existing.get("state") == "paused":
+                run.skipped.append(name)
+                return True
             if not run.dry_run:
                 run.cron.pause_job(existing["id"], reason=PAUSE_REASON_NO_WRITE)
             run.skipped.append(name)

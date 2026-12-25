@@ -1040,6 +1040,48 @@ class TestCadenceAndWriteGate:
         assert rc == 0
         assert paused == [("res-1", mod.PAUSE_REASON_NO_WRITE)]
 
+    def test_denied_keeps_the_reason_of_a_job_paused_by_hand(self, tmp_path, monkeypatch):
+        mod = _import_module()
+        mod._classify_write_access = lambda: "denied"
+        src_dir = tmp_path / "cron-src"
+        src_dir.mkdir()
+        (src_dir / "research.yaml").write_text(
+            "name: evolution-research\n"
+            'schedule: "30 9 * * 1"\n'
+            'prompt: "research"\n'
+            "skills:\n  - evolution/research\n"
+            "toolsets:\n  - web\n  - file\n"
+        )
+        home = tmp_path / "hermes-home"
+        home.mkdir()
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        paused = []
+
+        import cron.jobs as jobs_mod
+
+        existing = {
+            "id": "res-1",
+            "name": "evolution-research",
+            "schedule": jobs_mod.parse_schedule("30 9 * * 1"),
+            "prompt": "research",
+            "enabled": False,
+            "state": "paused",
+        }
+        monkeypatch.setattr(jobs_mod, "load_jobs", lambda: [existing])
+        monkeypatch.setattr(
+            jobs_mod,
+            "pause_job",
+            lambda job_id, reason=None: paused.append((job_id, reason)),
+        )
+        monkeypatch.setattr(
+            jobs_mod,
+            "create_job",
+            lambda **kw: (_ for _ in ()).throw(AssertionError("must not create")),
+        )
+        rc = mod.main(["register_evolution_cron.py", str(src_dir)])
+        assert rc == 0
+        assert paused == []
+
     def test_inconclusive_does_not_pause_existing(self, tmp_path, monkeypatch):
         mod = _import_module()
         mod._classify_write_access = lambda: "inconclusive"

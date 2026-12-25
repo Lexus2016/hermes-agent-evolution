@@ -58,8 +58,13 @@ def classify_http(status: Optional[int], body: str) -> str:
     return INCONCLUSIVE
 
 
+def _find_gh() -> Optional[str]:
+    # cron (and the update it runs) gets a bare PATH that lacks Homebrew's bin.
+    return shutil.which("gh") or shutil.which("gh", path="/opt/homebrew/bin:/usr/local/bin")
+
+
 def _gh_api_repo(repo: str) -> tuple[Optional[int], str]:
-    gh = shutil.which("gh")
+    gh = _find_gh()
     if not gh:
         return None, ""
     try:
@@ -137,14 +142,14 @@ def _gh_has_stored_auth() -> bool:
         text = hosts.read_text(encoding="utf-8-sig")
     except OSError:
         return False
-    return "oauth_token" in text or "token:" in text
+    # With keyring storage the file names the account but holds no token.
+    return any(marker in text for marker in ("oauth_token", "token:", "user:"))
 
 
 def has_any_credentials() -> bool:
     if (os.environ.get("GITHUB_PRIVATE_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip():
         return True
-    if shutil.which("gh") is None:
-        return False
+    # A stored login counts even when this PATH has no gh: that is "cannot check", not "no access".
     return _gh_has_stored_auth()
 
 
