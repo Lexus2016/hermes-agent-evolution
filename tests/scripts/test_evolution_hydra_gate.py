@@ -1,6 +1,6 @@
-"""Tests for scripts/evolution_hydra_gate.py — wake-gate that checks upstream
-freshness, GitHub write access, the pipeline halt-state, and the per-edge
-dispatch ledger (#1305) that suppresses false-positive re-wake-ups."""
+"""Tests for scripts/evolution_hydra_gate.py — wake-gate that checks for
+today's research output, GitHub write access, the pipeline halt-state and
+execution capability."""
 
 from __future__ import annotations
 
@@ -51,9 +51,7 @@ class TestMainHalt:
         """A set halt-state must suppress the agent regardless of pool freshness."""
         monkeypatch.setenv("EVOLUTION_PROFILE_DIR", str(tmp_path))
         (tmp_path / "halt-state.txt").write_text("HALTED\n", encoding="utf-8")
-        # Create fresh upstream material so the gate would otherwise wake.
-        (tmp_path / "research").mkdir()
-        (tmp_path / "research" / "2026-07-07.json").write_text("{}", encoding="utf-8")
+        # No research output for today, so the gate would otherwise wake.
 
         with patch.object(
             hydra, "_check_github_write_access", return_value=(True, "ok")
@@ -67,67 +65,7 @@ class TestMainHalt:
         assert json.loads(last_line) == {"wakeAgent": False}
 
 
-class TestDispatchLedger:
-    """The per-edge dispatch ledger (#1305) — a stage already dispatched today
-    must NOT re-wake the orchestrator on a subsequent tick unless the upstream
-    stage produced strictly newer output."""
-
-    def _make_edge_fresh(self, tmp_path: Path, edge: str):
-        """Create upstream-but-not-downstream output for a given edge label so
-        ``_check_pool`` reports the edge as fresh. Uses the real pair mapping."""
-        up_for = {
-            "research→issues": ("research", "issues"),
-            "issues→analysis": ("issues", "analysis"),
-            "introspection→analysis": ("introspection", "analysis"),
-            "analysis→implementation": ("analysis", "implementation"),
-            "implementation→integration": ("implementation", "integration"),
-        }
-        up, _down = up_for[edge]
-        up_dir = tmp_path / up
-        up_dir.mkdir(parents=True, exist_ok=True)
-        (up_dir / f"{hydra._today()}.json").write_text("{}", encoding="utf-8")
-        # downstream dir absent → edge is "fresh" (down_mtime == 0).
-
-    def test_ledger_round_trip(self, tmp_path):
-        """_read_ledger returns what _write_ledger persisted; corrupt/missing
-        files read back as {} (fail-open)."""
-        assert hydra._read_ledger(tmp_path) == {}  # missing file
-        hydra._write_ledger(tmp_path, {"x": {"date": "2026-01-01"}})
-        assert hydra._read_ledger(tmp_path) == {"x": {"date": "2026-01-01"}}
-        # corrupt JSON → fail-open to {}
-        hydra._ledger_path(tmp_path).write_text("{not json", encoding="utf-8")
-        assert hydra._read_ledger(tmp_path) == {}
-
-    def test_ledger_round_trip_byte_stable(self, tmp_path):
-        """P-002: two consecutive write→read cycles produce byte-identical
-        file content (the ledger must be byte-stable so a patch matching the
-        unicode arrow matches the on-disk bytes)."""
-        hydra._write_ledger(
-            tmp_path, {"analysis→implementation": {"date": "2026-01-01"}}
-        )
-        first = hydra._ledger_path(tmp_path).read_bytes()
-        hydra._write_ledger(
-            tmp_path, {"analysis→implementation": {"date": "2026-01-01"}}
-        )
-        second = hydra._ledger_path(tmp_path).read_bytes()
-        assert first == second
-        # The on-disk key must be the REAL unicode arrow (ensure_ascii=False),
-        # not the literal \\u2192 escape sequence.
-        assert b"\\u2192" not in first
-        assert "→".encode() in first
-
-    def test_ledger_migrates_legacy_escaped_key(self, tmp_path):
-        """P-002: a legacy ledger written with the \\u2192-escaped key must be
-        read back under the unicode arrow key (json.loads decodes the escape)."""
-        # Simulate a legacy file: json.dumps with ensure_ascii escapes the arrow.
-        legacy = json.dumps(
-            {"analysis→implementation": {"date": "2026-01-01"}},
-            ensure_ascii=True,
-        )
-        hydra._ledger_path(tmp_path).write_text(legacy, encoding="utf-8")
-        ledger = hydra._read_ledger(tmp_path)
-        assert "analysis→implementation" in ledger
-
+class TestEnvCapability:
     def test_env_capability_present(self, monkeypatch):
         """P-001: an environment with git on PATH is capable."""
         import subprocess as _sp
@@ -168,217 +106,35 @@ class TestDispatchLedger:
         assert capable is True
         assert "fail-open" in reason
 
-    def test_legacy_escaped_key_ledger_suppresses_re_fire(
+
+class TestOnlyResearchWakesHydra:
+    def test_overdue_stages_with_own_cron_do_not_wake_but_research_does(
         self, tmp_path, capsys, monkeypatch
     ):
-        """P-002: a stale ledger whose edge key is stored as the literal
-        \\u2192 escape sequence (the bug) must still suppress a same-day re-fire
-        once normalized on read — the key mismatch must not cause the gate to
-        re-dispatch an already-run stage."""
+        """Introspection/issues need a terminal the Hydra lacks: their overdue
+        output must not wake it, missing research still must."""
         monkeypatch.setenv("EVOLUTION_PROFILE_DIR", str(tmp_path))
-        self._make_edge_fresh(tmp_path, "implementation→integration")
-        edge = "implementation→integration"
-        # Give EVERY stage a today-output so no time trigger / safety wake can
-        # fire — isolating the ledger's verdict on this single edge.
-        for stage in (
-            "research",
-            "issues",
-            "introspection",
-            "analysis",
-            "implementation",
-            "integration",
-            "upstream-sync",
-        ):
-            d = tmp_path / stage
-            d.mkdir(parents=True, exist_ok=True)
-            (d / f"{hydra._today()}.json").write_text("{}", encoding="utf-8")
-        # Make implementation strictly newer than integration so the edge is
-        # genuinely fresh — the ledger entry is what must suppress it.
-        up_file = tmp_path / "implementation" / f"{hydra._today()}.json"
-        up_file.write_text('{"tasks": ["#2400"]}', encoding="utf-8")
-        old_ts = time.time() - 3600
-        ds_file = tmp_path / "integration" / f"{hydra._today()}.json"
-        os.utime(ds_file, (old_ts, old_ts))
-        # Write a LEGACY ledger: json.dumps with ensure_ascii escapes the arrow
-        # to the literal 6-char \\u2192 sequence in the file bytes. Use a large
-        # recorded mtime (a real dispatch records the upstream mtime, which is
-        # ~now) so the mtime comparison alone would suppress — the point is that
-        # the KEY normalization lets the entry be found at all.
-        legacy = json.dumps(
-            {edge: {"date": hydra._today(), "upstream_mtime": time.time() + 1e6}},
-            ensure_ascii=True,
-        )
-        hydra._ledger_path(tmp_path).write_text(legacy, encoding="utf-8")
+        old_ts = time.time() - 48 * 3600
+        for stage in ("introspection", "issues"):
+            (tmp_path / stage).mkdir()
+            old = tmp_path / stage / "2000-01-01.json"
+            old.write_text("{}", encoding="utf-8")
+            os.utime(old, (old_ts, old_ts))
+        (tmp_path / "research").mkdir()
+        research = tmp_path / "research" / f"{hydra._today()}.md"
+        research.write_text("findings", encoding="utf-8")
+
         with patch.object(
             hydra, "_check_github_write_access", return_value=(True, "ok")
         ):
             hydra.main()
-            out = capsys.readouterr().out
-        # The normalized read must find the entry and suppress the re-fire.
-        assert json.loads(out.strip().splitlines()[-1]) == {"wakeAgent": False}
-        assert "already dispatched today" in out
-
-    def test_already_dispatched_false_when_no_entry(self, tmp_path):
-        assert hydra._already_dispatched_today(tmp_path, "edge", 100.0) is False
-
-    def test_already_dispatched_false_for_stale_date(self, tmp_path):
-        """A ledger entry from a prior day does not suppress today's tick."""
-        hydra._write_ledger(
-            tmp_path,
-            {"edge": {"date": "1999-01-01", "upstream_mtime": 100.0}},
-        )
-        assert hydra._already_dispatched_today(tmp_path, "edge", 100.0) is False
-
-    def test_already_dispatched_true_for_same_mtime_today(self, tmp_path):
-        """Same upstream mtime, same day → suppress (the core false-positive fix)."""
-        hydra._write_ledger(
-            tmp_path,
-            {"edge": {"date": hydra._today(), "upstream_mtime": 100.0}},
-        )
-        assert hydra._already_dispatched_today(tmp_path, "edge", 100.0) is True
-
-    def test_already_dispatched_false_for_newer_upstream(self, tmp_path):
-        """Strictly newer upstream mtime → genuine new material → re-fire."""
-        hydra._write_ledger(
-            tmp_path,
-            {"edge": {"date": hydra._today(), "upstream_mtime": 100.0}},
-        )
-        assert hydra._already_dispatched_today(tmp_path, "edge", 200.0) is False
-
-    def test_first_tick_wakes_and_records_dispatch(self, tmp_path, capsys, monkeypatch):
-        """First fresh tick wakes the orchestrator AND writes a ledger entry."""
-        monkeypatch.setenv("EVOLUTION_PROFILE_DIR", str(tmp_path))
-        self._make_edge_fresh(tmp_path, "implementation→integration")
-        with patch.object(
-            hydra, "_check_github_write_access", return_value=(True, "ok")
-        ):
-            rc = hydra.main()
-        assert rc == 0
-        out = capsys.readouterr().out
-        assert "fresh material" in out
-        assert json.loads(out.strip().splitlines()[-1]) == {"wakeAgent": True}
-        # Ledger now has an entry for the edge, dated today.
-        ledger = hydra._read_ledger(tmp_path)
-        assert "implementation→integration" in ledger
-        assert ledger["implementation→integration"]["date"] == hydra._today()
-
-    def test_second_tick_same_day_same_mtime_suppressed(
-        self, tmp_path, capsys, monkeypatch
-    ):
-        """The bug from #1305: a second tick on the same day with NO upstream
-        advancement must NOT re-wake the orchestrator on the SAME edge. This is
-        the regression test for the 20+/day false-positive wake-ups.
-
-        (A wake for an UNRELATED reason — e.g. a time trigger on a different
-        stage — is fine and out of scope for this test; the fix targets
-        repeat-dispatch of an already-adjudicated edge.)"""
-        monkeypatch.setenv("EVOLUTION_PROFILE_DIR", str(tmp_path))
-        self._make_edge_fresh(tmp_path, "implementation→integration")
-        edge = "implementation→integration"
-        with patch.object(
-            hydra, "_check_github_write_access", return_value=(True, "ok")
-        ):
-            hydra.main()  # tick 1 — wakes on the edge + records dispatch
-            out1 = capsys.readouterr().out
-            assert edge in out1
-            assert json.loads(out1.strip().splitlines()[-1]) == {"wakeAgent": True}
-
-            hydra.main()  # tick 2 — same day, same mtime
-            out2 = capsys.readouterr().out
-        last2 = json.loads(out2.strip().splitlines()[-1])
-        if last2["wakeAgent"]:
-            # If it wakes, it must NOT be a repeat-dispatch of the same edge.
-            # The suppression is verified by the edge being absent from the
-            # "fresh material" reason (either it sleeps, or wakes for a
-            # different reason like a time trigger).
-            assert edge not in out2, (
-                f"edge {edge} re-fired on tick 2 with no upstream advancement "
-                f"(reason: {out2.strip()!r})"
-            )
-        else:
-            # It slept — and the reason should note the suppression.
-            assert "already dispatched today" in out2
-
-    def test_newer_upstream_after_dispatch_re_fires(
-        self, tmp_path, capsys, monkeypatch
-    ):
-        """Genuine new material (new upstream CONTENT, #2425) must re-wake even
-        after a same-day dispatch — the ledger must not suppress a real state
-        change. A pure mtime bump with identical bytes stays suppressed."""
-        monkeypatch.setenv("EVOLUTION_PROFILE_DIR", str(tmp_path))
-        # Give EVERY stage a today-output so no time trigger / safety wake can
-        # fire — isolating the ledger's verdict on this single edge.
-        for stage in (
-            "research",
-            "issues",
-            "introspection",
-            "analysis",
-            "implementation",
-            "integration",
-            "upstream-sync",
-        ):
-            d = tmp_path / stage
-            d.mkdir(parents=True, exist_ok=True)
-            (d / f"{hydra._today()}.json").write_text("{}", encoding="utf-8")
-        # Make ONLY implementation newer than its downstream → the single fresh edge.
-        up_file = tmp_path / "implementation" / f"{hydra._today()}.json"
-        up_file.write_text('{"tasks": ["#2400"]}', encoding="utf-8")
-        # Same-tick writes share an mtime (fs granularity) — back-date the
-        # downstream file so the edge is strictly fresh.
-        old_ts = time.time() - 3600
-        ds_file = tmp_path / "integration" / f"{hydra._today()}.json"
-        os.utime(ds_file, (old_ts, old_ts))
-        with patch.object(
-            hydra, "_check_github_write_access", return_value=(True, "ok")
-        ):
-            hydra.main()  # tick 1 — records dispatch (mtime + content hash)
-            capsys.readouterr()
-
-            # Same-content rewrite (mtime-only bump) must NOT re-fire (#2425).
-            new_time = time.time()
-            os.utime(up_file, (new_time, new_time))
-            hydra.main()  # tick 2 — identical bytes → suppressed
-            out2 = capsys.readouterr().out
-            assert json.loads(out2.strip().splitlines()[-1]) == {"wakeAgent": False}
-
-            # Real new material (content change) must re-wake.
-            up_file.write_text(
-                up_file.read_text(encoding="utf-8") + "\n# new merge landed",
-                encoding="utf-8",
-            )
-            hydra.main()  # tick 3 — content changed → wake
-            out3 = capsys.readouterr().out
-        assert "fresh material" in out3
-        assert json.loads(out3.strip().splitlines()[-1]) == {"wakeAgent": True}
-
-    def test_ledger_prunes_old_entries(self, tmp_path):
-        """_record_dispatch prunes entries older than the prune window so the
-        file does not grow unbounded over months."""
-        # Seed with one very old entry and one from today.
-        old = {
-            "ancient-edge": {"date": "2000-01-01", "upstream_mtime": 1.0},
-            "fresh-edge": {"date": hydra._today(), "upstream_mtime": 5.0},
-        }
-        hydra._write_ledger(tmp_path, old)
-        # Recording a new dispatch should drop the ancient entry.
-        hydra._record_dispatch(tmp_path, "new-edge", 10.0)
-        ledger = hydra._read_ledger(tmp_path)
-        assert "ancient-edge" not in ledger
-        assert "fresh-edge" in ledger
-        assert "new-edge" in ledger
-
-    def test_corrupt_ledger_does_not_block_wake(self, tmp_path, capsys, monkeypatch):
-        """A corrupt ledger must fail-open: the first fresh tick still wakes the
-        orchestrator (never suppress a genuine wake-up due to a corrupt file)."""
-        monkeypatch.setenv("EVOLUTION_PROFILE_DIR", str(tmp_path))
-        self._make_edge_fresh(tmp_path, "implementation→integration")
-        hydra._ledger_path(tmp_path).write_text("{broken json", encoding="utf-8")
-        with patch.object(
-            hydra, "_check_github_write_access", return_value=(True, "ok")
-        ):
+            settled = capsys.readouterr().out
+            research.rename(research.with_name("2000-01-01.md"))
             hydra.main()
-            out = capsys.readouterr().out
-        assert json.loads(out.strip().splitlines()[-1]) == {"wakeAgent": True}
+            overdue = capsys.readouterr().out
+
+        assert json.loads(settled.strip().splitlines()[-1]) == {"wakeAgent": False}
+        assert json.loads(overdue.strip().splitlines()[-1]) == {"wakeAgent": True}
 
 
 class TestTodayUtc:
@@ -421,17 +177,10 @@ class TestTodayUtc:
         with patch.object(hydra, "datetime", _FakeDatetime):
             assert hydra._today() == "2026-08-17"
 
-    def test_check_pool_has_no_spurious_upstream_sync_edge(self):
-        """The spurious integration→upstream-sync edge (#2664) must stay gone:
-        the freshness pool contains only real pipeline consumer edges."""
-        fresh_keys = set(hydra._check_pool(Path("/nonexistent/evolution-dir")).keys())
-        assert "integration→upstream-sync" not in fresh_keys
-        assert "implementation→integration" in fresh_keys
-
 
 class TestTimeTriggerResilience3380:
-    """#3380: time triggers must not perpetually wake when a canonical stage output
-    exists for today with a backdated mtime or has already been dispatched today."""
+    """#3380: the time trigger must not perpetually wake when a canonical stage
+    output exists for today with a backdated mtime."""
 
     def test_backdated_mtime_today_output_does_not_fire_overdue(
         self, tmp_path, capsys, monkeypatch
