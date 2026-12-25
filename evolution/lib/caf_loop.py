@@ -27,6 +27,7 @@ def _default_base_dir() -> Path:
 
         return get_hermes_home()
     except Exception:
+        logger.debug("_default_base_dir: using the fallback after an error", exc_info=True)
         return Path.home() / ".hermes"
 
 
@@ -72,7 +73,7 @@ class CafSandboxVerifier:
             try:
                 return bool(verifier(task, answer))
             except Exception as exc:
-                logger.warning("C-A-F verifier callable failed: %s", exc)
+                logger.warning("C-A-F verifier callable failed: %s", exc, exc_info=True)
                 return False
         try:
             proc = subprocess.run(

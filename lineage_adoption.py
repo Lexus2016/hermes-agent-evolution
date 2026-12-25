@@ -57,10 +57,7 @@ def adopt_session_lineage(store, donor, session_id: str, *, retire_donor: bool =
             logger.warning("adoption divergence: donor segment %s has %d messages, "
                            "local copy has %d — donor will NOT be retired", seg_id, donor_count, local_count)
 
-    # Adoption moves our own rows between local profile stores, so preserve recorded provenance.
-    result = _result_dict(
-        store.maintenance.import_sessions([_import_entry(segment) for segment in segments], trust_origin=True)
-    )
+    result = _result_dict(store.maintenance.import_sessions([_import_entry(segment) for segment in segments]))
     imported = result["imported"]
     skipped = result["skipped"]
     adopted = result["ok"] and (imported + skipped) == len(segments)

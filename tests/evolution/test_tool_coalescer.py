@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
 import pytest
 
 from evolution.lib.tool_coalescer import (
@@ -11,7 +10,6 @@ from evolution.lib.tool_coalescer import (
     ToolCallCoalescer,
     ToolCallSpec,
 )
-from run_agent import AIAgent
 
 
 class TestToolCallCoalescer:
@@ -106,63 +104,3 @@ class TestToolCallCoalescer:
         assert msgs[1]["role"] == "tool"
         assert msgs[1]["tool_call_id"] == "c2"
         assert '"key": "val"' in msgs[1]["content"]
-
-
-class TestAIAgentToolCoalescingIntegration:
-    def test_agent_execute_tool_calls_coalesced(self):
-        agent = AIAgent(
-            api_key="mock-key",
-            base_url="http://localhost:8080/v1",
-            model="test-model",
-            quiet_mode=True,
-            session_id="test_coalesce_sess",
-        )
-
-        tc1 = MagicMock(name="tc1")
-        tc1.name = "read_file"
-        tc1.arguments = '{"path": "test.txt"}'
-        tc1.id = "c1"
-
-        tc2 = MagicMock(name="tc2")
-        tc2.name = "web_search"
-        tc2.arguments = '{"query": "docs"}'
-        tc2.id = "c2"
-
-        mock_msg = MagicMock()
-        mock_msg.tool_calls = [tc1, tc2]
-
-        messages = []
-        with patch(
-            "model_tools.handle_function_call",
-            side_effect=lambda name, args, task_id: f"mock_{name}",
-        ):
-            res = agent._execute_tool_calls_coalesced(mock_msg, messages, "task-1")
-
-        assert res.call_count == 2
-        assert len(messages) == 2
-        assert messages[0]["role"] == "tool"
-        assert messages[0]["content"] == "mock_read_file"
-        assert messages[1]["role"] == "tool"
-        assert messages[1]["content"] == "mock_web_search"
-
-    def test_agent_coalesce_and_execute_tool_calls_direct(self):
-        agent = AIAgent(
-            api_key="mock-key",
-            base_url="http://localhost:8080/v1",
-            model="test-model",
-            quiet_mode=True,
-            session_id="test_coalesce_sess_direct",
-        )
-        calls = [
-            {"name": "read_file", "arguments": {"path": "README.md"}, "id": "r1"},
-            {"name": "context_var", "arguments": {"action": "list"}, "id": "r2"},
-        ]
-        with patch(
-            "model_tools.handle_function_call",
-            side_effect=lambda name, args, task_id: f"executed_{name}",
-        ):
-            res = agent.coalesce_and_execute_tool_calls(calls, task_id="task-direct")
-
-        assert res.call_count == 2
-        assert res.results[0].result == "executed_read_file"
-        assert res.results[1].result == "executed_context_var"

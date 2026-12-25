@@ -55,11 +55,14 @@ NEVER silently makes a network call.
 from __future__ import annotations
 
 import json
+import logging
 import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from evolution_harness_code_diff import build_retry_policy_diff
+
+logger = logging.getLogger(__name__)
 
 # A weakness ``kind`` (from the trace miner) maps to exactly one harness
 # proposal ``type``. This is the constrained vocabulary the issues stage relies
@@ -205,6 +208,7 @@ def build_proposal(
         except Exception as exc:  # pragma: no cover - exercised via stub in tests
             # A failing LLM must degrade to the deterministic envelope, never
             # crash the whole batch.
+            logger.debug("build_proposal: using the fallback after an error", exc_info=True)
             authored = {}
             proposal["llm_error"] = _coerce_str(exc)
         if not isinstance(authored, dict):

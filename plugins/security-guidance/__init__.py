@@ -16,7 +16,6 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import patterns as _patterns
-from . import secrets as _secrets
 
 logger = logging.getLogger(__name__)
 
@@ -85,14 +84,7 @@ def _scan_args(tool_name: str, args: Any) -> list[tuple[str, str]]:
         return []
     path_key, content_keys = spec
     path = raw_path if isinstance(raw_path := args.get(path_key), str) else ""
-    findings = [finding for val in (args.get(ck) for ck in content_keys) if isinstance(val, str) and val for finding in _scan_content(path, val)]
-    findings.extend(
-        finding
-        for val in (args.get(ck) for ck in content_keys)
-        if isinstance(val, str) and val
-        for finding in _secrets.scan_secrets(path, val)
-    )
-    return findings
+    return [finding for val in (args.get(ck) for ck in content_keys) if isinstance(val, str) and val for finding in _scan_content(path, val)]
 
 
 def _format_warning_block(findings: list[tuple[str, str]]) -> str:

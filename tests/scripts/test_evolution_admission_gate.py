@@ -43,11 +43,11 @@ def _runner(gate_name, *, slice_job=True):
         "repository": {"full_name": SLUG},
         "pull_requests": [{"head": {"sha": HEAD}, "base": {"sha": BASE}}],
     }
-    jobs = [_job("Python lints / Agent Skills spec check (blocking)", ("Run skills spec check",))]
+    jobs = [_job("Python lints / Python lints", ("Run skills spec check",))]
     if gate_name:
         jobs.append(_job(gate_name))
     if slice_job:
-        jobs.append(_job("Python tests / Run tests slice 1/1", ("Run tests (slice 1/1)",)))
+        jobs.append(_job("Python tests / Run tests (1/1)", ("Run tests",)))
     pages = {
         f"repos/{SLUG}/actions/workflows/ci.yaml/runs?head_sha={HEAD}&event=pull_request&per_page=100": [
             {"workflow_runs": [run]}

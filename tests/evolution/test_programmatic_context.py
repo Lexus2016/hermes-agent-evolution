@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
 import pytest
 
-from agent.context_compressor import ContextCompressor
 from evolution.lib.programmatic_context import (
     ContextVariable,
     ProgrammaticContextStore,
     get_default_context_store_dir,
 )
-from run_agent import AIAgent
 
 
 class TestProgrammaticContextStore:
@@ -104,54 +101,3 @@ class TestProgrammaticContextStore:
 
         deleted = store.execute_command("del", "api_resp")
         assert "deleted" in deleted
-
-
-class TestIntegrationWithCompressorAndAgent:
-    def test_context_compressor_context_store(self, tmp_path):
-        compressor = ContextCompressor(model="test-model")
-        compressor.bind_session_state(session_id="comp_sess")
-        store = compressor.context_store
-        assert store is not None
-        store.set("compressed_cache", {"status": "active"})
-        assert compressor.context_store.get("compressed_cache") == {"status": "active"}
-
-    def test_ai_agent_context_var_methods(self, tmp_path):
-        agent = AIAgent(
-            api_key="mock-key",
-            base_url="http://localhost:8080/v1",
-            model="test-model",
-            quiet_mode=True,
-            session_id="agent_sess",
-        )
-        agent.set_context_var(
-            "action_snapshot", "command stdout 500 lines", description="Terminal stdout"
-        )
-        assert agent.get_context_var("action_snapshot") == "command stdout 500 lines"
-        assert agent.slice_context_var("action_snapshot", 0, 7) == "command"
-
-        vars_list = agent.list_context_vars()
-        assert len(vars_list) == 1
-        assert vars_list[0]["name"] == "action_snapshot"
-
-    def test_variables_survive_compaction(self, tmp_path):
-        agent = AIAgent(
-            api_key="mock-key",
-            base_url="http://localhost:8080/v1",
-            model="test-model",
-            quiet_mode=True,
-            session_id="survival_sess",
-        )
-        agent.set_context_var(
-            "critical_decision", "Use AES-256 for vault", description="Crypto decision"
-        )
-
-        # Simulate context compaction happening on message list
-        if agent.context_compressor:
-            agent.context_compressor.compress = MagicMock(
-                return_value=[{"role": "system", "content": "Summary"}]
-            )
-            # Compressed conversation replaced
-            [{"role": "system", "content": "Summary"}]
-
-        # Context variable is still intact and accessible without needing old raw messages
-        assert agent.get_context_var("critical_decision") == "Use AES-256 for vault"

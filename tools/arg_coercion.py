@@ -8,7 +8,7 @@ conservative: originals are kept whenever a repair is not unambiguous.
 
 import json
 import logging
-import re
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict
 
 from tools.registry import registry
@@ -38,54 +38,25 @@ def coerce_tool_args(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
     except Exception:  # pragma: no cover — never break dispatch
         pass
 
+    entry = registry.get_entry(tool_name)
+    strict = entry is not None and entry.strict_args
+
     for key, value in list(args.items()):
         prop_schema = properties.get(key)
         if not prop_schema:
             continue
         prop_schema = resolve_local_schema_ref(prop_schema, parameters)
-        expected = prop_schema.get("type")
+        expected = prop_schema.get("type") or _union_branch_types(prop_schema, parameters)
+        if strict and isinstance(expected, list) and "null" in expected:
+            non_null = [kind for kind in expected if kind != "null"]
+            if len(non_null) == 1:
+                expected = non_null[0]
+        if strict and isinstance(value, (list, dict)):
+            args[key] = _normalize_json_strings_for_schema(value, prop_schema, parameters, keep_strings=True)
+            continue
+        if strict and (not isinstance(value, str) or expected not in ("integer", "array")):
+            continue
         is_container = isinstance(value, (list, tuple))
-
-        # ── Stringified-array guard for string-typed params (#1681) ──
-        _expected_types = (
-            {expected} if isinstance(expected, str) else set(expected or [])
-        )
-        _accepts_string = "string" in _expected_types
-        _accepts_array = "array" in _expected_types
-        if (
-            _accepts_string
-            and isinstance(value, str)
-            and (
-                value.lstrip().startswith("[")
-                or ("," in value and _is_path_like_param(key))
-            )
-        ):
-            if _accepts_array:
-                parsed_list = _parse_stringified_array_to_list(value)
-                if parsed_list is not None:
-                    logger.info(
-                        "coerce_tool_args: %s.%s received a stringified "
-                        "array string (%.80s...) for a string|array union "
-                        "param — parsing into native list of %d items.",
-                        tool_name,
-                        key,
-                        value,
-                        len(parsed_list),
-                    )
-                    args[key] = parsed_list
-                    continue
-            extracted = _extract_first_from_stringified_array(value)
-            if extracted is not None:
-                logger.info(
-                    "coerce_tool_args: %s.%s received a stringified JSON "
-                    "array string (%.80s...) for a string-typed param — "
-                    "extracting first element.",
-                    tool_name,
-                    key,
-                    value,
-                )
-                args[key] = extracted
-                continue
 
         # Bare non-list value for an array schema. Strings go through
         # _coerce_value first so a JSON-encoded array is parsed and a nullable
@@ -93,9 +64,11 @@ def coerce_tool_args(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
         # own default handling decides between "omit" and "empty list".
         if expected == "array" and value is not None and not is_container:
             if isinstance(value, str):
-                coerced = _coerce_value(value, expected, schema=prop_schema, context=f"{tool_name}.{key}")
+                coerced = _coerce_value(value, expected, schema=prop_schema)
                 if coerced is not value:
-                    args[key] = coerced
+                    args[key] = _normalize_json_strings_for_schema(
+                        coerced, prop_schema, parameters, keep_strings=strict
+                    )
                     continue
                 if value.strip().startswith("["):
                     logger.warning("coerce_tool_args: %s.%s looks like a JSON array string "
@@ -118,141 +91,40 @@ def coerce_tool_args(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
             continue
         if not expected and not _schema_allows_null(prop_schema):
             continue
-        coerced = _coerce_value(value, expected, schema=prop_schema, context=f"{tool_name}.{key}")
+        coerced = _coerce_value(value, expected, schema=prop_schema)
         if coerced is not value:
             args[key] = coerced
             if isinstance(coerced, (list, tuple, dict)):
                 args[key] = _normalize_json_strings_for_schema(
                     coerced, prop_schema, root_schema=parameters
                 )
-            continue
-        if (
-            _schema_accepts_kind(prop_schema, "array", root_schema=parameters)
-            and not _schema_accepts_kind(prop_schema, "string", root_schema=parameters)
-        ):
-            args[key] = [value]
-            logger.warning(
-                "coerce_tool_args: %s.%s JSON-parse failed for list-typed param "
-                "(value %.80r) — wrapping in single-element list as recovery fallback",
-                tool_name,
-                key,
-                value,
-            )
 
     return args
 
 
-_PATH_SEPARATOR_RE = re.compile(r"[/\\]|[.]\w{1,10}\Z|\.\.", re.IGNORECASE)
-_PATH_LIKE_PARAM_RE = re.compile(
-    r"path|file|url|dir|dest|src|dst|target|glob|pattern|prefix|output|input",
-    re.IGNORECASE,
-)
+def _union_branch_types(schema: dict, root_schema: Any) -> str | list | None:
+    """Branch types of a type-less ``anyOf``/``oneOf`` property as the equivalent ``type`` list.
 
-
-def _looks_like_path(token: str) -> bool:
-    """Return True when *token* looks like a filesystem path."""
-    if not token:
-        return False
-    if _PATH_SEPARATOR_RE.search(token):
-        return True
-    if any(token.startswith(p) for p in ("~", ".", "/")):
-        return True
-    return len(token) >= 3
-
-
-def _is_path_like_param(key: str) -> bool:
-    """Return True when *key* names a param that typically holds a path/URL."""
-    if not key:
-        return False
-    return _PATH_LIKE_PARAM_RE.search(key) is not None
-
-
-def _looks_like_path_list_rest(rest: str) -> bool:
-    """Return True when *rest* looks like the remainder of a path list."""
-    if not rest:
-        return False
-    return _PATH_SEPARATOR_RE.search(rest) is not None
-
-
-def _split_path_list(value: str) -> list[str] | None:
-    """Split a comma-separated / bracket-wrapped list of bare path-like items."""
-    if not value or not value.strip():
-        return None
-    s = value.strip()
-    if s.startswith("[") and s.endswith("]"):
-        s = s[1:-1].strip()
-    items = [part.strip().strip("'\"") for part in s.split(",") if part.strip()]
-    if len(items) >= 2:
-        return items
-    return None
-
-
-def _extract_first_from_stringified_array(value: str) -> str | None:
-    """Extract the first element from a stringified JSON array (#1681)."""
-    if not isinstance(value, str):
-        return None
-    stripped = value.strip()
-    try:
-        parsed = json.loads(stripped)
-    except (ValueError, TypeError):
-        parsed = None
-    if isinstance(parsed, list) and parsed:
-        first = parsed[0]
-        if isinstance(first, str):
-            return first
-        return None
-    _comma_list = re.match(
-        r"^[\[\s]*(?P<first>[^,\[\]\s][^,]*?)"
-        r"\s*,\s*(?P<rest>[^\]].*?)[\]\s]*$",
-        stripped,
-        re.DOTALL,
-    )
-    if not _comma_list:
-        return None
-    first_token = _comma_list.group("first").strip()
-    rest = _comma_list.group("rest").strip()
-    if _looks_like_path(first_token) and _looks_like_path_list_rest(rest):
-        logger.info(
-            "coerce_tool_args: extracted first item from comma-separated "
-            "path list (%.60s...) for a string-typed param.",
-            value,
-        )
-        return first_token
-    return None
-
-
-def _parse_stringified_array_to_list(value: str) -> list[str] | None:
-    """Parse a stringified JSON array or comma-separated path list into a
-    native ``list[str]`` (#1681 regression fix).
+    A union with no top-level ``type`` (terminal ``notify: anyOf[boolean, array]``, a
+    non-nullable MCP ``Union[bool, list[str]]``) otherwise yields ``expected=None`` and
+    its string-typed values reach the handler uncoerced (#123345). Desugaring to a type
+    list reuses the type-list machinery unchanged, so ``anyOf[X, Y]`` coerces exactly
+    like ``type: [X, Y]``. Returns ``None`` (leave the value alone) when a branch has
+    no plain scalar type (nested union, dangling/cyclic ``$ref``) or any branch accepts
+    ``string``: the string is then already valid and must not be reinterpreted.
     """
-    if not isinstance(value, str):
-        return None
-    stripped = value.strip()
-    try:
-        parsed = json.loads(stripped)
-    except (ValueError, TypeError):
-        parsed = None
-    if isinstance(parsed, list) and parsed:
-        if all(isinstance(item, str) for item in parsed):
-            return parsed
-        return None
-    _comma_list = re.match(
-        r"^[\[\s]*(?P<first>[^,\[\]\s][^,]*?)"
-        r"\s*,\s*(?P<rest>[^\]].*?)[\]\s]*$",
-        stripped,
-        re.DOTALL,
-    )
-    if not _comma_list:
-        return None
-    first_token = _comma_list.group("first").strip()
-    rest = _comma_list.group("rest").strip()
-    if not (_PATH_SEPARATOR_RE.search(first_token) and _PATH_SEPARATOR_RE.search(rest)):
-        return None
-    inner = stripped.strip("[] \n\t")
-    tokens = [t.strip() for t in inner.split(",")]
-    path_tokens = [t for t in tokens if t and _PATH_SEPARATOR_RE.search(t)]
-    if len(path_tokens) >= 2:
-        return path_tokens
+    for union_key in ("anyOf", "oneOf"):
+        branches = schema.get(union_key)
+        if not isinstance(branches, list) or not branches:
+            continue
+        types: list[str] = []
+        for branch in branches:
+            branch_type = resolve_local_schema_ref(branch, root_schema).get("type") if isinstance(branch, dict) else None
+            if not isinstance(branch_type, str) or branch_type == "string":
+                return None
+            types.append(branch_type)
+        unique = list(dict.fromkeys(types))
+        return unique[0] if len(unique) == 1 else unique
     return None
 
 
@@ -283,11 +155,14 @@ def _normalize_json_strings_for_schema(
     value: Any,
     schema: Any,
     root_schema: Any = None,
+    *,
+    keep_strings: bool = False,
 ) -> Any:
     """Recursively parse JSON-encoded strings where the schema expects array/object.
 
     Schema-guided: a string is only parsed when its schema position expects a
     container, so legitimate JSON-looking ``type: string`` fields survive.
+    ``keep_strings`` (strict tools) also leaves a string alone when a union accepts both.
     Returns the same object when nothing changed (identity = cheap no-op check).
 
     Ported from cline/cline#11803, adapted to hermes-agent's coercion layer.
@@ -299,6 +174,8 @@ def _normalize_json_strings_for_schema(
     schema = resolve_local_schema_ref(schema, root_schema)
 
     if isinstance(value, str):
+        if keep_strings and _schema_accepts_kind(schema, "string", root_schema):
+            return value
         trimmed = value.strip()
         expects_array = _schema_accepts_kind(schema, "array", root_schema)
         expects_object = _schema_accepts_kind(schema, "object", root_schema)
@@ -318,7 +195,7 @@ def _normalize_json_strings_for_schema(
             return value
         out = [
             _normalize_json_strings_for_schema(
-                item, items_schema, root_schema=root_schema
+                item, items_schema, root_schema=root_schema, keep_strings=keep_strings
             )
             for item in value
         ]
@@ -332,32 +209,20 @@ def _normalize_json_strings_for_schema(
         for k, prop_schema in props.items():
             if k in value and isinstance(prop_schema, dict):
                 out[k] = _normalize_json_strings_for_schema(
-                    value[k], prop_schema, root_schema=root_schema
+                    value[k], prop_schema, root_schema=root_schema, keep_strings=keep_strings
                 )
         return out if any(out[k] is not v for k, v in value.items()) else value
 
     return value
 
 
-def _coerce_value(value: str, expected_type, schema: dict | None = None, context: str = ""):
+def _coerce_value(value: str, expected_type, schema: dict | None = None):
     """Coerce string *value* to *expected_type* (str or union list); original on failure."""
     if _schema_allows_null(schema) and value.strip().lower() == "null":
         return None
 
     if isinstance(expected_type, list):
-        quiet = "string" in expected_type
-        for t in expected_type:
-            r = _coerce_value(value, t, schema=schema, context=context)
-            if r is not value:
-                return r
-        return value
-
-    if expected_type == "array":
-        quiet = schema is not None and _schema_accepts_kind(schema, "string")
-        return _coerce_json(value, list, context=context, quiet=quiet)
-    if expected_type == "object":
-        quiet = schema is not None and _schema_accepts_kind(schema, "string")
-        return _coerce_json(value, dict, context=context, quiet=quiet)
+        return next((r for t in expected_type if (r := _coerce_value(value, t, schema=schema)) is not value), value)
 
     coercer = _SCALAR_COERCERS.get(expected_type)
     if coercer is not None:
@@ -379,68 +244,59 @@ def _schema_allows_null(schema: dict | None) -> bool:
                for union_key in ("anyOf", "oneOf"))
 
 
-def _coerce_json(
-    value: str, expected_python_type: type, context: str = "", quiet: bool = False
-):
-    """Parse *value* as JSON when the schema expects an array or object.
-
-    ``context`` (e.g. ``"tool_name.param"``) is included in the parse-failure
-    WARNING so the agent gets a deterministic recovery hint (issue #2953).
-    ``quiet`` suppresses that WARNING when the value is already valid for a
-    sibling union member (e.g. a scalar string on ``["string","array"]``),
-    where a failed JSON parse is expected rather than an error.
-    """
-    if not value or not value.strip():
-        if expected_python_type is list:
-            return []
-        if expected_python_type is dict:
-            return {}
-        return value
+def _coerce_json(value: str, expected_python_type: type):
+    """json.loads *value* when the schema expects array/object; original string on mismatch."""
     name = expected_python_type.__name__
     try:
         parsed = json.loads(value)
     except (ValueError, TypeError) as exc:
-        if expected_python_type is list:
-            items = _split_path_list(value)
-            if items is not None:
-                logger.debug(
-                    "coerce_tool_args: split comma-separated list string for expected "
-                    "type list: %r -> %r",
-                    value,
-                    items,
-                )
-                return items
-        if not quiet:
-            ctx = f"{context} " if context else ""
-            logger.warning(
-                "coerce_tool_args: %sfailed to parse string as JSON for expected type %s "
-                "(value %.80r): %s",
-                ctx,
-                name,
-                value,
-                exc,
-            )
+        logger.warning("coerce_tool_args: failed to parse string as JSON for expected type %s: %s", name, exc)
         return value
     if isinstance(parsed, expected_python_type):
         logger.debug("coerce_tool_args: coerced string to %s via json.loads", name)
         return parsed
-    logger.warning(
-        "coerce_tool_args: JSON-parsed value is %s, expected %s — skipping coercion",
-        type(parsed).__name__,
-        name,
-    )
+    logger.warning("coerce_tool_args: JSON-parsed value is %s, expected %s — skipping coercion",
+                   type(parsed).__name__, name)
     return value
 
 
 def _coerce_number(value: str, integer_only: bool = False):
-    """Parse *value* as a number; original string on failure, inf/nan, or decimals when integer_only."""
+    """Parse *value* as a number; original string on failure, inf/nan, or decimals when integer_only.
+
+    Integer literals are parsed with ``int`` directly so large integers (Discord
+    snowflakes, Telegram ids) keep full precision: a ``float`` round-trip silently
+    corrupts values beyond 2**53. This guards integer branches newly coerced through
+    type-less unions (#123345) and also fixes the pre-existing precision loss for a
+    plain ``type: integer`` (which already corrupted large ids on main). The set of
+    accepted strings is unchanged — ``float`` already accepted underscores and
+    unicode digits.
+    """
+    try:
+        return int(value.strip())
+    except (ValueError, OverflowError):
+        pass
     try:
         f = float(value)
     except (ValueError, OverflowError):
         return value
     if f != f or f in (float("inf"), float("-inf")):
         return value  # not JSON-serializable
-    return int(f) if f == int(f) else value if integer_only else f
+    if f == int(f):
+        # The float may have rounded ("9007199254740993e0") or underflowed ("1e-500") onto an
+        # integer: return an int only when the literal itself is that exact integer.
+        exact = _exact_integer(value)
+        if exact is not None:
+            return exact
+    return value if integer_only else f
+
+
+def _exact_integer(value: str) -> int | None:
+    """The integer *value* spells exactly (``"1e3"``, ``"2.0"``), or ``None`` when it is not one."""
+    try:
+        d = Decimal(value.strip())
+    except InvalidOperation:
+        return None
+    return int(d) if d.is_finite() and d == d.to_integral_value() else None
 
 
 def _coerce_boolean(value: str):

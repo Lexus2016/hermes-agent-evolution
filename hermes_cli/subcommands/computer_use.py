@@ -122,38 +122,6 @@ def _cu_perms_grant(args) -> None:
     sys.exit(request_permissions_grant())
 
 
-def _cu_browser_approve(args) -> None:
-    import subprocess
-    from tools.computer_use.cua_backend import (
-        cua_driver_child_env,
-        resolve_cua_driver_cmd,
-    )
-    from tools.computer_use.cua_backend_driver import cua_driver_install_hint
-    binary = resolve_cua_driver_cmd()
-    if not binary:
-        print(cua_driver_install_hint())
-        sys.exit(2)
-    cmd = [binary, "browser-approve", "--pid", str(args.pid)]
-    window_id = getattr(args, "window_id", None)
-    if window_id is not None:
-        cmd += ["--window-id", str(window_id)]
-    cmd += ["--profile-mode", getattr(args, "profile_mode", "isolated_new")]
-    try:
-        # Interactive passthrough: cua-driver requires a TTY to mint
-        # the grant, prints the token itself, and owns the expiry.
-        proc = subprocess.run(cmd, env=cua_driver_child_env(), check=False)  # health: allow HX006 -- interactive TTY child owns grant prompt and expiry
-    except OSError as exc:
-        print(f"cua-driver browser-approve failed to launch: {exc}", file=sys.stderr)
-        sys.exit(2)
-    if proc.returncode == 0:
-        print(
-            "\nGive the token above to the agent — it passes it as "
-            "approval_token on cua_browser_prepare. Single use, "
-            "expires in ~5 minutes."
-        )
-    sys.exit(proc.returncode)
-
-
 def build_computer_use_parser(subparsers) -> None:
     """Attach the ``computer-use`` subcommand to ``subparsers``."""
     computer_use_parser = subparsers.add_parser(
@@ -225,41 +193,8 @@ def build_computer_use_parser(subparsers) -> None:
             return handler(args)
         computer_use_perms.print_help()
 
-    computer_use_browser_approve = computer_use_sub.add_parser(
-        "browser-approve",
-        help="Mint a single-use token authorizing browser attachment for one exact window",
-        description=(
-            "Runs `cua-driver browser-approve` to mint a five-minute,\n"
-            "single-use token that authorizes ONE browser preparation for the\n"
-            "exact process (and window) you name. Give the printed token to\n"
-            "the agent; it passes it as approval_token on the\n"
-            "cua_browser_prepare action.\n\n"
-            "This is the explicit human boundary for attaching to a browser —\n"
-            "especially an existing signed-in profile, where the DevTools\n"
-            "protocol can see that profile's live pages, cookies, and storage.\n"
-            "Ordinary tool approval never substitutes for this grant, so a\n"
-            "model can never mint or guess the token itself.\n\n"
-            "Find the pid/window_id via the agent (list_windows) or ask it to\n"
-            "read them from a native capture."
-        ),
-    )
-    computer_use_browser_approve.add_argument(
-        "--pid", type=int, required=True,
-        help="Exact browser process id to authorize",
-    )
-    computer_use_browser_approve.add_argument(
-        "--window-id", type=int, default=None,
-        help="Exact native window id (required for existing-profile attachment)",
-    )
-    computer_use_browser_approve.add_argument(
-        "--profile-mode",
-        choices=["isolated_new", "isolated_named", "existing_profile"],
-        default="isolated_new",
-        help="Preparation the token authorizes (default: isolated_new)",
-    )
-
     _actions = {"install": _cu_install, "status": _cu_status, "doctor": _cu_doctor,
-                "permissions": _cu_permissions, "browser-approve": _cu_browser_approve, "screen": _cu_screen}
+                "permissions": _cu_permissions, "screen": _cu_screen}
 
     def cmd_computer_use(args):
         handler = _actions.get(getattr(args, "computer_use_action", None))

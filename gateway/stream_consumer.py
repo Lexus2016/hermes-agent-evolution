@@ -47,17 +47,9 @@ logger = logging.getLogger("gateway.stream_consumer")
 # Queue sentinels (see _drain_queue()).  Bare: _DONE, _NEW_SEGMENT (finalize, start a
 # fresh message), _REOPEN_SEED (EAGER native re-seed after a clarify answer — WeCom
 # typing is driven by the seed frame; lazy re-seed measured 48s of dead air).  Tuples:
-# (_NEW_SEGMENT, text) authoritative text of the segment being closed; (_COMMENTARY, text);
-# (_TOOL_PROGRESS, line) native-bubble overlay; (_FINAL_TEXT, text)
+# (_COMMENTARY, text); (_TOOL_PROGRESS, line) native-bubble overlay; (_FINAL_TEXT, text)
 # authoritative final_response incl. post-stream augmentation, queued just before _DONE;
 # (_FLUSH, threading.Event) barrier; (_APPROVAL_BOUNDARY, future, cancelled_flag).
-def _collapse_ws(text: str) -> str:
-    """Whitespace-collapsed form, matching the agent's ``_normalize_interim_visible_text``."""
-    # str.split() collapses every run of whitespace and strips — same result as the agent's
-    # re.sub(r"\s+", " ", …).strip(), without pulling ``re`` into this module.
-    return " ".join(text.split()) if isinstance(text, str) else ""
-
-
 _DONE = object()
 _NEW_SEGMENT = object()
 _COMMENTARY = object()
@@ -70,6 +62,7 @@ _FUTURE_TYPES = (asyncio.Future, concurrent.futures.Future)
 
 # Boundary finalize text when nothing has accumulated yet (overridable per boundary).
 _DEFAULT_BOUNDARY_PLACEHOLDER = "⏸ 等待审批中..."
+
 
 
 @dataclass
@@ -159,6 +152,13 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         self._max_fallback_flood_retry_seconds = 5.0
 
         self._queue: queue.Queue = queue.Queue()
+        # finish() wakes the run loop's tick sleep: the turn's cleanup awaits this task, so the
+        # reply's terminal frame must not wait out a whole poll interval.
+        self._done_wake = asyncio.Event()
+        self._run_loop_ref: asyncio.AbstractEventLoop | None = None
+        # _DONE is queued and not drained yet: a drain that stopped at an earlier control item
+        # (segment break, commentary, flush, approval boundary) must not sleep before reaching it.
+        self._done_queued = False
         # Every real preview id on screen this response (fresh-final deletes them all);
         # the per-segment set holds only the active segment so failure recovery never
         # deletes an earlier finalized preamble/commentary.
@@ -218,9 +218,6 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         self._last_sent_text = ""    # skip redundant edits
         self._fallback_final_send = False
         self._fallback_prefix = ""
-        # Authoritative text of a segment break deferred because its message was still streaming;
-        # the break fires once that text has fully landed (see ``_segment_still_streaming``).
-        self._pending_break_text = ""
         # Fallback sends only the missing tail after a partial overflow delivery.
         self._fallback_preserve_partial_messages = False
         self._segment_preview_message_ids: set[str] = set()
@@ -254,6 +251,8 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         self._delivery_ambiguous = False
         # A send of this answer was counted as shown although it timed out (it may be lost).
         self._delivery_uncertain = False
+        # A final send of it was refused for good, part of it maybe visible: nothing is owed later.
+        self._delivery_refused = False
 
     def _stream_is_message(self) -> bool:
         """Whether THIS chat's transport treats the stream as the message: per-chat probe
@@ -300,7 +299,7 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
     final_response_sent = property(lambda self: self._final_response_sent)
     message_id = property(lambda self: self._message_id)
     final_content_delivered = property(lambda self: self._final_content_delivered)
-    delivery_uncertain = property(lambda self: self._delivery_uncertain)
+    delivery_uncertain = property(lambda self: self._delivery_uncertain and not self._delivery_refused)
 
     async def _notify_before_finalize(self) -> None:
         """Run the pre-finalize hook exactly once, swallowing hook errors."""
@@ -409,21 +408,13 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
             seen.append(self._visible_prefix())
         return self._shown_as(text, seen)
 
-    def on_segment_break(self, text: Optional[str] = None) -> None:
-        """Finalize the current stream segment and start a fresh message.
-
-        ``text`` is the authoritative text of the segment being closed, when the caller has it. The
-        caller decides a segment is over from the COMPLETED assistant message while that message's
-        deltas may still be in flight, and its "already streamed" test is a PREFIX match
-        (``agent/stream_delivery.py``), so it is true even when almost none of the text has arrived.
-        Without the text, the segment is sealed holding only that prefix and the rest lands in the
-        next message — which is how one sentence was published split mid-word.
-        """
-        self._queue.put((_NEW_SEGMENT, text) if isinstance(text, str) and text else _NEW_SEGMENT)
+    def on_segment_break(self) -> None:
+        """Finalize the current stream segment and start a fresh message."""
+        self._queue.put(_NEW_SEGMENT)
 
     def close_for_approval_prompt(
         self, placeholder: str | None = None, reason: str = "Approval", reopen: bool = False,
-    ) -> asyncio.Future:
+    ) -> asyncio.Future | concurrent.futures.Future | tuple[asyncio.Future | concurrent.futures.Future, dict[str, bool]]:
         """Queue an interaction boundary (approval / clarify prompt) from sync context.
         run() finalizes the current native stream (``placeholder`` when empty), then per
         ``reopen``: False (approval; unbounded waits) degrades to one send() at got_done;
@@ -494,7 +485,7 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         # Text before a boundary is interim, never the final answer: an unsure send of it must
         # not get the clean final redelivered as "may be a duplicate". Cleared even when the
         # no-edit sentinel keeps the rest of the segment state.
-        self._delivery_uncertain = False
+        self._delivery_uncertain = self._delivery_refused = False
         if preserve_no_edit and self._message_id == "__no_edit__":
             return
         # Retain the segment's visible text so has_delivered_text still matches.
@@ -591,11 +582,31 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         loop adopts it as the finalize payload.  Interrupt/error paths call ``finish()`` bare."""
         if final_text is not None:
             self._queue.put((_FINAL_TEXT, final_text))
+        self._done_queued = True  # before the put: the drain that takes _DONE clears it
         self._queue.put(_DONE)
+        if (loop := self._run_loop_ref) is not None:
+            with contextlib.suppress(RuntimeError):  # the loop already closed: nothing waits on the tick
+                loop.call_soon_threadsafe(self._done_wake.set)
+
+    async def _tick(self) -> None:
+        """The poll interval between drains; ``finish()`` cuts one short. The wake is consumed, so a
+        loop that keeps polling after it (a drain that could not finish) sleeps again, never spins.
+        No sleep while ``_DONE`` is still queued behind a control item the last drain stopped at."""
+        if self._done_queued and not self._queue.empty():
+            # Only with something left to drain, and always yielding: a flag that outlived its _DONE
+            # falls through to the wake wait (finish() sets the wake after its put), never a spin.
+            self._done_wake.clear()
+            await asyncio.sleep(0)
+            return
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(0.05):
+                await self._done_wake.wait()
+        self._done_wake.clear()
 
     async def run(self) -> None:
         """Async task that drains the queue and edits the platform message. Its sends are pieces of
         one reply the consumer counts itself, so the adapter never files one on its own."""
+        self._run_loop_ref = asyncio.get_running_loop()
         with reply_file_off():
             await self._run_loop()
 
@@ -684,7 +695,7 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
                 if tick.got_flush:
                     self._signal_flush(tick.flush_event)
 
-                await asyncio.sleep(0.05)  # Small yield to not busy-loop
+                await self._tick()  # Small yield to not busy-loop
 
         except asyncio.CancelledError:
             await self._on_cancelled()
@@ -738,6 +749,7 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
             except queue.Empty:
                 return tick
             if item is _DONE:
+                self._done_queued = False
                 tick.got_done = True
                 return tick
             if item is _NEW_SEGMENT:
@@ -747,12 +759,6 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
                 tick.got_reopen_seed = True
                 return tick
             kind = item[0] if isinstance(item, tuple) and item else None
-            if kind is _NEW_SEGMENT:
-                # The tuple form carries the authoritative text of the segment being closed.
-                if self._segment_still_streaming(item[1]):
-                    continue  # rest of this message is still in flight; keep draining
-                tick.got_segment_break = True
-                return tick
             if kind is _FINAL_TEXT:
                 self._adopt_final_text(item[1])
             elif kind is _TOOL_PROGRESS:  # keep draining to batch simultaneous lines
@@ -772,53 +778,6 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
                 return tick
             else:
                 self._filter_and_accumulate(item)
-                if self._deferred_break_now_due():
-                    tick.got_segment_break = True
-                    return tick
-
-    def _deferred_break_now_due(self) -> bool:
-        """Whether a deferred segment break has become due: its message has fully landed.
-
-        Firing it here rather than waiting for the next boundary is what keeps the FOLLOWING round
-        clean: the break resets the segment, so the next round's text accumulates from empty and its
-        own break is judged against its own text instead of the previous round's.
-        """
-        pending = self._pending_break_text
-        if not pending or not _collapse_ws(self._accumulated).endswith(pending):
-            return False
-        self._pending_break_text = ""
-        return True
-
-    def _segment_still_streaming(self, authoritative: str) -> bool:
-        """Whether this break would seal a message whose own deltas are still arriving.
-
-        The caller decides a segment is over from the COMPLETED assistant message, while its deltas
-        may still be in flight, and its "already streamed" test is a PREFIX match
-        (``agent/stream_delivery.py``) -- true even when only a few characters have landed. Sealing
-        then publishes a fragment as a finished message and pushes the remainder into the next one,
-        which is how one sentence appeared split mid-word.
-
-        So the break is DROPPED while what is held is a strict prefix of the authoritative text: the
-        remaining deltas land in the same message, and the next boundary (the following round's
-        break, or the turn's finalize) closes it. Nothing is rewritten here -- adopting the text
-        instead would publish the full sentence and then the still-arriving tail a second time.
-
-        Whitespace is collapsed for the comparison so the paragraph break the agent prepends after a
-        tool iteration cannot defeat the match. A divergent segment is a DIFFERENT message, not an
-        incomplete one, so its break is honoured as before.
-        """
-        if not isinstance(authoritative, str) or not authoritative:
-            return False
-        held = _collapse_ws(self._accumulated)
-        if not held:
-            return False  # nothing on screen to keep open
-        norm_auth = _collapse_ws(authoritative)
-        if norm_auth == held or not norm_auth.startswith(held):
-            return False
-        logger.debug("Segment break deferred: holding %d of %d chars, rest still streaming",
-                     len(held), len(norm_auth))
-        self._pending_break_text = norm_auth
-        return True
 
     def _adopt_recovered_reply(self, final_raw: str) -> bool:
         """Reconcile a marker-followed reply against its own prior segment, not older commentary."""
@@ -976,6 +935,9 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         if tick.got_done:
             tail_delivered = (not self._accumulated
                               or await self._send_or_edit(self._accumulated, finalize=True))
+            if not tail_delivered and self._fallback_final_send:
+                await self._send_fallback_final(self._accumulated)  # only the tail's start landed
+                return True
             # ``_already_sent`` may be True from prior state — only heads + tail count.
             self._final_response_sent = heads_delivered and tail_delivered
             if self._final_response_sent:
@@ -1125,7 +1087,8 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
             # Retry after the finalize tick failed.  finalize=True keeps stream-is-the-
             # message adapters out of the draft-frame branch, whose dedupe against the
             # last UNSEALED frame would report success with no transport call.
-            await self._finalize_edit(self._accumulated)
+            if not await self._finalize_edit(self._accumulated) and self._fallback_final_send:
+                await self._send_fallback_final(self._accumulated)
 
     async def _finalize_edit(self, text: str, *, record: bool = True) -> bool:
         """finalize=True send_or_edit; on success mark the turn delivered (+ record payload)."""

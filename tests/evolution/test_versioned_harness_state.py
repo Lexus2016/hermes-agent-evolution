@@ -9,7 +9,6 @@ from evolution.lib.versioned_harness_state import (
     VersionedHarnessState,
     get_default_harness_state_dir,
 )
-from run_agent import AIAgent
 
 
 class TestVersionedHarnessState:
@@ -138,35 +137,3 @@ class TestVersionedHarnessState:
 
         hist_json = state.execute_command("list")
         assert '"version": 1' in hist_json
-
-
-class TestAIAgentHarnessIntegration:
-    def test_agent_harness_update_and_rollback(self, tmp_path):
-        agent = AIAgent(
-            api_key="mock-key",
-            base_url="http://localhost:8080/v1",
-            model="test-model",
-            quiet_mode=True,
-            session_id="agent_harness_sess",
-        )
-        init_instr = agent.get_harness_instructions()
-
-        # Update instructions mid-task
-        v2 = agent.update_harness_instructions(
-            "New operating rules: write Python 3.11 typed code only",
-            reason="Adopt strict typing",
-        )
-        assert v2 is not None
-        assert v2.version == 2
-        assert (
-            agent.get_harness_instructions()
-            == "New operating rules: write Python 3.11 typed code only"
-        )
-
-        # Rollback bad instruction edit
-        v3 = agent.rollback_harness_instructions(
-            reason="Revert strict typing for legacy project"
-        )
-        assert v3 is not None
-        assert v3.version == 3
-        assert agent.get_harness_instructions() == init_instr

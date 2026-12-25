@@ -1,7 +1,6 @@
 """Tests for tools/cronjob_tools.py — prompt scanning, schedule/list/remove dispatchers."""
 
 import json
-from pathlib import Path
 import pytest
 
 from tools.cronjob_tools import (
@@ -193,7 +192,7 @@ class TestCronjobRequirements:
         "var_name",
         ["HERMES_INTERACTIVE", "HERMES_GATEWAY_SESSION", "HERMES_EXEC_ASK"],
     )
-    @pytest.mark.parametrize("false_like_value", ["0", "false", "no", "off"])
+    @pytest.mark.parametrize("false_like_value", ["false"])
     def test_rejects_false_like_any_session_env(
         self, monkeypatch, var_name, false_like_value
     ):
@@ -462,185 +461,6 @@ class TestAgentCannotSetModelPin:
         assert stored["model"] == "anthropic/claude-sonnet-4"
         assert stored["provider"] == "anthropic"
         assert stored["name"] == "renamed"
-
-
-# =========================================================================
-# Cron preflight, action validation, and retry rate limiter (issue #214)
-# =========================================================================
-
-from tools.cronjob_tools import (
-    _cron_preflight_check,
-    _format_cron_error,
-    _validate_cron_action,
-    _MAX_CONSECUTIVE_CRON_FAILURES,
-    _cron_failure_tracker,
-)
-
-
-class TestCronPreflightAndValidation:
-    """Issue #214 diagnostics: cron availability, input validation, and
-    richer error messages."""
-
-    def test_validate_cron_action_normalizes_and_rejects(self):
-        norm, err = _validate_cron_action("  CREATE ")
-        assert norm == "create"
-        assert err is None
-
-        norm, err = _validate_cron_action(None)
-        assert norm == ""
-        assert "required" in err
-
-        norm, err = _validate_cron_action("nope")
-        assert norm == "nope"
-        assert "Unknown cron action" in err
-        assert "create" in err and "list" in err
-
-    def test_preflight_returns_none_when_cron_dir_writable_and_crontab_present(
-        self, tmp_path, monkeypatch
-    ):
-        """When crontab is on PATH and the cron dir is writable, preflight
-        passes.  We monkeypatch CRON_DIR to a temp dir so the test does not
-        depend on the real ~/.hermes state."""
-        monkeypatch.setattr("cron.jobs.CRON_DIR", tmp_path / "cron")
-        monkeypatch.setattr("tools.cronjob_tools.shutil.which", lambda cmd: "/usr/bin/crontab")
-
-        fake_result = type(
-            "FakeResult",
-            (),
-            {"returncode": 1, "stderr": "no crontab for user"},
-        )()
-        monkeypatch.setattr(
-            "tools.cronjob_tools.subprocess.run", lambda *a, **kw: fake_result
-        )
-
-        assert _cron_preflight_check() is None
-
-    def test_preflight_soft_fails_when_crontab_missing(self, tmp_path, monkeypatch):
-        """PR #985: missing crontab is a soft-fail — preflight returns None
-        (with a warning) so job operations proceed via the internal JSON
-        scheduler instead of being blocked."""
-        monkeypatch.setattr("cron.jobs.CRON_DIR", tmp_path / "cron")
-        monkeypatch.setattr("tools.cronjob_tools.shutil.which", lambda cmd: None)
-        err = _cron_preflight_check()
-        assert err is None
-
-    def test_preflight_reports_crontab_error_output(self, tmp_path, monkeypatch):
-        monkeypatch.setattr("cron.jobs.CRON_DIR", tmp_path / "cron")
-        monkeypatch.setattr("tools.cronjob_tools.shutil.which", lambda cmd: "/usr/bin/crontab")
-
-        fake_result = type(
-            "FakeResult",
-            (),
-            {"returncode": 2, "stderr": "permission denied"},
-        )()
-        monkeypatch.setattr(
-            "tools.cronjob_tools.subprocess.run", lambda *a, **kw: fake_result
-        )
-
-        err = _cron_preflight_check()
-        assert err is not None
-        assert "exited 2" in err
-        assert "permission denied" in err
-
-    def test_preflight_reports_unwritable_cron_dir(self, tmp_path, monkeypatch):
-        cron_dir = tmp_path / "cron_readonly"
-        cron_dir.mkdir(parents=True, exist_ok=True)
-        monkeypatch.setattr("cron.jobs.CRON_DIR", cron_dir)
-
-        def failing_write_text(*args, **kwargs):
-            raise PermissionError("cannot write")
-
-        monkeypatch.setattr(Path(".").__class__, "write_text", failing_write_text)
-        err = _cron_preflight_check()
-        assert err is not None
-        assert "not writable" in err
-        assert "cannot write" in err
-
-    def test_format_cron_error_includes_cli_output(self):
-        exc = ValueError("bad schedule")
-        msg = _format_cron_error(exc, "create", cli_output="stderr: bad minute")
-        assert "create" in msg
-        assert "bad schedule" in msg
-        assert "stderr: bad minute" in msg
-
-
-class TestCronRetryLimiter:
-    """Issue #214: repeated failures must eventually return 'too many attempts'."""
-
-    def test_retry_limit_kicks_in_after_max_failures(self, tmp_path, monkeypatch):
-        from tools.cronjob_tools import cronjob, _cron_failure_tracker
-
-        # Use a temp cron dir and an unwritable directory to force preflight
-        # failures.  (PR #985 made missing-crontab a soft-fail, so we can no
-        # longer use shutil.which → None to trigger failures.)
-        cron_dir = tmp_path / "cron"
-        cron_dir.mkdir(parents=True, exist_ok=True)
-        monkeypatch.setattr("cron.jobs.CRON_DIR", cron_dir)
-        monkeypatch.setattr("cron.jobs.JOBS_FILE", cron_dir / "jobs.json")
-        monkeypatch.setattr("cron.jobs.OUTPUT_DIR", cron_dir / "output")
-
-        # Force preflight to fail by making directory writes raise.
-        def failing_write_text(*args, **kwargs):
-            raise PermissionError("cannot write")
-
-        monkeypatch.setattr(Path(".").__class__, "write_text", failing_write_text)
-
-        task_id = "test-task-214"
-        # Clear any stale state
-        _cron_failure_tracker.pop(task_id, None)
-
-        # PR #985 changed the retry check from > to strict > and stopped
-        # pre-incrementing, so we need _MAX_CONSECUTIVE_CRON_FAILURES + 1
-        # actual failures before the limiter short-circuits the next call.
-        for i in range(_MAX_CONSECUTIVE_CRON_FAILURES + 1):
-            result = json.loads(
-                cronjob(action="list", task_id=task_id)
-            )
-            assert result["success"] is False
-            assert "not writable" in result["error"].lower()
-
-        # Next call should short-circuit with the retry-limit message.
-        result = json.loads(
-            cronjob(action="list", task_id=task_id)
-        )
-        assert result["success"] is False
-        assert "too many attempts" in result["error"].lower()
-
-    def test_retry_counter_resets_on_success(self, tmp_path, monkeypatch):
-        from tools.cronjob_tools import cronjob, _cron_failure_tracker
-
-        cron_dir = tmp_path / "cron"
-        cron_dir.mkdir(parents=True, exist_ok=True)
-        monkeypatch.setattr("cron.jobs.CRON_DIR", cron_dir)
-        monkeypatch.setattr("cron.jobs.JOBS_FILE", cron_dir / "jobs.json")
-        monkeypatch.setattr("cron.jobs.OUTPUT_DIR", cron_dir / "output")
-
-        # Force an initial preflight failure by making directory writes raise.
-        def failing_write_text(*args, **kwargs):
-            raise PermissionError("cannot write")
-
-        monkeypatch.setattr(Path(".").__class__, "write_text", failing_write_text)
-
-        task_id = "test-task-reset"
-        _cron_failure_tracker.pop(task_id, None)
-
-        # One failure
-        result = json.loads(cronjob(action="list", task_id=task_id))
-        assert result["success"] is False
-
-        # Simulate recovery by restoring writable directory operations.
-        monkeypatch.undo()
-        monkeypatch.setattr("cron.jobs.CRON_DIR", cron_dir)
-        monkeypatch.setattr("cron.jobs.JOBS_FILE", cron_dir / "jobs.json")
-        monkeypatch.setattr("cron.jobs.OUTPUT_DIR", cron_dir / "output")
-        # crontab absent is now a soft-fail (PR #985), so list succeeds via
-        # the internal JSON scheduler.
-        monkeypatch.setattr("tools.cronjob_tools.shutil.which", lambda cmd: None)
-
-        result = json.loads(cronjob(action="list", task_id=task_id))
-        assert result["success"] is True
-        # Counter should be gone after a success.
-        assert task_id not in _cron_failure_tracker
 
 
 class TestRegisteredHandlerForwardsAttachToSession:

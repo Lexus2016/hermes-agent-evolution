@@ -27,8 +27,7 @@ def get_provider_env(name: str) -> str:
     delegate children / subprocess runs. Stripped value, or ``""`` when unset.
 
     Falls back to a bare ``os.getenv`` when the config module is unavailable (stripped installs, early
-    import contexts). See #40190. Only when scope state proves a standalone caller.
-    Never when a profile secret scope is bound: a scoped miss means the
+    import contexts). See #40190. Never when a profile secret scope is bound: a scoped miss means the
     served profile has no key, and ``os.environ`` holds the LAUNCH profile's — a routed profile without
     an Exa/Parallel key must be refused, not search on another profile's key.
     """
@@ -39,8 +38,8 @@ def get_provider_env(name: str) -> str:
     except Exception as exc:
         try:
             from agent.secret_scope import UnscopedSecretError
-        except Exception:
-            raise RuntimeError("Web provider profile scope is unavailable") from None
+        except ImportError:
+            UnscopedSecretError = ()  # type: ignore[assignment,misc]
         if isinstance(exc, UnscopedSecretError):
             raise
         val = None
@@ -57,10 +56,9 @@ def get_provider_env(name: str) -> str:
 def _secret_scope_state() -> tuple[bool, bool]:
     try:
         from agent.secret_scope import current_secret_scope, is_multiplex_active
-        return current_secret_scope() is not None, is_multiplex_active()
     except Exception:
-        # Unknown scope state cannot authorize reading the launch profile's env.
-        raise RuntimeError("Web provider profile scope is unavailable") from None
+        return False, False
+    return current_secret_scope() is not None, is_multiplex_active()
 
 
 class WebSearchProvider(ProviderBase):

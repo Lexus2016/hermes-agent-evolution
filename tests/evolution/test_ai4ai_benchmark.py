@@ -197,3 +197,17 @@ def test_cli_subcommand_execution(tmp_path):
     )
     data_trend = json.loads(res_trend.stdout)
     assert data_trend["runs_count"] == 1
+
+
+def test_cli_lists_tasks_as_json(capsys):
+    import argparse
+    import importlib.util
+
+    script = Path(__file__).resolve().parents[2] / "scripts" / "evolution_benchmark.py"
+    spec = importlib.util.spec_from_file_location("evolution_benchmark_cli", script)
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+
+    assert cli.cmd_tasks(argparse.Namespace(json=True)) == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert [task["task_id"] for task in listed] == [task.task_id for task in BUILTIN_TASKS]

@@ -13,10 +13,6 @@ from dataclasses import dataclass, field, asdict
 from typing import Any, ClassVar, Dict, Optional
 
 
-def _now_ns() -> int:
-    return time.time_ns()
-
-
 class _MonitoringEvent:
     __slots__ = ()
     EVENT: ClassVar[str]
@@ -79,31 +75,4 @@ class CronExecutionEvent(_MonitoringEvent):
     ts_ns: int = field(default_factory=time.time_ns)
 
 
-@dataclass(slots=True)
-class ExecuteToolEvent:
-    """Content-free tool-execution span projection for OTel MCP tracing.
-
-    Carries only the low-cardinality OTel MCP identifiers — never tool
-    args/results.
-    """
-
-    name: str
-    tool_name: Optional[str] = None
-    mcp_method_name: Optional[str] = None
-    mcp_session_id: Optional[str] = None
-    mcp_protocol_version: Optional[str] = None
-    status: str = "completed"
-    duration_ms: Optional[int] = None
-    error_class: Optional[str] = None
-    ts_ns: int = field(default_factory=_now_ns)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"event": "execute_tool", **asdict(self)}
-
-
-__all__ = [
-    "CronExecutionEvent",
-    "ExecuteToolEvent",
-    "GatewayDiagnosticEvent",
-    "GatewayHealthEvent",
-]
+__all__ = ["CronExecutionEvent", "GatewayDiagnosticEvent", "GatewayHealthEvent"]

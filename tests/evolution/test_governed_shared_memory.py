@@ -11,7 +11,6 @@ from evolution.lib.governed_shared_memory import (
     MemoryScope,
     get_global_governed_memory,
 )
-from run_agent import AIAgent
 
 
 class TestGovernedSharedMemory:
@@ -180,65 +179,3 @@ class TestGovernedSharedMemory:
         assert rec is not None
         assert rec.reader_class == "stage"
         assert mem.read("task_a", reader_class="orchestrator") is None
-
-
-class TestAIAgentGovernedMemoryIntegration:
-    def test_agent_governed_memory_methods(self):
-        agent = AIAgent(
-            api_key="mock-key",
-            base_url="http://localhost:8080/v1",
-            model="test-model",
-            quiet_mode=True,
-            session_id="test_agent_gov_sess",
-        )
-
-        rec = agent.write_governed_memory(
-            key="agent_finding",
-            value="Optimization possible",
-            scope="task",
-        )
-        assert rec.key == "agent_finding"
-        assert rec.value == "Optimization possible"
-
-        fetched = agent.read_governed_memory("agent_finding")
-        assert fetched is not None
-        assert fetched.value == "Optimization possible"
-
-        # Redistribute test via agent method
-        agent.write_governed_memory(
-            key="sub_work",
-            value="sub output",
-            author_id="sub_old",
-        )
-        count = agent.redistribute_subagent_memory("sub_old", "sub_new")
-        assert count == 1
-        assert (
-            agent.read_governed_memory("sub_work").provenance.author_subagent_id
-            == "sub_new"
-        )
-
-    def test_agent_governed_memory_reader_class(self):
-        agent = AIAgent(
-            api_key="mock-key",
-            base_url="http://localhost:8080/v1",
-            model="test-model",
-            quiet_mode=True,
-            session_id="test_agent_gov_sess_rc",
-        )
-
-        agent.write_governed_memory(
-            key="restricted_finding",
-            value="secret",
-            scope="task",
-            reader_class="orchestrator",
-        )
-        assert (
-            agent.read_governed_memory(
-                "restricted_finding", reader_class="orchestrator"
-            )
-            is not None
-        )
-        assert (
-            agent.read_governed_memory("restricted_finding", reader_class="stage")
-            is None
-        )

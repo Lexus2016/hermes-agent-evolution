@@ -10,7 +10,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from agent.usage_pricing import CanonicalUsage, estimate_usage_cost, format_cost_label, format_duration_compact, format_token_count_compact, has_known_pricing
+from agent.usage_pricing import CanonicalUsage, estimate_usage_cost, format_cost_label, format_duration_compact, has_known_pricing
 from hermes_cli.timefmt import coerce_epoch
 from hermes_time import safe_strftime
 import itertools
@@ -81,8 +81,6 @@ def _day(ts: Any) -> str:
 class InsightsEngine:
     """Analyzes session history through the usage analytics reads of a session store."""
 
-    COST_ATTRIBUTION_METHOD = "proportional_by_response_chars_fallback_call_count"
-
     def __init__(self, db, *, persistence=None):
         self.db = db
         self.persistence = persistence
@@ -92,9 +90,6 @@ class InsightsEngine:
         """The usage analytics of the engine's handle, else of a reader opened beside ``db`` for one read."""
         if self.persistence is not None:
             yield self.persistence.usage_analytics
-            return
-        if hasattr(self.db, "usage_analytics"):
-            yield self.db.usage_analytics
             return
         from persistence_assembly import open_persistence_reader
         with open_persistence_reader(Path(self.db.db_path)) as reader:
@@ -117,338 +112,18 @@ class InsightsEngine:
         message_stats = self._get_message_stats(cutoff, source)
         if not sessions:
             return {"days": days, "source_filter": source, "empty": True, "overview": {}, "models": [], "platforms": [], "tools": [],
-                    "tool_costs": [],
-                    "subagents": {
-                        "subagent_sessions": 0,
-                        "total_cost": 0.0,
-                        "total_tokens": 0,
-                        "by_model": [],
-                    },
-                    "cost_attribution": self.COST_ATTRIBUTION_METHOD,
                     "skills": self._compute_skill_breakdown([]), "activity": {}, "top_sessions": []}
         models = self._compute_model_breakdown(sessions, cutoff, source)
-        per_session_tool_usage = self._get_per_session_tool_usage(cutoff, source)
-        tool_costs = self._compute_tool_cost_attribution(sessions, per_session_tool_usage)
-        subagents = self._compute_subagent_cost_attribution(sessions)
         return {
             "days": days, "source_filter": source, "empty": False, "generated_at": time.time(),
             "overview": self._compute_overview(sessions, message_stats, models),
             "models": models,
             "platforms": self._compute_platform_breakdown(sessions),
             "tools": self._compute_tool_breakdown(tool_usage),
-            "tool_costs": tool_costs,
-            "subagents": subagents,
-            "cost_attribution": self.COST_ATTRIBUTION_METHOD,
             "skills": self._compute_skill_breakdown(skill_usage),
             "activity": self._compute_activity_patterns(sessions),
             "top_sessions": self._compute_top_sessions(sessions),
         }
-
-    def cost_breakdown(
-        self, days: int = 30, source: str | None = None, limit: int = 20
-    ) -> dict[str, Any]:
-        """Per-session spend plus per-tool and per-subagent cost attribution."""
-        cutoff = time.time() - (days * 86400)
-        sessions = self._get_sessions(cutoff, source)
-
-        if not sessions:
-            return {
-                "days": days,
-                "source_filter": source,
-                "empty": True,
-                "cost_attribution": self.COST_ATTRIBUTION_METHOD,
-                "sessions": [],
-                "tool_costs": [],
-                "subagents": {
-                    "subagent_sessions": 0,
-                    "total_cost": 0.0,
-                    "total_tokens": 0,
-                    "by_model": [],
-                },
-                "totals": {
-                    "estimated_cost": 0.0,
-                    "actual_cost": 0.0,
-                    "total_sessions": 0,
-                },
-            }
-
-        per_session_tool_usage = self._get_per_session_tool_usage(cutoff, source)
-
-        session_rows: list[dict[str, Any]] = []
-        total_estimated = 0.0
-        total_actual = 0.0
-        for s in sessions:
-            estimated, status = _estimate_cost(s)
-            actual = s.get("actual_cost_usd") or 0.0
-            total_estimated += estimated
-            total_actual += actual
-            model = s.get("model") or "unknown"
-            display_model = model.split("/")[-1] if "/" in model else model
-            tokens = (
-                (s.get("input_tokens") or 0)
-                + (s.get("output_tokens") or 0)
-                + (s.get("cache_read_tokens") or 0)
-                + (s.get("cache_write_tokens") or 0)
-            )
-            session_rows.append({
-                "session_id": s["id"],
-                "source": s.get("source") or "unknown",
-                "model": display_model,
-                "is_subagent": (s.get("source") or "") == "subagent",
-                "parent_session_id": s.get("parent_session_id"),
-                "input_tokens": s.get("input_tokens") or 0,
-                "output_tokens": s.get("output_tokens") or 0,
-                "total_tokens": tokens,
-                "tool_calls": s.get("tool_call_count") or 0,
-                "estimated_cost": estimated,
-                "actual_cost": actual,
-                "cost_status": status,
-                "started_at": s.get("started_at"),
-            })
-
-        session_rows.sort(
-            key=lambda r: (r["estimated_cost"], r["total_tokens"]), reverse=True
-        )
-        if limit and limit > 0:
-            session_rows = session_rows[:limit]
-
-        return {
-            "days": days,
-            "source_filter": source,
-            "empty": False,
-            "generated_at": time.time(),
-            "cost_attribution": self.COST_ATTRIBUTION_METHOD,
-            "sessions": session_rows,
-            "tool_costs": self._compute_tool_cost_attribution(
-                sessions, per_session_tool_usage
-            ),
-            "subagents": self._compute_subagent_cost_attribution(sessions),
-            "totals": {
-                "estimated_cost": total_estimated,
-                "actual_cost": total_actual,
-                "total_sessions": len(sessions),
-            },
-        }
-
-    def _get_per_session_tool_usage(
-        self, cutoff: float, source: str | None = None
-    ) -> dict[str, dict[str, dict[str, int]]]:
-        with self._analytics() as analytics:
-            tool_names = analytics.insight_tool_result_counts(started_since=cutoff, source=source)
-            tool_calls = analytics.insight_tool_call_payloads(started_since=cutoff, source=source)
-
-        named: dict[str, dict[str, dict[str, int]]] = defaultdict(dict)
-        for row in tool_names:
-            named[row["session_id"]][row["tool_name"]] = {
-                "calls": row.get("count", row.get("calls", 0)),
-                "chars": row.get("chars") or 0,
-            }
-
-        from_json: dict[str, Counter] = defaultdict(Counter)
-        for row in tool_calls:
-            try:
-                for fn in _iter_functions(row["tool_calls"]):
-                    name = fn.get("name")
-                    if name:
-                        from_json[row["session_id"]][name] += 1
-            except (TypeError, AttributeError):
-                continue
-
-        per_session: dict[str, dict[str, dict[str, int]]] = {}
-        for sid in set(named) | set(from_json):
-            named_tools = named.get(sid, {})
-            json_counts = from_json.get(sid, Counter())
-            merged: dict[str, dict[str, int]] = {}
-            for tool in set(named_tools) | set(json_counts):
-                named_calls = named_tools.get(tool, {}).get("calls", 0)
-                chars = named_tools.get(tool, {}).get("chars", 0)
-                calls = max(named_calls, json_counts.get(tool, 0))
-                merged[tool] = {"calls": calls, "chars": chars}
-            per_session[sid] = merged
-        return per_session
-
-    def _compute_tool_cost_attribution(
-        self,
-        sessions: list[dict],
-        per_session_tool_usage: dict[str, dict[str, dict[str, int]]],
-    ) -> list[dict[str, Any]]:
-        tool_cost: dict[str, float] = defaultdict(float)
-        tool_calls: dict[str, int] = defaultdict(int)
-        tool_chars: dict[str, int] = defaultdict(int)
-
-        session_by_id = {s["id"]: s for s in sessions}
-
-        for sid, usage in per_session_tool_usage.items():
-            session = session_by_id.get(sid)
-            if not session:
-                continue
-
-            estimated, _status = _estimate_cost(session)
-
-            session_chars = sum(u.get("chars", 0) for u in usage.values())
-            session_calls = sum(u.get("calls", 0) for u in usage.values())
-
-            use_chars = session_chars > 0
-            denom = session_chars if use_chars else session_calls
-            for tool, u in usage.items():
-                calls = u.get("calls", 0)
-                chars = u.get("chars", 0)
-                tool_calls[tool] += calls
-                tool_chars[tool] += chars
-                if estimated and denom > 0:
-                    weight = chars if use_chars else calls
-                    tool_cost[tool] += estimated * (weight / denom)
-
-        total_cost = sum(tool_cost.values())
-        result = [
-            {
-                "tool": tool,
-                "calls": tool_calls[tool],
-                "chars": tool_chars[tool],
-                "cost": tool_cost.get(tool, 0.0),
-                "percentage": (tool_cost.get(tool, 0.0) / total_cost * 100)
-                if total_cost
-                else 0.0,
-            }
-            for tool in tool_calls
-        ]
-        result.sort(key=lambda x: (x["cost"], x["calls"]), reverse=True)
-        return result
-
-    def _compute_subagent_cost_attribution(self, sessions: list[dict]) -> dict[str, Any]:
-        subagents = [s for s in sessions if (s.get("source") or "") == "subagent"]
-        by_model: dict[str, dict[str, Any]] = defaultdict(lambda: {
-            "sessions": 0, "input_tokens": 0, "output_tokens": 0,
-            "total_tokens": 0, "tool_calls": 0, "cost": 0.0,
-        })
-        total_cost = 0.0
-        total_tokens = 0
-        for s in subagents:
-            model = s.get("model") or "unknown"
-            display_model = model.split("/")[-1] if "/" in model else model
-            d = by_model[display_model]
-            d["sessions"] += 1
-            inp = s.get("input_tokens") or 0
-            out = s.get("output_tokens") or 0
-            cache_read = s.get("cache_read_tokens") or 0
-            cache_write = s.get("cache_write_tokens") or 0
-            tokens = inp + out + cache_read + cache_write
-            d["input_tokens"] += inp
-            d["output_tokens"] += out
-            d["total_tokens"] += tokens
-            d["tool_calls"] += s.get("tool_call_count") or 0
-            estimated, _status = _estimate_cost(s)
-            d["cost"] += estimated
-            total_cost += estimated
-            total_tokens += tokens
-
-        models = [{"model": model, **data} for model, data in by_model.items()]
-        models.sort(key=lambda x: (x["cost"], x["total_tokens"]), reverse=True)
-        return {
-            "subagent_sessions": len(subagents),
-            "total_cost": total_cost,
-            "total_tokens": total_tokens,
-            "by_model": models,
-        }
-
-    def format_cost_terminal(self, report: dict) -> str:
-        """Format a :meth:`cost_breakdown` report for terminal display."""
-        days = report.get("days", 30)
-        src = report.get("source_filter")
-        if report.get("empty"):
-            src_note = f" (source: {src})" if src else ""
-            return f"  No sessions found in the last {days} days{src_note}."
-
-        lines: list[str] = []
-        period = f"Last {days} days" + (f" ({src})" if src else "")
-        lines.append("")
-        lines.append(f"  💰 Hermes Cost Attribution — {period}")
-        lines.append("  " + "═" * 64)
-
-        totals = report.get("totals", {})
-        lines.append(
-            f"  Sessions: {totals.get('total_sessions', 0):,}   "
-            f"Estimated: ~${totals.get('estimated_cost', 0.0):.4f}   "
-            f"Actual: ${totals.get('actual_cost', 0.0):.4f}"
-        )
-        lines.append(
-            f"  Cost attribution method: {report.get('cost_attribution', 'n/a')} "
-            "(per-tool figures are allocated, not measured)"
-        )
-        lines.append("")
-
-        # Per-session spend
-        session_rows = report.get("sessions", [])
-        if session_rows:
-            lines.append("  📄 Per-Session Spend (top by estimated cost)")
-            lines.append("  " + "─" * 64)
-            lines.append(
-                f"  {'Session':<18} {'Source':<9} {'Model':<20} "
-                f"{'Tokens':>8} {'Est. cost':>10}"
-            )
-            for r in session_rows:
-                sid = (r["session_id"] or "")[:16]
-                marker = "↳" if r.get("is_subagent") else " "
-                lines.append(
-                    f"  {marker}{sid:<17} {r['source'][:8]:<9} "
-                    f"{r['model'][:20]:<20} "
-                    f"{format_token_count_compact(r['total_tokens']):>8} "
-                    f"~${r['estimated_cost']:>8.4f}"
-                )
-            lines.append("")
-
-        # Per-tool cost attribution
-        tool_costs = report.get("tool_costs", [])
-        if tool_costs:
-            lines.append("  🔧 Per-Tool Cost (allocated by response-payload size)")
-            lines.append("  " + "─" * 64)
-            lines.append(
-                f"  {'Tool':<28} {'Calls':>8} {'Est. cost':>12} {'%':>7}"
-            )
-            for t in tool_costs[:15]:
-                lines.append(
-                    f"  {t['tool'][:28]:<28} {t['calls']:>8,} "
-                    f"~${t['cost']:>10.4f} {t['percentage']:>6.1f}%"
-                )
-            if len(tool_costs) > 15:
-                lines.append(f"  ... and {len(tool_costs) - 15} more tools")
-            lines.append("")
-
-        # Per-subagent cost attribution
-        subagents = report.get("subagents", {})
-        if subagents.get("subagent_sessions"):
-            lines.append("  🤖 Subagent (Delegate) Cost")
-            lines.append("  " + "─" * 64)
-            lines.append(
-                "  Subagents run as separate billed sessions; their spend is "
-                "already counted"
-            )
-            lines.append(
-                "  in the per-session rows and the grand total above (no double "
-                "counting)."
-            )
-            lines.append(
-                f"  Subagent sessions: {subagents['subagent_sessions']:,}   "
-                f"Total: ~${subagents.get('total_cost', 0.0):.4f}   "
-                f"Tokens: {format_token_count_compact(subagents.get('total_tokens', 0))}"
-            )
-            by_model = subagents.get("by_model", [])
-            if by_model:
-                lines.append(
-                    f"  {'Model':<28} {'Sessions':>9} {'Tokens':>8} {'Est. cost':>12}"
-                )
-                for m in by_model:
-                    lines.append(
-                        f"  {m['model'][:28]:<28} {m['sessions']:>9} "
-                        f"{format_token_count_compact(m['total_tokens']):>8} "
-                        f"~${m['cost']:>10.4f}"
-                    )
-            lines.append("")
-        else:
-            lines.append("  🤖 No subagent (delegate) sessions in this window.")
-            lines.append("")
-
-        return "\n".join(lines)
 
     def get_usage_breakdown(self, days: int = 30, source: str | None = None) -> dict[str, Any]:
         """Analytics-usage payload (tools + skills) without a full generate(); the

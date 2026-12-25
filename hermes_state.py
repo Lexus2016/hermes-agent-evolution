@@ -1,4 +1,4 @@
-"""Compatibility module for outside plugins that still import ``hermes_state``; removed in v0.27.0.
+"""Compatibility module for outside plugins that still import ``hermes_state``; removed in v1.3.0.
 
 Session storage sits behind the storage interface (``persistence`` and ``persistence_assembly``). This module forwards
 the names the plugin guide lists under "``hermes_state`` deprecated: use the storage interface" to that interface and
@@ -25,7 +25,7 @@ if _typing.TYPE_CHECKING:
     from pathlib import Path
     from typing import Any, Optional
 
-_REMOVAL_RELEASE = "v0.27.0"
+_REMOVAL_RELEASE = "v1.3.0"
 _MIGRATION_GUIDE = (
     "https://hermes-agent.nousresearch.com/docs/developer-guide/plugins#hermes_state-deprecated-use-the-storage-interface"
 )
@@ -428,7 +428,7 @@ class _SessionDB:
         api_content: "Optional[str]" = None, display_kind: "Optional[str]" = None,
         display_metadata: "Optional[dict[str, Any]]" = None, compression_lock_holder: "Optional[str]" = None,
         turn_lease_holder: "Optional[str]" = None, turn_lease_ttl_seconds: "float" = 300.0,
-        message_uid: "Optional[str]" = None, origin: "Optional[str]" = None,
+        message_uid: "Optional[str]" = None,
     ) -> "int":
         """``compression_lock_holder`` is accepted and not passed on: the store's append takes no such argument."""
         from persistence.conversation.messages import NewMessage
@@ -440,8 +440,7 @@ class _SessionDB:
             codex_reasoning_items=codex_reasoning_items, codex_message_items=codex_message_items,
             platform_message_id=platform_message_id, observed=observed, effect_disposition=effect_disposition,
             _compressed_summary=_compressed_summary, timestamp=timestamp, api_content=api_content,
-            display_kind=display_kind, display_metadata=display_metadata, message_uid=message_uid,
-            origin=origin)
+            display_kind=display_kind, display_metadata=display_metadata, message_uid=message_uid)
         return self._store.messages.append(
             session_id, NewMessage.from_live(message), turn_lease_holder=turn_lease_holder,
             turn_lease_ttl_seconds=turn_lease_ttl_seconds)
@@ -514,13 +513,12 @@ class _SessionDB:
         deleted_ids: "Optional[list]" = None, **filters: "Any",
     ) -> "int":
         from persistence.housekeeping.maintenance import PruneCriteria
-        from session_retention import after_sessions_removed
+        from session_retention import prune_with_cleanup
 
-        outcome = self._store.maintenance.prune_sessions(
-            older_than_days, source, criteria=PruneCriteria(**filters),
-            exclude_active_write_guards=exclude_active_write_guards, media_root=_media_root())
-        after_sessions_removed(self._store, self._store.scope.profile_dir, outcome.deleted_ids, reason="prune",
-                               sessions_dir=sessions_dir)
+        outcome = prune_with_cleanup(
+            self._store, self._store.scope.profile_dir, sessions_dir, older_than_days, source,
+            criteria=PruneCriteria(**filters), exclude_active_write_guards=exclude_active_write_guards,
+            media_root=_media_root())
         if deleted_ids is not None:
             deleted_ids.extend(outcome.deleted_ids)
         return outcome.count

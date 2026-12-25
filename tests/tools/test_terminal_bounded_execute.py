@@ -9,7 +9,6 @@ survives a wedged wait, and ``on_timeout`` kills the process tree.
 from __future__ import annotations
 
 import time
-import os
 from types import SimpleNamespace
 
 from terminal_backends.local import LocalEnvironment

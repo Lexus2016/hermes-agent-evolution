@@ -80,156 +80,12 @@ def _platform_defaults(platform_key: str) -> dict[str, Any]:
 OVERRIDEABLE_KEYS = frozenset(_GLOBAL_DEFAULTS.keys())
 
 
-# ---------------------------------------------------------------------------
-# Per-chat verbosity modes (shorthand presets)
-# ---------------------------------------------------------------------------
-# A chat entry (``display.chat_overrides.<chat_id>``) can set ``mode: <name>``
-# as a shorthand for a bundle of individual display settings.  The table below
-# is the source of truth for the modes documented in the SKILL/issue:
-#
-#   Mode     | tool_progress | interim | long_running | busy_ack | reasoning
-#   ---------|:-------------:|:-------:|:------------:|:--------:|:--------:
-#   verbose  |     all       |  True   |    True      |  True    |  True
-#   normal   | (fall through to the existing per-platform chain — no override)
-#   quiet    |     off       |  False  |    False     |  False   |  False
-#   silent   |     off       |  False  |    False     |  False   |  False
-#
-# ``silent`` resolves identically to ``quiet`` for per-setting display; its
-# EXTRA meaning — suppress delivery entirely — is expressed via
-# ``chat_delivery_suppressed()``, NOT a pseudo-setting key.  Keeping delivery
-# suppression out of the preset dict avoids leaking a fake "_suppress_delivery"
-# key into the normal setting-resolution path.
-_VERBOSE_PRESET: dict[str, Any] = {
-    "tool_progress": "all",
-    "interim_assistant_messages": True,
-    "long_running_notifications": True,
-    "busy_ack_detail": True,
-    "show_reasoning": True,
-}
-
-_QUIET_PRESET: dict[str, Any] = {
-    "tool_progress": "off",
-    "interim_assistant_messages": False,
-    "long_running_notifications": False,
-    "busy_ack_detail": False,
-    "show_reasoning": False,
-}
-
-# silent == quiet for per-setting resolution (delivery suppression is separate).
-_SILENT_PRESET: dict[str, Any] = dict(_QUIET_PRESET)
-
-_MODE_PRESETS: dict[str, dict[str, Any] | None] = {
-    "verbose": _VERBOSE_PRESET,
-    "normal": None,  # None → fall through to the existing per-platform chain
-    "quiet": _QUIET_PRESET,
-    "silent": _SILENT_PRESET,
-}
-
-# Sentinel: distinguishes "per-chat layer produced no value for this setting"
-# (fall through to the platform chain) from a legitimately resolved ``None``.
-_CHAT_UNSET = object()
-
-
-def _chat_override_entry(display_cfg: dict, chat_id: str) -> Any:
-    """Look up ``chat_overrides.<chat_id>`` tolerating non-string keys.
-
-    YAML/JSON often parse numeric chat ids as ints (e.g. ``12345`` or
-    ``-1001234567890``), so a plain ``dict.get(str_chat_id)`` would silently
-    miss them.  ``chat_id`` is always a str here; match on the stringified key.
-    """
-    overrides = display_cfg.get("chat_overrides")
-    if not isinstance(overrides, dict):
-        return None
-    entry = overrides.get(chat_id)
-    if entry is None:
-        for key, value in overrides.items():
-            if str(key) == chat_id:
-                return value
-    return entry
-
-
-def _chat_mode_for(display_cfg: dict, chat_id: str) -> str | None:
-    """Resolve the effective verbosity *mode* for a chat, or None.
-
-    Priority: an explicit ``chat_overrides.<chat_id>.mode`` beats the
-    ``quiet_chats`` shorthand.  Returns a canonical lowercase mode name
-    (``verbose``/``normal``/``quiet``/``silent``) or None when the chat has no
-    mode configured.
-    """
-    chat_cfg = _chat_override_entry(display_cfg, chat_id)
-    if isinstance(chat_cfg, dict):
-        mode = chat_cfg.get("mode")
-        if isinstance(mode, str):
-            mode_norm = mode.strip().lower()
-            if mode_norm in _MODE_PRESETS:
-                return mode_norm
-    quiet_chats = display_cfg.get("quiet_chats")
-    if isinstance(quiet_chats, (list, tuple, set)):
-        if chat_id in {str(c) for c in quiet_chats}:
-            return "quiet"
-    return None
-
-
-def _resolve_chat_override(display_cfg: dict, chat_id: str, setting: str) -> Any:
-    """Return a per-chat value for *setting*, or ``_CHAT_UNSET`` to fall through.
-
-    An explicit individual key on the chat entry beats the mode preset (e.g.
-    ``mode: quiet`` with an explicit ``show_reasoning: true`` still shows
-    reasoning in that chat).  ``mode: normal`` (or any preset that does not
-    define *setting*) yields ``_CHAT_UNSET`` so the existing platform chain runs
-    unchanged.
-    """
-    chat_cfg = _chat_override_entry(display_cfg, chat_id)
-    if isinstance(chat_cfg, dict) and setting != "mode" and setting in chat_cfg:
-        return chat_cfg[setting]
-    mode = _chat_mode_for(display_cfg, chat_id)
-    if mode:
-        preset = _MODE_PRESETS.get(mode)
-        if preset is not None and setting in preset:
-            return preset[setting]
-    return _CHAT_UNSET
-
-
-def resolve_chat_mode(user_config: dict, chat_id: str | None) -> str | None:
-    """Public helper: the resolved verbosity mode for a chat, or None.
-
-    Used by the cron delivery path (``cron/scheduler.py``) to map a delivery
-    target's per-chat mode onto a ``delivery_verbosity`` level.
-    """
-    if chat_id is None:
-        return None
-    display_cfg = user_config.get("display") or {}
-    if not isinstance(display_cfg, dict):
-        return None
-    return _chat_mode_for(display_cfg, str(chat_id))
-
-
-def chat_delivery_suppressed(user_config: dict, chat_id: str | None) -> bool:
-    """True when the chat's resolved mode is ``silent`` (suppress delivery)."""
-    return resolve_chat_mode(user_config, chat_id) == "silent"
-
-
-def resolve_display_setting(
-    user_config: dict,
-    platform_key: str,
-    setting: str,
-    fallback: Any = None,
-    chat_id: str | None = None,
-) -> Any:
+def resolve_display_setting(user_config: dict, platform_key: str, setting: str, fallback: Any = None) -> Any:
     """Resolve a display setting with per-platform override support (see module docstring for order).
 
     ``platform_key`` is the platform config key (``"telegram"``; see ``_platform_config_key`` in
     gateway/run.py). Returns *fallback* when nothing is configured.
     """
-    # 0. Per-chat override (display.chat_overrides.<chat_id> / quiet_chats).
-    if chat_id is not None:
-        display_cfg = user_config.get("display") or {}
-        if not isinstance(display_cfg, dict):
-            display_cfg = {}
-        chat_val = _resolve_chat_override(display_cfg, str(chat_id), setting)
-        if chat_val is not _CHAT_UNSET:
-            return _normalise(setting, chat_val)
-
     for configured in _configured_display_values(user_config, platform_key, setting):
         value = _normalise(setting, configured)
         if value is not None:
@@ -380,7 +236,7 @@ def _warn_unsupported_value(platform_key: str, setting: str, value: Any) -> None
     logger.warning(
         "display.%s for platform %r is set to unsupported value %r; ignoring it and inheriting the "
         "platform default (accepted values are listed in "
-        "website/docs/user-guide/messaging/index.md)",
+        "apps/docs/content/en/user-guide/messaging/index.md)",
         setting, platform_key, value,
     )
 

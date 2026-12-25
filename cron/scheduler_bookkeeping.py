@@ -1,5 +1,6 @@
 """Terminal bookkeeping phases shared by scheduler execution paths."""
 
+import os
 import threading
 from typing import Optional
 
@@ -51,40 +52,19 @@ def _classify_delivery_outcome(
     return "suppressed"
 
 
-def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, recovered=False) -> bool:
+def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, recovered=False,
+                         adapters=None, loop=None) -> bool:
     """mark_job_run (owner-fenced) + execution ledger row for a run that reached delivery.
 
     ``d`` is the scheduler's ``_RunDelivery``. Store and ledger writers are read off the
     ``cron.scheduler`` facade, which is where tests and the receipt-recovery path patch them."""
     from cron import scheduler
-    logger = scheduler.logger
     job = d.job
-    # Per-job failure record (#433): a real failure leaves a durable record under
-    # cron/failures/ so the digest and `hermes cron failures` can name it. Success
-    # records stay suppressed (#1390): they flooded the directory and the digest
-    # only ever reads success=False rows.
-    if not d.success:
-        try:
-            from cron.jobs import save_job_failure
-
-            save_job_failure(
-                job,
-                success=False,
-                error=d.error,
-                output=(d.output or ""),
-            )
-            logger.warning("Job '%s' failure record saved to cron/failures", job.get("id"))
-        except Exception as _fe:
-            logger.error("Could not save cron failure record: %s", _fe, exc_info=True)
-
     if not d.should_deliver and job.get("last_delivery_queued"):
         from cron.jobs import update_job
         update_job(job["id"], {"last_delivery_queued": None})
         job["last_delivery_queued"] = None
     mark_kwargs: dict = {"delivery_error": d.delivery_error}
-    _run_tool_calls = job.pop("_last_run_tool_calls", None)
-    if _run_tool_calls is not None:
-        mark_kwargs["tool_calls"] = _run_tool_calls
     from cron.scheduler_authority import journal_path
     journal = journal_path(job['id'], execution_id)
     if not job.get('no_agent'):
@@ -110,16 +90,11 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
         mark_kwargs["status"] = "delivery_queued"
     if fire_owner is not None:
         mark_kwargs["expected_fire_owner"] = fire_owner
+    # A successful run with nothing to deliver is a silent tick ([SILENT], no_change, an
+    # empty/gated script); the desktop tray must not announce it as a result.
+    mark_kwargs["silent"] = bool(d.success and not d.should_deliver)
     if d.blocked_config:
         mark_kwargs["status"] = "blocked_config"
-    elif d.balance_low:
-        # #2872: a 402 park is its own status, never a generic "error", so the job
-        # list and the balance recheck can both tell why it stopped.
-        mark_kwargs["status"] = "balance_low"
-    elif d.drift_skip:
-        # #44585: an unpinned job skipped by the model/provider drift guard records
-        # drift_skip, which `cron repin --drifted` and the dashboard filter on.
-        mark_kwargs["status"] = "drift_skip"
     # A run that removed its own record has nothing left to mark; the delivery above is its result.
     marked = scheduler.self_removal_delivery_allowed(job["id"]) or scheduler.mark_job_run(
         job["id"], d.success, d.error, **mark_kwargs)
@@ -140,7 +115,15 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
         incident_acked=d.incident_acked,
         success=d.success,
     )
-    from cron.delivery_outcome import settle_quietly, settled_outcome
+    from cron.delivery_outcome import record_delivery_result, settle_quietly, settled_outcome
+    if d.delivery_error or delivery_outcome == "delivered":
+        # Only the direct send path sets delivery_error here; queued sends report from the drain.
+        # A gateway-hosted run (live adapters) or a managed external worker leaves its notice to
+        # the gateway drain: only that lane reaches relay-fronted platforms.
+        external_worker = bool(os.environ.get("_HERMES_CRON_EXTERNAL_WORKER"))
+        record_delivery_result(
+            job, execution_id, d.delivery_error, for_failure=not d.success,
+            direct=adapters is None and not external_worker)
     if delivery_outcome == "queued":
         # A drain that already finished this send (cron/delivery_outcome.py) is the real outcome.
         delivery_outcome = settled_outcome(execution_id) or "queued"
@@ -276,37 +259,6 @@ def end_and_release_cron_session(sessions, store, agent, job_id, session_id, wor
                 job_id, lifecycle, end_reason)
     except (Exception, KeyboardInterrupt) as e:
         logger.debug("Job '%s': session lifecycle classification failed: %s", job_id, e, exc_info=True)
-    # Minimum-action guard (#607): a cron session that finishes successfully but never invoked
-    # a single tool never attempted the scheduled deliverable — mark as cron_noop.
-    if end_reason == "cron_complete":
-        try:
-            messages_repo = getattr(store, "messages", None)
-            if messages_repo is not None and hasattr(messages_repo, "read_transcript"):
-                from persistence.conversation.messages import TranscriptRead, TranscriptView
-                _db_messages = messages_repo.read_transcript(
-                    session_id, TranscriptRead(view=TranscriptView.ALL)
-                )
-                has_tool = any(getattr(_m, "role", None) == "tool" for _m in _db_messages)
-            elif hasattr(store, "get_messages"):
-                _db_messages = store.get_messages(session_id, include_inactive=True)
-                has_tool = any(
-                    isinstance(_m, dict) and _m.get("role") == "tool"
-                    for _m in _db_messages
-                )
-            else:
-                has_tool = True
-            if not has_tool:
-                end_reason = "cron_noop"
-                logger.warning(
-                    "Job '%s': completed with ZERO tool calls — the model produced only text, "
-                    "so the scheduled deliverable was never attempted. Session will be marked cron_noop.",
-                    job_id,
-                )
-        except Exception as _exc:
-            logger.debug(
-                "Job '%s': failed to check tool-call activity for cron_noop detection: %s",
-                job_id, _exc,
-            )
     # Stamp the job's workdir on the row BEFORE end_session (title-write ordering, #50536): the
     # sidebar groups by cwd prefix and nothing else writes a cron row's cwd (#108205).
     if workdir:

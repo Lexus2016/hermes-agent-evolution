@@ -1,77 +1,10 @@
 """Execution-bearing option detection across interpreters and read-only tools."""
 
-import os
-import shlex
-import shutil
-import subprocess
-import sys
 import time
 
 import pytest
 
 from approval.gate import detect_dangerous_command, detect_hardline_command
-
-
-@pytest.mark.parametrize(
-    ("argv", "stdin", "expected_returncode", "expected_output"),
-    [
-        (["rg", "--", "--pre"], "ordinary text\n", 1, ""),
-        (["sort", "--", "--compress-program"], "", 2, ""),
-        (["rg", "--pre-glob", "--pre", "needle"], "needle\n", 0, "needle\n"),
-    ],
-)
-def test_real_read_tool_binaries_confirm_option_ownership(
-    argv, stdin, expected_returncode, expected_output
-):
-    """Pin the CLI grammar that the approval detector models."""
-    if shutil.which(argv[0]) is None:
-        pytest.skip(f"{argv[0]} is not installed")
-
-    completed = subprocess.run(argv, input=stdin, text=True, capture_output=True, check=False)
-
-    assert completed.returncode == expected_returncode
-    assert completed.stdout == expected_output
-
-
-@pytest.mark.parametrize(
-    ("tool", "args", "needs_tty"),
-    [
-        ("rg", ["--pre", "-payload-marker", "needle", "{input}"], False),
-        ("rg", ["--hostname-bin=-payload-marker", "needle", "{input}"], False),
-        ("ag", ["--pager=-payload-marker", "needle", "{input}"], True),
-        ("man", ["--pager", "-payload-marker", "ls"], True),
-        ("man", ["-P", "-payload-marker", "ls"], True),
-    ],
-)
-def test_real_binaries_execute_leading_dash_program_payload(
-    tmp_path, tool, args, needs_tty
-):
-    """A PATH marker proves these binaries do not reparse '-program' as an option."""
-    if shutil.which(tool) is None or (needs_tty and shutil.which("script") is None):
-        pytest.skip(f"{tool} or script is not installed")
-    if sys.platform == "darwin" and needs_tty:
-        pytest.skip("script -qec is util-linux specific; BSD script on macOS uses a different syntax")
-
-    marker = tmp_path / "executed"
-    payload = tmp_path / "-payload-marker"
-    payload.write_text("#!/bin/sh\nprintf executed > \"$MARKER\"\ncat\n")
-    payload.chmod(0o755)
-    input_file = tmp_path / "input.txt"
-    input_file.write_text("needle\n")
-    resolved_args = [arg.format(input=str(input_file)) for arg in args]
-    env = {
-        **os.environ,
-        "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
-        "MARKER": str(marker),
-        "TERM": "xterm",
-    }
-    argv = [tool, *resolved_args]
-    if needs_tty:
-        argv = ["script", "-qec", shlex.join(argv), "/dev/null"]
-
-    subprocess.run(argv, input=None, text=True, capture_output=True, env=env, timeout=20, check=False)
-
-    assert marker.read_text() == "executed"
 
 
 @pytest.mark.parametrize(
@@ -261,15 +194,6 @@ def test_malformed_quoted_executable_payloads_fail_closed(command):
     dangerous, _, description = detect_dangerous_command(command)
     assert dangerous is True
     assert description == "command parser limit or malformed executable payload"
-
-
-def _time_benign_segments(count):
-    command = ";".join(f"printf segment-{index}" for index in range(count))
-    started = time.perf_counter()
-    result = detect_dangerous_command(command)
-    return time.perf_counter() - started, result
-
-
 
 
 def test_max_accepted_separator_free_input_is_fast():

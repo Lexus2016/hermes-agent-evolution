@@ -393,9 +393,13 @@ def check_test_quality(
 
 
 def _run(cmd: list[str]) -> tuple[int, str, str]:
-    p = subprocess.run(
-        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False
-    )
+    try:
+        p = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+            timeout=300,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return 124, "", str(exc)
     return p.returncode, p.stdout, p.stderr
 
 

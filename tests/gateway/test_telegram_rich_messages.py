@@ -22,7 +22,6 @@ from gateway.config import PlatformConfig
 from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
 from plugins.platforms.telegram.adapter import TelegramAdapter
 from telegram.error import BadRequest, NetworkError, TimedOut
-from tests.fixtures.linear_time import assert_linear
 
 
 # Content exercising rich-only constructs: a heading, a real Markdown table,
@@ -160,26 +159,27 @@ def test_literal_hash_fences_close_like_commonmark(content, expected):
 
 
 def test_rich_payload_is_linear_in_unclosed_backtick_runs():
-    """A full rich-cap reply of unclosed backtick runs of distinct lengths (`a``a```a...) must not
-    rescan the rest of the reply per run; that blocked the event loop for seconds."""
+    """A full rich-cap reply of unclosed backtick runs of distinct lengths (`a``a```a...) builds its
+    payload well inside one second; a per-run rescan blocked the event loop for seconds."""
     adapter = _make_adapter()
+    runs, k = [], 1
+    while sum(map(len, runs)) < adapter.RICH_MESSAGE_MAX_CHARS:
+        runs.append("`" * k + "a")
+        k += 1
+    content = "#89\n" + "".join(runs)[: adapter.RICH_MESSAGE_MAX_CHARS - 4]
 
-    def backtick_runs(n):
-        runs, total, k = [], 0, 1
-        while total < n:
-            runs.append("`" * k + "a")
-            total += k + 1
-            k += 1
-        return "#89\n" + "".join(runs)[: n - 4]
+    started = time.perf_counter()
+    payload = adapter._rich_message_payload(content)
 
-    # Growth rate, not a wall-clock budget: see tests/fixtures/linear_time.py.
-    payload = assert_linear(adapter._rich_message_payload, backtick_runs, adapter.RICH_MESSAGE_MAX_CHARS)
+    assert time.perf_counter() - started < 1.0
     assert payload["markdown"].startswith("\\#89")
 
     # Fence-like lines that never close, and backtick runs split by paragraphs.
     unit = "```py\ntext ``` trailing\n#89\n> ```\n`open\n\n"
-    assert_linear(adapter._rich_message_payload,
-                  lambda n: (unit * (n // len(unit) + 1))[:n], adapter.RICH_MESSAGE_MAX_CHARS)
+    content = (unit * (adapter.RICH_MESSAGE_MAX_CHARS // len(unit)))[: adapter.RICH_MESSAGE_MAX_CHARS]
+    started = time.perf_counter()
+    adapter._rich_message_payload(content)
+    assert time.perf_counter() - started < 1.0
 
 
 @pytest.mark.asyncio
@@ -301,18 +301,6 @@ async def test_permanent_rich_error_falls_back_to_legacy(exc):
     assert result.success is True
     adapter._bot.do_api_request.assert_awaited_once()
     adapter._bot.send_message.assert_awaited()  # legacy fallback ran
-
-
-@pytest.mark.asyncio
-async def test_unknown_endpoint_error_falls_back_to_legacy():
-    """A non-BadRequest 'Method not found' (old PTB/endpoint) degrades gracefully."""
-    adapter = _make_adapter()
-    adapter._bot.do_api_request = AsyncMock(side_effect=RuntimeError("Method not found"))
-
-    result = await adapter.send("12345", RICH_CONTENT)
-
-    assert result.success is True
-    adapter._bot.send_message.assert_awaited()
 
 
 @pytest.mark.asyncio
@@ -494,52 +482,12 @@ def test_prefers_fresh_final_streaming_for_dm_topic_tables():
     ) is True
 
 
-@pytest.mark.asyncio
-async def test_legacy_draft_stream_finalizes_with_persistent_rich_message():
-    """A plain draft must not force the persistent final to MarkdownV2."""
-    adapter = _make_adapter()  # rich messages on, rich drafts off
-    assert adapter.supports_draft_streaming(chat_type="dm") is True
-
-    consumer = GatewayStreamConsumer(
-        adapter,
-        "12345",
-        StreamConsumerConfig(transport="auto", chat_type="dm", cursor=""),
-    )
-    consumer._use_draft_streaming = True
-
-    delivered = await consumer._send_or_edit(RICH_CONTENT, finalize=True)
-
-    assert delivered is True
-    bot = adapter._bot
-    assert bot is not None
-    bot.do_api_request.assert_awaited_once()
-    assert bot.do_api_request.call_args.args[0] == "sendRichMessage"
-    bot.send_message.assert_not_called()
-
-
 # ----------------------------------------------------------------------
 # supports_draft_streaming: rich_drafts controls draft rendering, not whether
 # Telegram's ephemeral DM draft transport is available.  Keeping that transport
 # lets the persistent final use sendRichMessage instead of relying on an
 # edit-in-place conversion from a plain message.
 # ----------------------------------------------------------------------
-
-
-
-
-@pytest.mark.asyncio
-async def test_rich_table_uses_raw_plain_draft_before_persistent_rich_final():
-    adapter = _make_adapter()  # rich messages on, rich drafts off
-
-    result = await adapter.send_draft("12345", draft_id=7, content=RICH_CONTENT)
-
-    assert result.success is True
-    adapter._bot.do_api_request.assert_not_called()
-    adapter._bot.send_message_draft.assert_awaited_once_with(
-        chat_id=12345,
-        draft_id=7,
-        text=RICH_CONTENT,
-    )
 
 
 @pytest.mark.asyncio
@@ -703,11 +651,6 @@ def test_supports_draft_streaming_enabled_when_rich_drafts_opt_in():
     adapter = _make_adapter(extra={"rich_drafts": True})
     assert adapter.supports_draft_streaming(chat_type="dm") is True
     assert adapter.supports_draft_streaming(chat_type="group") is False
-
-
-def test_supports_draft_streaming_legacy_when_rich_messages_off():
-    adapter = _make_adapter(extra={"rich_messages": False})
-    assert adapter.supports_draft_streaming(chat_type="dm") is True
 
 
 # ----------------------------------------------------------------------

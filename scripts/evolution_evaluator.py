@@ -42,9 +42,12 @@ bad input. The distinct exit codes let a shell loop branch without parsing JSON.
 from __future__ import annotations
 
 import json
+import logging
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 # Smoke-wire the eval task set (#1514): importing the evaluator exercises the
 # task-set loader so an import failure surfaces in CI — keeps eval_tasks.py
@@ -60,6 +63,7 @@ try:  # pragma: no cover - exercised by test_eval_tasks
 
     _EVAL_TASK_SET_OK = bool(_eval_load_task_set()) and bool(_eval_latest_version())
 except Exception:
+    logger.debug("module setup: using the fallback after an error", exc_info=True)
     _EVAL_TASK_SET_OK = False
 
 # Default rubric for a research sub-task. Weights are relative (renormalized over
@@ -376,7 +380,7 @@ def main(argv: list[str]) -> int:
         print(f"[evolution-evaluator] {err}", file=sys.stderr)
         return EXIT_BAD_INPUT
     candidates, load_err = _load_candidates(opts)
-    if load_err:
+    if load_err or candidates is None:
         print(f"[evolution-evaluator] {load_err}", file=sys.stderr)
         return EXIT_BAD_INPUT
     result = decide(

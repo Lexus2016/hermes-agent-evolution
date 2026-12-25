@@ -426,8 +426,11 @@ def static_model_provider_conflict(model_name: str, provider: Optional[str], *, 
     providers, names in the provider's own family (a newer ``gpt-*`` the curated list lacks) and
     names no vendor lists (hidden or preview slugs) stay permissive. A conflict is a name outside
     the provider's family that another native vendor's catalog lists — or any foreign-family name
-    on the OAuth catalogs with a strict family gate (``_STATIC_FAMILY_PREFIXES``) (#96817)."""
+    on the OAuth catalogs with a strict family gate (``_STATIC_FAMILY_PREFIXES``) (#96817).
+    The family exemption reads ``owned_models``: a relisted id (MiniMax's ``DeepSeek-Flash``)
+    does not claim its vendor's whole family for the reseller."""
     from hermes_cli import models as _m
+    from hermes_cli.models_detect import owned_models
 
     requested = (model_name or "").strip()
     normalized = _m.normalize_provider(provider)
@@ -436,7 +439,7 @@ def static_model_provider_conflict(model_name: str, provider: Optional[str], *, 
         return None
     if _m._model_in_provider_catalog(requested.lower(), _m._provider_keys(normalized)):
         return None
-    if _family_head(requested) in {_family_head(m) for m in catalog}:
+    if _family_head(requested) in {_family_head(m) for m in owned_models(normalized)}:
         return None
     strict = normalized in _STATIC_FAMILY_PREFIXES
     if not strict and next(_m._static_catalog_matches(requested, normalized), None) is None:
@@ -651,10 +654,7 @@ def _validate_live_listing(req: _Request) -> Optional[dict[str, Any]]:
     # Listed but not found: the account may reach models absent from the public listing
     # (e.g. Z.AI Pro/Max plans use glm-5 on coding endpoints) — warn but allow where plausible.
     # Curated-catalog soft-accept: providers omit valid models from live listings (stale cache,
-    # partial rollout, gated previews). (#46850 — supersedes the fork's earlier #185
-    # `in set(curated_models)` path; unified to the upstream wording/logic
-    # so the two parallel implementations no longer shadow each other.)
-    # EXCEPTION: official OpenAI hosts (canonical + data-
+    # partial rollout, gated previews). EXCEPTION: official OpenAI hosts (canonical + data-
     # residency regional) — their listing is access-scoped and authoritative, so an absent model
     # is one this key CANNOT serve; a soft-accept would 400 at first use. Custom OpenAI-compatible
     # proxies keep the fallback.

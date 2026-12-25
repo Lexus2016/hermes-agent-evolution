@@ -1,6 +1,5 @@
 """Pin x delegation.fallback_providers decision table for child agents (#80450, #65038)."""
 
-import unittest
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -239,7 +238,3 @@ def test_declared_child_chain_activates_on_primary_failure():
 
     assert child.model == "deepseek-chat"
     assert child.provider == "deepseek"
-
-
-if __name__ == "__main__":
-    unittest.main()

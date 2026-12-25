@@ -32,11 +32,14 @@ unexpected failure.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
 
 
 def _hermes_home() -> Path:
@@ -91,7 +94,7 @@ def _query_global_scope(
                 filtered.append(n)
         return filtered[:limit]
     except Exception:
-        pass  # MCP server not available — fall through to filesystem
+        logger.debug("_query_global_scope: optional step failed", exc_info=True)  # MCP server not available — fall through to filesystem
 
     # Path 2: filesystem fallback — read global notes directly from canonical locations
     possible_paths = [
@@ -196,6 +199,7 @@ def main() -> int:
         print(json.dumps(result, indent=2))
         return 0
     except Exception as exc:
+        logger.debug("main: using the fallback after an error", exc_info=True)
         print(f"shared memory sync failed: {exc}", file=sys.stderr)
         return 1
 

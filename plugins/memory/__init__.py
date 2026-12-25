@@ -10,7 +10,6 @@ must never shadow a shipped provider. Changing this order is a breaking change.
 from __future__ import annotations
 
 import ast
-import contextlib
 import hashlib
 import importlib.metadata
 import importlib.util
@@ -18,13 +17,16 @@ import logging
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from typing import List, Optional, Tuple, TYPE_CHECKING
+from typing import Callable, List, Optional, Tuple, TYPE_CHECKING
 
 from hermes_cli.config import cfg_get
+from hermes_cli.plugin_sdk import memory_registration
 from plugins import plugin_loader as _loader
 
 if TYPE_CHECKING:
     from agent.memory_provider import MemoryProvider
+    from cron.execution_identity import CronExecution
+    from hermes_cli.plugin_events import PluginInventory, SubagentEvent
 
 logger = logging.getLogger(__name__)
 
@@ -350,6 +352,10 @@ def _load_provider_from_entry_point(entry_point, *, register_skills: bool = True
         except Exception:
             pass
     collector = None
+    if (collect := memory_registration(loaded)) is not None:
+        collector = _ProviderCollector(entry_point.name, register_skills=register_skills)
+        collect(collector)
+        return collector.provider
     if hasattr(loaded, "register"):
         collector = _ProviderCollector(entry_point.name, register_skills=register_skills)
         collector.collect(loaded.register, source=getattr(loaded, "__file__", None))
@@ -384,11 +390,15 @@ def _load_provider_from_dir(provider_dir: Path, *, register_skills: bool = True,
     if host is not None:
         return _ProviderCollector(name, register_skills=register_skills, manager=manager).collect_in_host(
             host, provider_dir, _module_name(provider_dir, name))
-    mod = _load_package(provider_dir, name)
+    mod = _load_package(provider_dir, name)  # adopts dependencies published since boot (load_plugin_module)
     if mod is None:
         return None
 
     collector = None
+    if (collect := memory_registration(mod)) is not None:
+        collector = _ProviderCollector(name, register_skills=register_skills, manager=manager)
+        collect(collector)
+        return collector.provider
     if hasattr(mod, "register"):
         collector = _ProviderCollector(name, register_skills=register_skills)
         try:
@@ -486,6 +496,16 @@ class _ProviderCollector:
             base_ref="agent.memory_provider:MemoryProvider", ctx=self, before_reload=drop_hooks)
         return self.provider
 
+    def current_cron_execution(self) -> CronExecution | None:
+        return self._plugin_context().current_cron_execution()
+
+    def inventory(self) -> PluginInventory:
+        return self._plugin_context().inventory()
+
+    def register_subagent_observer(self, callback: Callable[[SubagentEvent], None]) -> None:
+        from hermes_cli.plugin_events import _Observer
+        _Observer(callback).attach(self.register_hook)
+
     def register_hook(self, hook_name, callback, *, hold_stream=False):
         context = self._plugin_context()
         with context._manager._discovery_lock:
@@ -557,66 +577,9 @@ class _ProviderCollector:
         if self._context is None:
             from hermes_cli.plugins import PluginContext, PluginManifest, get_plugin_manager
 
-            source, path = _memory_plugin_source_and_path(
-                self._hook_source[1] if self._hook_source else None,
-            )
-            manifest = PluginManifest(name=self.name, key=self.name, source=source, path=path)
+            manifest = PluginManifest(name=self.name, key=self.name)
             self._context = PluginContext(manifest, get_plugin_manager() if self._manager is None else self._manager)
         return self._context
-
-
-def _memory_plugin_source_and_path(source_file: Optional[str]) -> tuple[str, Optional[str]]:
-    """Classify a memory-provider ``__file__`` the way ``scan_directory`` labels plugins.
-
-    Stamp ``source`` and ``path`` on the context's manifest so the #1389 hook-trust gate sees a
-    user provider under ``<HERMES_HOME>/plugins/`` the same way general discovery does; a pathless
-    manifest is ``source=""`` and fails closed.
-    """
-    if not source_file:
-        return "", None
-    plugin_dir = Path(source_file).resolve().parent
-    path = str(plugin_dir)
-    try:
-        if _is_bundled(plugin_dir):
-            return "bundled", path
-        user_dir = _get_user_plugins_dir()
-        if user_dir:
-            user_root = Path(user_dir).resolve()
-            if plugin_dir == user_root or user_root in plugin_dir.parents:
-                return "user", path
-        project_dir = _get_project_plugins_dir()
-        if project_dir:
-            project_root = Path(project_dir).resolve()
-            if plugin_dir == project_root or project_root in plugin_dir.parents:
-                return "project", path
-    except OSError:
-        return "unknown", path
-    return "unknown", path
-
-
-@contextlib.contextmanager
-def provider_registration_scope(name: str) -> Iterator[Callable[[], None]]:
-    """Yield a ``release()`` that disposes every registration provider ``name``'s loads made on the
-    active profile's plugin manager since the block began: hooks, tools, middleware and the rest
-    ``_ProviderCollector`` forwards (all in the manager's ownership ledger). For a one-shot load
-    whose plugin host is about to stop, so nothing is left proxying into a dead host; the
-    provider's next real load registers them again. A real load of the same provider on the same
-    profile inside the block loses its registrations too, until it next loads (they would
-    proxy into the stopped host anyway, unless it loaded in-process)."""
-    from hermes_cli.plugins import get_plugin_manager
-
-    provider_dir = find_provider_dir(name)
-    key = provider_dir.name if provider_dir else name  # the collector's key (_load_provider_from_dir)
-    manager = get_plugin_manager()
-    with manager._discovery_lock:
-        before = {id(r) for r in manager._ownership_ledger.get(key, ())}
-
-    def release() -> None:
-        with manager._discovery_lock:
-            made = [r for r in manager._ownership_ledger.get(key, ()) if id(r) not in before]
-            manager._dispose_registrations(made)
-
-    yield release
 
 
 def _get_active_memory_provider() -> Optional[str]:
@@ -635,7 +598,7 @@ def active_memory_provider_commands() -> set[str]:
     Never raises (config read errors count as no provider)."""
     name = _get_active_memory_provider()
     provider_dir = find_provider_dir(name) if name else None
-    return {name} if provider_dir is not None and (provider_dir / "cli.py").exists() else set()
+    return {name} if name and provider_dir is not None and (provider_dir / "cli.py").exists() else set()
 
 
 def parked_provider_notice(name: str) -> Optional[str]:

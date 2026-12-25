@@ -9,13 +9,14 @@ import json
 import logging
 from contextvars import ContextVar
 from pathlib import Path
+from hermes_constants import get_hermes_home
 from typing import Dict, Any, List, Optional, Tuple
 
-from hermes_constants import get_hermes_home
 from utils import is_truthy_value
-from tools.registry import no_cache_check_fn, registry, tool_error
+from tools.registry import no_cache_check_fn
 
-# fcntl is Unix-only; on Windows use msvcrt for file locking
+# fcntl is Unix-only; Windows uses msvcrt. MemoryStore reads both lazily from
+# this module (tests patch ``memory_tool.fcntl``).
 msvcrt = None
 try:
     import fcntl
@@ -33,63 +34,29 @@ logger = logging.getLogger(__name__)
 # dynamic_schema_overrides call; ContextVar isolates concurrent profile builds.
 _memory_surface_flags: ContextVar[Optional[tuple[bool, bool]]] = ContextVar("memory_surface_flags", default=None)
 
+
 def get_memory_dir() -> Path:
-    """Return the profile-scoped memories directory."""
+    """Profile-scoped memories dir, resolved per call (HERMES_HOME may switch after import)."""
     return get_hermes_home() / "memories"
 
+
 from tools.memory_tool_store import (
-    BLOCKED_WARNINGS_FILE,
-    BLOCKED_WARNINGS_MAX,
-    DEFAULT_MEMORY_CHAR_LIMIT,
-    DEFAULT_SOURCE_CLASS,
-    DEFAULT_TRUST_TIER,
-    DEFAULT_USER_CHAR_LIMIT,
-    ENTRY_DELIMITER,
-    FAILURE_CLASS,
-    MEMORY_BLOCK_HEADERS,
-    PATCH_DROP_HINT,
-    MemoryStore,
-    SOURCE_CLASSES,
-    TRUST_TIERS,
-    _PROV_CLOSE,
-    _PROV_OPEN,
-    _drift_error,
-    _log_guard_event,
-    _make_provenance,
-    _read_failed_error,
-    _scan_memory_content,
-    _trust_rank,
-    _validate_provenance,
-    encode_provenance,
-    parse_provenance,
-)
+    ENTRY_DELIMITER, FAILURE_CLASS, MEMORY_BLOCK_HEADERS, PATCH_DROP_HINT, MemoryStore, _scan_memory_content)
+
 
 def load_on_disk_store() -> MemoryStore:
     """Fresh on-disk MemoryStore with configured limits/flags for contexts with no live
     agent (gateway, Desktop, ``/memory``) so approvals enforce the SAME caps as
     ``agent_init``. Falls back to defaults if config can't load; never raises."""
-    memory_char_limit = DEFAULT_MEMORY_CHAR_LIMIT
-    user_char_limit = DEFAULT_USER_CHAR_LIMIT
-    memory_enabled = True
-    user_profile_enabled = True
-    allow_batch_override = False
     try:
         from hermes_cli.config import load_config
         config = load_config() or {}
         mem_cfg = get_builtin_memory_config(config)
         memory_enabled, user_profile_enabled = get_builtin_memory_store_flags(config)
-        memory_char_limit = int(mem_cfg.get("memory_char_limit", memory_char_limit))
-        user_char_limit = int(mem_cfg.get("user_char_limit", user_char_limit))
-        allow_batch_override = bool(mem_cfg.get("allow_batch_memory_char_limit_override", False))
+        store = MemoryStore(int(mem_cfg.get("memory_char_limit", 2200)), int(mem_cfg.get("user_char_limit", 1375)),
+                            memory_enabled=memory_enabled, user_profile_enabled=user_profile_enabled)
     except Exception:
-        pass
-    store = MemoryStore(
-        memory_char_limit=memory_char_limit,
-        user_char_limit=user_char_limit,
-        allow_batch_override=allow_batch_override,
-        memory_enabled=memory_enabled,
-        user_profile_enabled=user_profile_enabled,
-    )
+        store = MemoryStore()  # config optional — fall back to defaults rather than break /memory
     store.load_from_disk()
     return store
 
@@ -105,9 +72,10 @@ def _pin_matched_entries(store: MemoryStore, payload: dict[str, Any]) -> Optiona
         if result.get("success"):
             payload["operations"] = [op if entry is None else {**op, "matched_entry": entry}
                                      for op, entry in zip(payload["operations"], result["matched_entries"])]
-    elif payload.get("action") in _BG_DELETE_ACTIONS:
-        result = store.resolve_entry(target, payload.get("old_text") or "", payload["action"])
-        if result.get("success"):
+    elif payload.get("action") in (*_BG_DELETE_ACTIONS, "add"):
+        result = store.resolve_entry(target, payload.get("old_text") or "", payload["action"],
+                                     content=payload.get("content"))
+        if result.get("success") and payload["action"] != "add":
             payload["matched_entry"] = result["matched_entry"]
     else:
         return None
@@ -135,25 +103,20 @@ def _gate_or_stage(store: MemoryStore, summary: str, detail: str, payload: dict[
                       ensure_ascii=False)
 
 
-# action -> (store call, gate (summary, detail) text) for the live tool path and staged replay.
-# Provenance (#316) rides on add/replace; ``entry`` is the pinned matched_entry for replay.
+# action -> (store call, gate (summary, detail) text) for the live tool path and staged replay
+# ('replace' only replays writes staged before it was removed from the tool).
 _STORE_ACTIONS = {
-    "add": (lambda store, target, content, old_text, entry=None, source_class=DEFAULT_SOURCE_CLASS, trust_tier=DEFAULT_TRUST_TIER:
-            store.add(target, content, source_class=source_class, trust_tier=trust_tier),
+    "add": (lambda store, target, content, old_text, entry=None: store.add(target, content),
             lambda label, content, old_text: (f"add to {label}", content or "")),
-    "replace": (lambda store, target, content, old_text, entry=None, source_class=DEFAULT_SOURCE_CLASS, trust_tier=DEFAULT_TRUST_TIER:
-                store.replace(target, old_text, content, source_class=source_class, trust_tier=trust_tier, matched_entry=entry),
+    "replace": (lambda store, target, content, old_text, entry=None: store.replace(target, old_text, content, entry),
                 lambda label, content, old_text: (f"replace in {label}",
                                                   f"entry matching: {old_text}\nwhole entry becomes: {content}")),
-    "remove": (lambda store, target, content, old_text, entry=None, **kwargs:
-               store.remove(target, old_text, matched_entry=entry),
+    "remove": (lambda store, target, content, old_text, entry=None: store.remove(target, old_text, entry),
                lambda label, content, old_text: (f"remove from {label}", old_text or "")),
-    "patch": (lambda store, target, content, old_text, entry=None, **kwargs:
-              store.patch(target, old_text, content, matched_entry=entry),
+    "patch": (lambda store, target, content, old_text, entry=None: store.patch(target, old_text, content, entry),
               lambda label, content, old_text: (f"patch in {label}",
                                                 f"entry matching: {old_text}\nspan '{old_text}' becomes: {content} "
-                                                "(rest of the entry is kept)")),
-}
+                                                "(rest of the entry is kept)"))}
 
 
 def _batch_op_line(op: dict[str, Any]) -> str:
@@ -167,22 +130,15 @@ def _batch_op_line(op: dict[str, Any]) -> str:
 
 
 def _apply_write_gate(store: MemoryStore, action: str, target: str, content: Optional[str],
-                      old_text: Optional[str], operations: Optional[list[dict[str, Any]]] = None,
-                      source_class: str = DEFAULT_SOURCE_CLASS,
-                      trust_tier: str = DEFAULT_TRUST_TIER) -> Optional[str]:
-    """Gate one mutating op, or (``operations`` set) a whole batch as a single unit.
-
-    Provenance tags (#316) ride in the staged payload so an approved write keeps them.
-    """
+                      old_text: Optional[str], operations: Optional[list[dict[str, Any]]] = None) -> Optional[str]:
+    """Gate one mutating op, or (``operations`` set) a whole batch as a single unit."""
     label = "user profile" if target == "user" else "memory"
     if operations is not None:
         return _gate_or_stage(store, f"apply {len(operations)} op(s) to {label}",
                               "\n".join(_batch_op_line(op) for op in operations),
-                              {"action": "batch", "target": target, "operations": operations,
-                               "source_class": source_class, "trust_tier": trust_tier})
+                              {"action": "batch", "target": target, "operations": operations})
     return _gate_or_stage(store, *_STORE_ACTIONS[action][1](label, content, old_text),
-                          {"action": action, "target": target, "content": content, "old_text": old_text,
-                           "source_class": source_class, "trust_tier": trust_tier})
+                          {"action": action, "target": target, "content": content, "old_text": old_text})
 
 
 def _validate_single_op(store, action, target, content, old_text) -> Optional[str]:
@@ -264,89 +220,23 @@ def _background_delete_gate(store, action, operations, target="memory", content=
             "batch); 'add' is still available.", success=False)
 
 
-def _memory_enriched_error(exc: Exception, action: str) -> str:
-    """Decompose an unclassified memory failure into a category with recovery hint.
-
-    Issue #1648: 98% of memory failures are classified as opaque 'other'.
-    This maps the underlying exception type to a concrete category + recovery
-    suggestion so the agent can act instead of blind-retrying.
-    """
-    exc_type = type(exc).__name__
-    exc_msg = str(exc)[:300]
-
-    # Classify by exception family
-    if isinstance(exc, (TimeoutError,)):
-        category = "timeout"
-        hint = (
-            "The memory file may be locked by another process. Wait a moment and retry."
-        )
-    elif isinstance(exc, (PermissionError,)):
-        category = "permission-denied"
-        hint = "Check file permissions on the memory file in ~/.hermes/memory/."
-    elif isinstance(exc, (UnicodeDecodeError,)):
-        # Must precede ValueError — UnicodeDecodeError subclasses it (#2349).
-        category = "encoding-corruption"
-        hint = (
-            "The memory file contains non-UTF-8 bytes. Use a terminal command "
-            "to inspect the memory file, fix the encoding, then retry. The "
-            "file was not modified."
-        )
-    elif isinstance(exc, (json.JSONDecodeError, ValueError)):
-        category = "schema-mismatch"
-        hint = "The memory file is corrupted. Consider using action='search' to verify state, then retry."
-    elif isinstance(exc, (OSError, IOError)):
-        category = "io-error"
-        hint = "Disk I/O failed. Retry once; if it persists, proceed without memory persistence."
-    elif isinstance(exc, (TypeError,)):
-        category = "serialization-error"
-        hint = "The content could not be serialized. Simplify the content and retry."
-    elif isinstance(exc, (RuntimeError,)):
-        # File-lock contention, atomic_write failures, internal state errors.
-        # RuntimeError is the dominant "unexpected" type because the lock
-        # retry path and atomic_write_text wrapper raise it (#2332/#2349).
-        msg_lower = str(exc).lower()
-        if "lock" in msg_lower or "timeout" in msg_lower:
-            category = "lock-contention"
-            hint = (
-                "The memory file is locked by a concurrent write. Wait 1-2 "
-                "seconds and retry the same operation. If it persists, "
-                "proceed without memory — the fact can be saved in a later turn."
-            )
-        else:
-            category = "internal-error"
-            hint = (
-                f"Memory store internal error ({exc_type}). Retry once; if it "
-                f"fails identically, proceed with your reply and save memory "
-                f"later. Do NOT loop on the same memory call."
-            )
-    elif isinstance(exc, (AttributeError, IndexError, KeyError)):
-        category = "entry-state-mismatch"
-        hint = (
-            "The in-memory entry list is out of sync with disk (a concurrent "
-            "session may have written between your read and write). Call "
-            "action='search' to refresh the current state, then retry."
-        )
-    else:
-        category = "unexpected"
-        hint = (
-            f"Unexpected error ({exc_type}). Retry the memory operation once; "
-            f"if it fails identically, proceed with your reply and save the "
-            f"fact in a later turn. Do NOT repeat the same call more than once."
-        )
-
-    logger.warning("memory_tool %s failed: %s: %s", action, exc_type, exc_msg)
-
-    return json.dumps(
-        {
-            "success": False,
-            "error": exc_msg,
-            "error_type": exc_type,
-            "error_category": category,
-            "recovery_hint": hint,
-            "action": action,
-        },
-        ensure_ascii=False,
-    )
+def memory_tool(action: str | None = None, target: str = "memory", content: str | None = None, old_text: str | None = None,
+                new_text: str | None = None, operations: Optional[list[dict[str, Any]]] = None,
+                store: Optional[MemoryStore] = None) -> str:
+    """Tool entry point; returns a JSON string. Single op (action + content/old_text)
+    or batch (``operations``, atomic against the final budget). ``new_text``
+    aliases ``content``."""
+    if store is None:
+        return tool_error("Memory is not available. It may be disabled in config or this environment.", success=False)
+    token = FAILURE_CLASS.set("other")
+    try:
+        outcome, result = _memory_tool(action, target, content, old_text, new_text, operations, store)
+        failure_class = "none" if outcome == "success" else FAILURE_CLASS.get()
+    finally:
+        FAILURE_CLASS.reset(token)
+    from hermes_cli.observability.shared_metrics_loop import record_builtin_memory_call
+    record_builtin_memory_call(action, operations, outcome=outcome, failure_class=failure_class)
+    return result
 
 
 def _applied(result: dict[str, Any]) -> tuple[str, str]:
@@ -358,171 +248,46 @@ def _invalid(message: str) -> tuple[str, str]:
     return "rejected", tool_error(message, success=False)
 
 
-def memory_tool(
-    action: str | None = None,
-    target: str = "memory",
-    content: str | None = None,
-    old_text: str | None = None,
-    new_text: str | None = None,
-    source_class: str = DEFAULT_SOURCE_CLASS,
-    trust_tier: str = DEFAULT_TRUST_TIER,
-    source_filter: Optional[object] = None,
-    min_trust: Optional[str] = None,
-    include_superseded: bool = False,
-    operations: Optional[list[dict[str, Any]]] = None,
-    target_size: Optional[int] = None,
-    prefer: str = "longest",
-    memory_char_limit: Optional[int] = None,
-    store: Optional[MemoryStore] = None,
-) -> str:
-    """Single entry point for the memory tool. Dispatches to MemoryStore methods."""
-    if store is None:
-        return tool_error(
-            "Memory is not available. It may be disabled in config or this environment.",
-            success=False,
-        )
-
-    token = FAILURE_CLASS.set("other")
-    try:
-        outcome, result = _memory_tool(
-            action=action,
-            target=target,
-            content=content,
-            old_text=old_text,
-            new_text=new_text,
-            source_class=source_class,
-            trust_tier=trust_tier,
-            source_filter=source_filter,
-            min_trust=min_trust,
-            include_superseded=include_superseded,
-            operations=operations,
-            target_size=target_size,
-            prefer=prefer,
-            memory_char_limit=memory_char_limit,
-            store=store,
-        )
-        failure_class = "none" if outcome == "success" else FAILURE_CLASS.get()
-    finally:
-        FAILURE_CLASS.reset(token)
-
-    # Classified failures carry their class back to callers (the inline executor's
-    # circuit breaker reads it): a refused call is an answer from a working store,
-    # not a broken backend, and must not open the "proceed without persistence" gate.
-    if outcome != "success":
-        try:
-            parsed = json.loads(result)
-            if isinstance(parsed, dict) and parsed.get("success") is False:
-                parsed.setdefault("failure_class", failure_class)
-                result = json.dumps(parsed, ensure_ascii=False)
-        except (TypeError, ValueError):
-            pass
-
-    try:
-        from hermes_cli.observability.shared_metrics_loop import record_builtin_memory_call
-        record_builtin_memory_call(action, operations, outcome=outcome, failure_class=failure_class)
-    except Exception:
-        pass
-
-    return result
-
-
-def _memory_tool(
-    action: Optional[str],
-    target: Optional[str],
-    content: Optional[str],
-    old_text: Optional[str],
-    new_text: Optional[str],
-    source_class: str,
-    trust_tier: str,
-    source_filter: Optional[object],
-    min_trust: Optional[str],
-    include_superseded: bool,
-    operations: Optional[list[dict[str, Any]]],
-    target_size: Optional[int],
-    prefer: str,
-    memory_char_limit: Optional[int],
-    store: MemoryStore,
-) -> tuple[str, str]:
-    """Internal memory dispatch returning (outcome, result_json)."""
-    # Accept new_text as alias for content
+def _memory_tool(action, target, content, old_text, new_text, operations, store) -> tuple[str, str]:
+    """``(outcome, result_json)``: ``rejected`` when refused or held before touching the store."""
+    # An omitted optional string can arrive as "" (#90468): let the new_text alias fill it.
     if not content and new_text:
         content = new_text
-
     target_error = _memory_target_error(store, target, operations)
     if target_error is not None:
         return "rejected", json.dumps(target_error)
-
-    bg_gate = _background_delete_gate(store, action, operations, target=target, content=content, old_text=old_text)
-    if bg_gate is not None:
-        return "rejected", bg_gate
-
-    if action == "search":
-        rows = store.search(
-            target,
-            source_filter=source_filter,
-            min_trust=min_trust,
-            include_superseded=bool(include_superseded),
-        )
-        return "success", json.dumps(
-            {
-                "success": True,
-                "target": target,
-                "results": rows,
-                "result_count": len(rows),
-            },
-            ensure_ascii=False,
-        )
-
-    if action == "compact":
-        prefer_param = prefer if prefer is not None else "longest"
-        try:
-            target_size_int = int(target_size) if target_size is not None else None
-        except (TypeError, ValueError):
-            return _invalid("target_size must be an integer number of characters.")
-        result = store.compact(target, target_size=target_size_int, prefer=prefer_param)
-        return _applied(result)
-
     if operations:
-        return _handle_operations_batch(
-            store, target, operations, source_class, trust_tier, memory_char_limit
-        )
-
-    if not action and not operations:
-        return _invalid(
-            "Missing required parameter: provide 'action' (add/patch/remove) "
-            "or 'operations' (batch list). Got neither."
-        )
-
-    if action == "replace":
-        return _invalid(_REPLACE_REMOVED)
-
-    if action in ("add", "patch", "remove"):
-        invalid = _validate_single_op(store, action, target, content, old_text)
-        if invalid is not None:
-            return "rejected", invalid
-        gate_result = _apply_write_gate(
-            store, action, target, content, old_text,
-            source_class=source_class, trust_tier=trust_tier,
-        )
+        if not isinstance(operations, list):
+            return _invalid("operations must be a list of {action, content?, old_text?} objects.")
+        if any(isinstance(op, dict) and op.get("action") == "replace" for op in operations):
+            return _invalid(_REPLACE_REMOVED)
+        denied = _background_delete_gate(store, action, operations, target)
+        if denied is not None:
+            return "rejected", denied
+        # Approval gate: stages (background/gateway) or prompts inline (CLI); off by default.
+        gate_result = _apply_write_gate(store, "batch", target, None, None, operations)
         if gate_result is not None:
             return "rejected", gate_result
-        try:
-            result = _STORE_ACTIONS[action][0](
-                store, target, content, old_text,
-                source_class=source_class, trust_tier=trust_tier,
-            )
-        except Exception as exc:
-            return "failed", _memory_enriched_error(exc, action)
-        return _applied(result)
-
-    if action == "supersede":
-        try:
-            result = store.supersede(target, old_text)
-        except Exception as exc:
-            return "failed", _memory_enriched_error(exc, "supersede")
-        return _applied(result)
-
-    return _invalid(f"Unknown action '{action}'. Use: add, patch, replace, remove, search, compact, supersede")
+        return _applied(store.apply_batch(target, operations))
+    # Reject calls with neither operations[] nor the legacy top-level action.
+    # Without this guard the dispatch falls through to the generic
+    # "Unknown action 'None'" error, which gives the model no signal about
+    # *why* the call was malformed and can trigger repeated retries. (#64291)
+    if not action and not operations:
+        return _invalid(
+            "Missing required parameter: 'operations', a list of {action: add/patch/remove, "
+            "content?, old_text?} changes; a single change is a one-item list."
+        )
+    if action == "replace":
+        return _invalid(_REPLACE_REMOVED)
+    if action not in _STORE_ACTIONS:
+        return _invalid(f"Unknown action '{action}'. Use: add, patch, remove")
+    invalid = (_validate_single_op(store, action, target, content, old_text)
+               or _background_delete_gate(store, action, None, target, content, old_text)
+               or _apply_write_gate(store, action, target, content, old_text))
+    if invalid is not None:
+        return "rejected", invalid
+    return _applied(_STORE_ACTIONS[action][0](store, target, content, old_text))
 
 
 def get_builtin_memory_config(config: Optional[dict[str, Any]] = None) -> dict[str, Any]:
@@ -531,12 +296,10 @@ def get_builtin_memory_config(config: Optional[dict[str, Any]] = None) -> dict[s
     if config is None:
         try:
             from hermes_cli.config import load_config_readonly
-
             config = load_config_readonly()
         except Exception:
             logger.debug("Could not read memory config for availability", exc_info=True)
             return {}
-
     section = config.get("memory") if isinstance(config, dict) else None
     return section if isinstance(section, dict) else {}
 
@@ -595,8 +358,7 @@ def apply_memory_pending(payload: dict[str, Any], store: MemoryStore) -> dict[st
     """Replay a staged write against the store, bypassing the gate (/memory approve). A
     replace/remove applies to exactly its pinned ``matched_entry`` or is refused; a record
     staged before pinning has no verifiable target, so it is refused rather than replayed by
-    old_text (which could hit a newer entry the approver never saw). Provenance tags from the
-    staged payload are preserved (#316)."""
+    old_text (which could hit a newer entry the approver never saw)."""
     action, target = payload.get("action"), payload.get("target")
     target_error = _memory_target_error(store, target, payload.get("operations"))
     if target_error is not None:
@@ -604,26 +366,15 @@ def apply_memory_pending(payload: dict[str, Any], store: MemoryStore) -> dict[st
     if any(not op.get("matched_entry") for op in destructive_ops(payload)):
         return {"success": False, "error": "This destructive pending write predates entry pinning and cannot be "
                                            "verified; nothing was applied. Reject it and recreate the change."}
-    content = payload.get("content") or ""
-    old_text = payload.get("old_text") or ""
-    source_class = payload.get("source_class", DEFAULT_SOURCE_CLASS)
-    trust_tier = payload.get("trust_tier", DEFAULT_TRUST_TIER)
     if action == "batch":
-        return store.apply_batch(target, payload.get("operations") or [])
-    if action == "supersede":
-        return store.supersede(target, old_text)
+        return store.apply_batch(str(target or ""), payload.get("operations") or [])
     if action not in _STORE_ACTIONS:
         return {"success": False, "error": f"Unknown staged action '{action}'."}
-    return _STORE_ACTIONS[action][0](
-        store, target, content, old_text, payload.get("matched_entry"),
-        source_class=source_class, trust_tier=trust_tier,
-    )
+    return _STORE_ACTIONS[action][0](store, target, payload.get("content") or "", payload.get("old_text") or "",
+                                     payload.get("matched_entry"))
 
 
-# OpenAI Function-Calling Schema
-# =============================================================================
-
-MEMORY_SCHEMA = {
+MEMORY_SCHEMA: dict[str, Any] = {
     "name": "memory",
     "description": (
         "Save durable facts to persistent memory that survive across sessions. Memory is "
@@ -716,7 +467,6 @@ def _build_memory_schema_overrides() -> dict[str, Any]:
     return {"description": description, "parameters": parameters}
 
 
-# --- Registry ---
 from tools.registry import registry, tool_error
 
 registry.register(
@@ -724,66 +474,10 @@ registry.register(
     toolset="memory",
     schema=MEMORY_SCHEMA,
     handler=lambda args, **kw: memory_tool(
-        action=args.get("action", ""),
-        target=args.get("target"),
-        content=args.get("content"),
-        old_text=args.get("old_text"),
-        new_text=args.get("new_text"),
-        source_class=args.get("source_class", DEFAULT_SOURCE_CLASS),
-        trust_tier=args.get("trust_tier", DEFAULT_TRUST_TIER),
-        source_filter=args.get("source_filter"),
-        min_trust=args.get("min_trust"),
-        include_superseded=args.get("include_superseded"),
-        operations=args.get("operations"),
-        target_size=args.get("target_size"),
-        prefer=args.get("prefer"),
-        memory_char_limit=args.get("memory_char_limit"),
-        store=kw.get("store"),
-    ),
+        action=args.get("action", ""), target=args.get("target"), store=kw.get("store"),
+        **{k: args.get(k) for k in ("content", "old_text", "new_text", "operations")}),
     check_fn=check_memory_requirements,
     emoji="🧠",
     # Flat single-op shape from old transcripts; memory_tool words its own missing-field errors.
     compat_args=("action", "content", "old_text", "new_text"), self_checked_args=("target", "operations"),
-    dynamic_schema_overrides=_build_memory_schema_overrides,
-)
-
-# ---- BEGIN PLUGIN-COMPAT (revert-scheduled; see COMPAT_MANIFEST.md) ----
-from contextlib import contextmanager
-import time
-
-_PLUGIN_COMPAT_LAZY = {
-    'atomic_write_text': ('utils', 'atomic_write_text'),
-}
-
-def __getattr__(name):  # PEP 562 — lazy so no import cycles
-    target = _PLUGIN_COMPAT_LAZY.get(name)
-    if target is None:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    import importlib
-    return getattr(importlib.import_module(target[0]), target[1])
-# ---- END PLUGIN-COMPAT ----
-
-
-def _handle_operations_batch(
-    store: MemoryStore,
-    target: str,
-    operations: Any,
-    source_class: str,
-    trust_tier: str,
-    memory_char_limit: Optional[int],
-) -> tuple[str, str]:
-    if not isinstance(operations, list):
-        return _invalid("operations must be a list of {action, content?, old_text?} objects.")
-    if any(isinstance(op, dict) and op.get("action") == "replace" for op in operations):
-        return _invalid(_REPLACE_REMOVED)
-    gate_result = _apply_write_gate(
-        store, "batch", target, None, None, operations,
-        source_class=source_class, trust_tier=trust_tier,
-    )
-    if gate_result is not None:
-        return "rejected", gate_result
-    try:
-        result = store.apply_batch(target, operations, memory_char_limit=memory_char_limit)
-    except Exception as exc:  # health: allow BLE001 -- deliberate boundary returning formatted memory error
-        return "failed", _memory_enriched_error(exc, "batch")
-    return _applied(result)
+    dynamic_schema_overrides=_build_memory_schema_overrides)

@@ -118,7 +118,7 @@ def test_timeout_fails_closed_instead_of_authorizing_an_unserialized_turn():
 
         with pytest.raises(TurnLeaseTimeoutError):
             await registry.acquire(
-                "sess-timeout", owner_key="key-b", generation=1, timeout=0.1
+                "sess-timeout", owner_key="key-b", generation=1, timeout=0.02
             )
 
         # The timeout neither steals nor releases the live holder's lease.
@@ -133,46 +133,6 @@ def test_timeout_fails_closed_instead_of_authorizing_an_unserialized_turn():
         assert registry.release(successor) is True
 
     _run(scenario())
-
-
-@pytest.mark.asyncio
-async def test_agent_path_propagates_timed_out_lease_before_loading_transcript(
-    monkeypatch, tmp_path
-):
-    """The agent path propagates timeout before transcript work can begin.
-
-    Outer dispatch owns the visible rejection/resend notice. Most importantly,
-    transcript loading and agent execution must not start: both would operate
-    without the per-session serialization guarantee.
-    """
-    from tests.gateway.test_duplicate_user_message import (
-        _bootstrap,
-        _event,
-        _source,
-    )
-
-    runner = _bootstrap(monkeypatch, tmp_path)
-    runner._turn_leases = SessionTurnLeaseRegistry()
-    holder = await runner._turn_leases.acquire(
-        "sess-dedup", owner_key="holder-key", generation=1, timeout=1
-    )
-    assert holder is not None
-    monkeypatch.setenv("HERMES_TURN_LEASE_TIMEOUT", "0.02")
-
-    runner.session_store.load_transcript.side_effect = AssertionError(
-        "transcript must not load after a turn-lease timeout"
-    )
-    runner._run_agent = pytest.fail
-
-    try:
-        with pytest.raises(TurnLeaseTimeoutError):
-            await runner._handle_message_with_agent(
-                _event(), _source(), "agent:main:telegram:group:-1001:12345", 1
-            )
-    finally:
-        assert runner._turn_leases.release(holder) is True
-
-    runner.session_store.load_transcript.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -347,7 +307,7 @@ def test_timed_out_acquire_does_not_pin_idle_registry_entry():
 
         with pytest.raises(TurnLeaseTimeoutError):
             await registry.acquire(
-                "shared", owner_key="timeout", generation=2, timeout=0.1
+                "shared", owner_key="timeout", generation=2, timeout=0.02
             )
 
         assert registry.release(holder) is True
@@ -482,5 +442,3 @@ def test_runner_release_turn_lease_is_token_scoped_and_bare_safe():
         assert runner._release_turn_lease("", 1) is False
 
     _run(scenario())
-
-

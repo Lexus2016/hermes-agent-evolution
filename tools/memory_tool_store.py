@@ -4,8 +4,6 @@ Module state that tests monkeypatch (``get_memory_dir``, ``fcntl``/``msvcrt``) s
 in ``tools.memory_tool`` and is read lazily."""
 
 import hashlib
-import json
-import itertools
 import logging
 import os
 import re
@@ -15,231 +13,71 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from hermes_constants import get_hermes_home
-from utils import atomic_write_text, is_truthy_value
+from utils import atomic_write_text
 from approval.threat_patterns import first_threat_message as _first_threat_message
-from approval.threat_patterns import scan_for_threats
-from tools.memory_governance import parse_supersession, supersede_entry
-
-msvcrt = None
-try:
-    import fcntl
-except ImportError:
-    fcntl = None
-    try:
-        import msvcrt
-    except ImportError:
-        pass
 
 logger = logging.getLogger("tools.memory_tool")
 
-def get_memory_dir() -> Path:
-    try:
-        from tools import memory_tool
-        return memory_tool.get_memory_dir()
-    except Exception:
-        return get_hermes_home() / "memories"
-
+# Block header prefixes rendered by _render_block; agent/conversation_compression.py
+# matches them to detect a leftover block for an emptied target — keep in lockstep.
 MEMORY_BLOCK_HEADERS = {
-    "memory": "MEMORY (your personal notes)",
-    "user": "USER PROFILE (who the user is)",
-}
+    "memory": "MEMORY (your personal notes)", "user": "USER PROFILE (who the user is)"}
 
 ENTRY_DELIMITER = "\n§\n"
 
-# Sentinel from ``_reload_target``: the file EXISTS but could not be read.
-# Distinct from a drift-backup path (str) and a clean reload (None); the caller
-# must abort rather than persist over an unreadable file.
-_READ_FAILED = object()
 
-# Sidecar recording threat-blocked memory entries we have already warned about.
-# Keyed by "<filename>|<sha256(entry)>" so a poisoned-on-disk entry warns ONCE
-# per unique text, not once per session start (#138). The raw entry
-# intentionally stays on disk (live state keeps it visible and removable);
-# only the WARNING is deduped — the [BLOCKED:] snapshot replacement is
-# unaffected and still happens on every load.
-BLOCKED_WARNINGS_FILE = ".memory_blocked_warnings.json"
-# Bounded so a long-lived profile cannot grow the sidecar without bound.
-# Dropping an old fingerprint only ever costs one re-warning for that text.
-BLOCKED_WARNINGS_MAX = 512
+def _disk_text(text: str) -> str:
+    """Match universal newline decoding before final deduplication and budgeting."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
-# ---------------------------------------------------------------------------
-# Source-provenance tagging (issue #316)
-#
-# Every memory entry can carry a *source class* (who/what produced it) and a
-# *trust tier* (how much to trust it). This is the first slice of the
-# memory-poisoning-guard epic (#315): here we only RECORD provenance and let
-# retrieval FILTER on it. The block/warn/strip enforcement lives in #315.
-#
-# Backward-compatibility is the hard constraint:
-#   * Old §-delimited files predate provenance. Their entries are plain
-#     strings with no trailer; they parse to the safe defaults below.
-#   * A *default* add (no explicit provenance) writes the entry verbatim —
-#     NO trailer — so on-disk bytes and no-filter retrieval stay identical to
-#     pre-#316 behaviour and the external-drift round-trip check is unaffected.
-#   * Only when explicit provenance is supplied do we append a single visible
-#     trailer to the entry string. The trailer is part of the stored string,
-#     so disk serialization stays ``ENTRY_DELIMITER.join(strings)`` and old
-#     readers treat it as ordinary entry text rather than choking on it.
-#
-# Trailer format (appended to the entry text, separated by a single space):
-#     ⟦src:<source_class>|trust:<trust_tier>⟧
-# The brackets U+27E6/U+27E7 are visible (not invisible-unicode) so the threat
-# scanner does not flag them, and they are vanishingly unlikely to collide
-# with real entry content.
-# ---------------------------------------------------------------------------
-
-# source classes; "unknown" is the safe fallback for any entry whose origin we
-# cannot establish (e.g. legacy files).
-SOURCE_CLASSES = (
-    "user_input",
-    "external_tool",
-    "agent_authored",
-    "system",
-    "unknown",
-)
-
-# trust tiers ordered LOW -> HIGH so ``min_trust`` is a simple index compare.
-# "unknown" sits at the bottom: an untagged legacy entry must never clear a
-# trust bar it was never evaluated against.
-TRUST_TIERS = ("unknown", "untrusted", "low", "medium", "trusted")
-
-DEFAULT_SOURCE_CLASS = "unknown"
-DEFAULT_TRUST_TIER = "unknown"
-
-# Sentinels — kept as literals so parse/encode share one source.
-_PROV_OPEN = "⟦src:"
-_PROV_CLOSE = "⟧"
+def _final_entries(entries: list[str]) -> list[str]:
+    return list(dict.fromkeys(map(_disk_text, entries)))
 
 
-def _trust_rank(tier: str) -> int:
-    """Return the ordering rank of a trust tier (unknown lowest). -1 if invalid."""
-    try:
-        return TRUST_TIERS.index(tier)
-    except ValueError:
-        return -1
-
-
-def encode_provenance(text: str, source_class: str, trust_tier: str) -> str:
-    """Return the on-disk string for ``text`` with a provenance trailer.
-
-    When ``source_class`` and ``trust_tier`` are BOTH the safe defaults, the
-    text is returned unchanged (no trailer) so default adds stay byte-identical
-    to the pre-#316 format. Otherwise a single ``⟦src:…|trust:…⟧`` trailer is
-    appended, separated by one space.
-    """
-    text = text.strip()
-    if source_class == DEFAULT_SOURCE_CLASS and trust_tier == DEFAULT_TRUST_TIER:
-        return text
-    return f"{text} {_PROV_OPEN}{source_class}|trust:{trust_tier}{_PROV_CLOSE}"
-
-
-def parse_provenance(stored: str):
-    """Split a stored entry into ``(display_text, source_class, trust_tier)``.
-
-    Entries written before #316 (and default adds) have no trailer, so they
-    parse to ``(stored, DEFAULT_SOURCE_CLASS, DEFAULT_TRUST_TIER)``. A trailing
-    ``⟦src:<class>|trust:<tier>⟧`` token, if present and well-formed with a
-    recognised class+tier, is stripped from the display text and returned as
-    the provenance. A malformed or unrecognised trailer is left as part of the
-    text (treated as ordinary content) and defaults are returned — we never
-    guess provenance from garbage.
-    """
-    s = stored.rstrip()
-    if not s.endswith(_PROV_CLOSE):
-        return stored, DEFAULT_SOURCE_CLASS, DEFAULT_TRUST_TIER
-    open_at = s.rfind(_PROV_OPEN)
-    if open_at == -1:
-        return stored, DEFAULT_SOURCE_CLASS, DEFAULT_TRUST_TIER
-    inner = s[open_at + len(_PROV_OPEN) : -len(_PROV_CLOSE)]
-    # inner looks like "<source_class>|trust:<trust_tier>"
-    if "|trust:" not in inner:
-        return stored, DEFAULT_SOURCE_CLASS, DEFAULT_TRUST_TIER
-    src, tier = inner.split("|trust:", 1)
-    if src not in SOURCE_CLASSES or tier not in TRUST_TIERS:
-        # Unrecognised vocabulary — treat the whole thing as plain content.
-        return stored, DEFAULT_SOURCE_CLASS, DEFAULT_TRUST_TIER
-    display = s[:open_at].rstrip()
-    return display, src, tier
-
-
-def _entry_grounding(stored: str) -> tuple[str, str, str, str]:
-    """Resolve context metadata; neither model tags nor storage approval grant authority.
-
-    There is no authenticated arrangement-acceptance receipt in the memory
-    format. Legacy/default entries therefore remain unacknowledged, even when
-    their source/trust labels claim user input or high reliability.
-    """
-    entry, superseded_at = parse_supersession(stored)
-    text, source, trust = parse_provenance(entry)
-    return text, source, trust, "revised" if superseded_at is not None else "unacknowledged"
-
-
-# ---------------------------------------------------------------------------
-# Memory content scanning — lightweight check for injection/exfiltration
-# in content that gets injected into the system prompt.
-#
-# Patterns live in ``tools/threat_patterns.py`` — the single source of truth
-# shared with the context-file scanner and the tool-result delimiter system.
-# Memory uses the "strict" scope (broadest pattern set) because:
-#  - memory entries are user-curated; the user can rewrite a flagged entry
-#  - memory enters the system prompt as a FROZEN snapshot, so a poisoned
-#    entry persists for the entire session and across sessions until
-#    explicitly removed.
-# ---------------------------------------------------------------------------
-
-from approval.threat_patterns import first_threat_message as _first_threat_message
-
-from tools.memory_governance import (
-    parse_supersession,
-    supersede_entry,
-)
-
-
-def _scan_memory_content(content: str) -> Optional[str]:
-    """Scan memory content for injection/exfil patterns. Returns error string if blocked."""
-    return _first_threat_message(content, scope="strict")
-
-
-def _make_provenance(source_class: str, trust_tier: str):
-    """Build a guard ``Provenance`` from the entry's source class + trust tier."""
-    from agent.memory_guard import Provenance
-
-    return Provenance(source_class=source_class, trust_tier=trust_tier)
-
-
-def _log_guard_event(action: str, target: str, event: dict[str, Any]) -> None:
-    """Emit a structured guard event to the logger."""
-    logger.warning(
-        "memory guard event: op=%s target=%s %s",
-        action,
-        target,
-        json.dumps(event, ensure_ascii=False),
-    )
-
-
-def _validate_provenance(source_class: str, trust_tier: str) -> Optional[str]:
-    """Return an error string if provenance values are out of vocabulary, else None."""
-    if source_class not in SOURCE_CLASSES:
-        return (
-            f"Invalid source_class '{source_class}'. "
-            f"Use one of: {', '.join(SOURCE_CLASSES)}."
-        )
-    if trust_tier not in TRUST_TIERS:
-        return (
-            f"Invalid trust_tier '{trust_tier}'. Use one of: {', '.join(TRUST_TIERS)}."
-        )
+def _separator_error(entries: list[str]) -> Optional[dict[str, Any]]:
+    # Disk reads normalize CRLF and bare CR. A patch can also assemble the
+    # separator across the boundary of its replacement and existing text.
+    # The joining newline can itself complete a separator in the prior entry.
+    # The next write rejoins entries as _parse_entries stripped them, so check that form too.
+    normalized = list(map(_disk_text, entries))
+    if any(rows and ENTRY_DELIMITER.join(rows).split(ENTRY_DELIMITER) != rows
+           for rows in (normalized, [entry.strip() for entry in normalized])):
+        return _error("A line containing only § is the memory entry separator. "
+                      "Use separate add operations or keep § inline. Nothing saved.", "invalid_args")
     return None
 
 
-DEFAULT_MEMORY_CHAR_LIMIT = 2200
-DEFAULT_USER_CHAR_LIMIT = 1375
+def _scan_memory_content(content: str) -> Optional[str]:
+    """Error string if *content* matches injection/exfil patterns. Strict scope:
+    memory enters the system prompt, so a poisoned entry persists across sessions."""
+    return _first_threat_message(content, scope="strict")
+
 
 # Why the last refusal/failure in this context happened, for the shared metric only (a closed name from
 # shared_metrics_contract.MEMORY_OP_FAILURE_CLASSES); never part of the result the model sees.
 FAILURE_CLASS: ContextVar[str] = ContextVar("memory_failure_class", default="other")
+# Scope version captured inside _mutate() from the exact entries persisted to disk, so concurrent
+# writers sharing a MemoryStore cannot overwrite the version reported to external providers.
+_LAST_COMMITTED_SCOPE_VERSION: ContextVar[Optional[str]] = ContextVar(
+    "memory_last_committed_scope_version", default=None
+)
 _BACKUP_FAILED = " (BACKUP FAILED — file unchanged on disk)"
+
+
+def _entries_version(entries: list[str]) -> str:
+    joined = ENTRY_DELIMITER.join(entries)
+    return hashlib.sha256(joined.encode("utf-8")).hexdigest()[:16]
+
+
+def reset_last_committed_scope_version() -> None:
+    _LAST_COMMITTED_SCOPE_VERSION.set(None)
+
+
+def consume_last_committed_scope_version() -> Optional[str]:
+    version = _LAST_COMMITTED_SCOPE_VERSION.get()
+    _LAST_COMMITTED_SCOPE_VERSION.set(None)
+    return version
 
 
 def _error(message: str, failure_class: str, **extra) -> dict[str, Any]:
@@ -266,6 +104,10 @@ def _drift_error(path: Path, bak_path: str) -> dict[str, Any]:
         "rewrite the original file to a clean state."))
 
 
+class _ChangedOnDisk(Exception):
+    """An outside program saved the memory file after this write read it."""
+
+
 def _read_failed_error(path: Path) -> dict[str, Any]:
     """Existing-but-unreadable file: saving from an assumed-empty view would wipe it."""
     return _error(
@@ -282,7 +124,10 @@ _MATCH_FOLD = str.maketrans({**dict.fromkeys("\"`\u2018\u2019\u201a\u201b\u201c\
 
 
 def _normalize_for_match(text: str) -> str:
-    """Quote/dash/whitespace-folded form for tolerant old_text matching."""
+    """Quote/dash/whitespace-folded form for tolerant old_text matching. Models re-emit an
+    entry with straight quotes for curly ones, '-' for an em dash, unwrapped lines, or a
+    newline over-escaped to a literal backslash-n, and a byte-exact substring test then
+    reports "No entry matched" for an unambiguous target."""
     return " ".join(str(text).replace("\\n", " ").translate(_MATCH_FOLD).split())
 
 
@@ -297,10 +142,14 @@ def _substring_matches(entries: list[str], old_text: str) -> list[int]:
 
 
 def _find_unique_match(entries: list[str], old_text: str) -> tuple[Optional[int], bool]:
-    """(index, ambiguous) for entries matching old_text."""
-    displays = [parse_provenance(e)[0] for e in entries]
-    exact = [i for i, d in enumerate(displays) if d == old_text]
-    matches = exact or _substring_matches(displays, old_text)
+    """``(index, ambiguous)`` for entries matching *old_text*. A whole-entry
+    EXACT match (``old_text == entry``) takes absolute priority — substring
+    matches are only considered when no entry equals *old_text*, so a short
+    entry stays addressable even when its full text is contained inside a
+    longer sibling entry (remove('test') vs '...tests pass...'). Exact-duplicate
+    matches are safe (first wins); distinct matches → ``(None, True)``."""
+    exact = [i for i, e in enumerate(entries) if e == old_text]
+    matches = exact or _substring_matches(entries, old_text)
     if len({entries[i] for i in matches}) > 1:
         return None, True
     return (matches[0] if matches else None), False
@@ -324,11 +173,50 @@ def _no_match_error(entries: list[str], old_text: str, verb: str, **extra) -> di
 
 
 def _over_limit(new_total: int, limit: int) -> str:
-    return f"would exceed the limit ({new_total:,}/{limit:,} chars: free at least {new_total - limit:,} chars)"
+    return f"would put memory at {new_total:,}/{limit:,} chars: free at least {new_total - limit:,} chars"
 
 
 # Patch content cannot be empty, and 'remove' would drop the sibling facts in the entry.
 PATCH_DROP_HINT = "To drop text inside an entry, patch a longer span that contains it; 'remove' deletes the whole entry."
+
+
+def _provider_hint() -> str:
+    # health: allow PLC0415 -- defer provider initialization until oversized-entry guidance is needed
+    from agent.memory_provider import is_core_memory_provider
+    # health: allow PLC0415 -- tools.memory_tool imports this module at load (cycle)
+    from tools.memory_tool import get_builtin_memory_config  # config read failures already return {}
+    provider = get_builtin_memory_config().get("provider")
+    if not isinstance(provider, str) or is_core_memory_provider(provider):
+        return "`hermes memory setup` can add a memory provider that stores long notes outside the prompt."
+    # Configured is all the config proves: the provider may have failed to start.
+    return (f"Memory provider '{provider.strip()}' is configured; if its tools are available in this session, "
+            f"they may hold the full text.")
+
+
+def _oversized_entry_message(target: str, before: list[str], after: list[str], limit: int) -> Optional[str]:
+    """Advice when *after*, the final state of a write, holds a new entry longer than the whole store;
+    None otherwise. Compaction can never make it fit, so offer a shorter entry, or for procedural notes
+    a skill that loads on demand plus a verified pointer. Profile facts are never sent to a skill."""
+    too_long = [e for e in after if len(e) > limit and e not in before]
+    if not too_long:
+        return None
+    rest = [e for e in after if e not in too_long]
+    room = limit - len(ENTRY_DELIMITER.join(rest + [""] * len(too_long)))
+    one = len(too_long) == 1
+    if room < len(too_long):
+        space = (f"shortening alone cannot work. Even at one character per entry you need "
+                 f"{len(too_long) - room:,} more chars of space including separators.")
+    else:
+        space = f"{room:,} chars are free for {'the complete entry' if one else 'those entries together'}."
+    skill = "" if target == "user" else (
+        "If it is a reusable procedure or reference, keep the full text where it loads only when needed: create a "
+        "skill with skill_manage, confirm it with skill_view, then add a short pointer entry here (e.g. 'Release "
+        "checklist: see skill <name>'). Add the pointer only after the skill exists so memory never points at a "
+        "missing note. Do not put personal facts in a skill. ")
+    return (f"{'This entry is' if one else 'These entries are'} {' and '.join(f'{len(e):,}' for e in too_long)} chars "
+            f"but the whole store holds {limit:,}, so no compaction can make {'it' if one else 'them'} fit. Nothing "
+            f"was saved and the text was not truncated. Shorten the proposed text. If you retry with the same other changes "
+            f"in place, {space} {skill}{_provider_hint()}")
 
 
 def _repeated_span_message(old_text: str, count: int) -> str:
@@ -341,13 +229,20 @@ def _span_occurrences(text: str, span: str) -> int:
     return sum(text.startswith(span, i) for i in range(len(text) - len(span) + 1))
 
 
-def _patch_entry(entry: str, old_text: str, new_text: str) -> tuple[Optional[str], str, str]:
+def _patch_entry(entry: str, old_text: str, new_text: str, *, singleton: bool) -> tuple[Optional[str], str, str]:
     """``(patched entry, "", "none")``, or ``(None, error, failure class)`` when the span occurs more
     than once in the entry, the edit changes nothing, or the patched entry fails the threat scan.
     Single and batch patches both go through here, so they share one rule."""
     if (count := _span_occurrences(entry, old_text)) > 1:
         return None, _repeated_span_message(old_text, count), "ambiguous"
+    if not count:
+        return None, ("No exact match for old_text in the selected entry. Copy the exact span from the "
+                      "current entry, including spaces, line breaks and punctuation, then retry."), "no_match"
     patched = entry.replace(old_text, new_text, 1)
+    if singleton:
+        # Match _parse_entries at the entry boundary, never trim a literal
+        # span or an intermediate value another operation may select.
+        patched = _disk_text(patched.strip())
     if patched == entry:
         return None, f"Patch is a no-op: '{old_text}' -> '{new_text}' leaves the entry unchanged.", "invalid_args"
     if scan_error := _scan_memory_content(patched):
@@ -366,311 +261,106 @@ def _stale_entry_message(entry: str) -> str:
             f"pending record has been preserved.")
 
 
-def _locate_stored(entries: list[str], old_text: str, matched_entry: Optional[str] = None):
-    """``(index, error_dict)``. Error is set for a stale pin or an ambiguous match.
-    Index is None with no error when nothing matched (the caller phrases the miss)."""
-    if matched_entry is not None:
-        idx = _pinned_index(entries, matched_entry)
-        if idx is None:
-            return None, {"success": False, "error": _stale_entry_message(matched_entry)}
-        return idx, None
-    idx, ambiguous = _find_unique_match(entries, old_text)
-    if ambiguous:
-        displays = [parse_provenance(e)[0] for e in entries]
-        previews = [d[:80] + ("..." if len(d) > 80 else "") for d in displays if old_text in d]
-        return None, {
-            "success": False,
-            "error": f"Multiple entries matched '{old_text}'. Be more specific.",
-            "matches": previews,
-        }
-    return idx, None
-
-
-
-
 # Optional third value of an _apply closure: a dict merged into the success payload —
 # e.g. the full text an entry-level replace overwrote, so a whole-entry write is never
 # silent about the loss (#117952). Same convention as _error(**extra).
 
 
 class MemoryStore:
-    """
-    Bounded curated memory with file persistence. One instance per AIAgent.
+    """Bounded curated memory with file persistence; one instance per AIAgent.
+    ``_system_prompt_snapshot`` is frozen at load time (prefix-cache stable);
+    ``memory_entries`` / ``user_entries`` are live state persisted to disk."""
 
-    Maintains two parallel states:
-      - _system_prompt_snapshot: frozen at load time, used for system prompt injection.
-        Never mutated mid-session. Keeps prefix cache stable.
-      - memory_entries / user_entries: live state, mutated by tool calls, persisted to disk.
-        Tool responses always reflect this live state.
-    """
-
-    # After this many failed consolidation attempts (overflow / zero-match) in
-    # ONE turn, stop instructing the model to "retry in this turn" and return a
-    # terminal "save skipped" result so a fragile replace/add can't loop the
-    # turn to budget exhaustion and suppress the user's reply (issue #42405).
+    # Failed consolidation attempts (overflow / zero-match) allowed per turn before
+    # a TERMINAL "save skipped" result, so a fragile replace/add can't loop the turn
+    # to budget exhaustion and suppress the user's reply.
+    # See #42405.
     _MAX_CONSOLIDATION_FAILURES_PER_TURN = 3
 
-    def __init__(
-        self,
-        memory_char_limit: int = DEFAULT_MEMORY_CHAR_LIMIT,
-        user_char_limit: int = DEFAULT_USER_CHAR_LIMIT,
-        *,
-        guard: Optional[object] = None,
-        allow_batch_override: bool = False,
-        auto_evict_on_full: bool = True,
-        auto_evict_keep_min: int = 1,
-        memory_enabled: bool = True,
-        user_profile_enabled: bool = True,
-    ):
+    def __init__(self, memory_char_limit: int = 2200, user_char_limit: int = 1375, *,
+                 memory_enabled: bool = True, user_profile_enabled: bool = True):
         self.memory_entries: list[str] = []
         self.user_entries: list[str] = []
-        self.memory_char_limit = memory_char_limit
-        self.user_char_limit = user_char_limit
-        self.memory_enabled = memory_enabled
-        self.user_profile_enabled = user_profile_enabled
-        # Explicit opt-in for per-call dynamic limit overrides. Default False so
-        # dynamic changes cannot silently alter the configured budget (issue #517).
-        self.allow_batch_override = allow_batch_override
-        # Auto-eviction on add-overflow (issue #1283): when a bare `add` would
-        # exceed the char budget, evict the OLDEST entry and retry instead of
-        # hard-rejecting. ``auto_evict_keep_min`` is a safety floor so one huge
-        # entry can't wipe the whole store. See ``_evict_to_fit``.
-        self.auto_evict_on_full = auto_evict_on_full
-        self.auto_evict_keep_min = max(0, int(auto_evict_keep_min))
-        # Frozen snapshot for system prompt -- set once at load_from_disk()
+        self.memory_char_limit, self.user_char_limit = memory_char_limit, user_char_limit
+        self.memory_enabled, self.user_profile_enabled = memory_enabled, user_profile_enabled
         self._system_prompt_snapshot: dict[str, str] = {"memory": "", "user": ""}
-        # Optional memory-poisoning guard (issue #315). DEFAULT None: when unset,
-        # the write path keeps its pre-#315 binary-block behaviour exactly (see
-        # _gate_write). A MemoryGuardPolicy here routes a scan hit through
-        # block/warn/strip actions keyed off provenance instead.
-        self._guard = guard
-        # Provenance of the write currently being gated; set by add/replace just
-        # before calling _gate_write. Default None -> guard uses safe defaults.
-        self._last_provenance = None
-        # Per-turn counter of failed at-capacity consolidation attempts; reset
-        # at each turn boundary by reset_consolidation_failures() (#42405).
-        self._consolidation_failures = 0
-        # Threat-blocked entries already warned about (issue #138). Loaded
-        # lazily from a sidecar under the memory dir so a poisoned entry warns
-        # ONCE across sessions instead of at every session start.
-        self._blocked_warned: Optional[set] = None
+        self._consolidation_failures = 0  # per turn; reset by reset_consolidation_failures()
 
+    # Per-turn counter of failed at-capacity consolidation attempts; reset at each turn boundary by
+    # reset_consolidation_failures() (#42405).
     def target_enabled(self, target: str) -> bool:
-        """Return whether this session's selected built-in store is writable."""
         return self.user_profile_enabled if target == "user" else self.memory_enabled
 
     def reset_consolidation_failures(self) -> None:
-        """Reset the per-turn consolidation-failure counter (call at turn start)."""
+        """Call at turn start."""
         self._consolidation_failures = 0
 
     def _consolidation_failure(self, response: dict[str, Any]) -> dict[str, Any]:
         """Count a consolidation failure: under the per-turn cap return ``response``
         (it says how to retry); past it a TERMINAL result so the model stops looping.
 
-        Under the per-turn cap, return ``response`` unchanged (it already tells
-        the model how to self-correct + retry in this turn). Once the cap is
-        exceeded, drop the retry instruction and return a TERMINAL result so the
-        model stops looping memory calls and proceeds to answer the user — a
-        failed memory side effect must never block the turn's reply (#42405).
+        Once the cap is exceeded, drop the retry instruction and return a TERMINAL result so the model stops
+        looping memory calls and proceeds to answer the user — a failed memory side effect must never block
+        the turn's reply (#42405).
         """
         self._consolidation_failures += 1
         if self._consolidation_failures <= self._MAX_CONSOLIDATION_FAILURES_PER_TURN:
             return response
         FAILURE_CLASS.set("retry_cap")
-        return {
-            "success": False,
-            "done": True,
-            "error": (
-                f"Memory consolidation failed {self._consolidation_failures} times "
-                "this turn. Stop retrying memory calls — leave memory unchanged for "
-                "now and continue with your reply to the user. The fact can be saved "
-                "in a later turn."
-            ),
-        }
+        return {"success": False, "done": True, "error": (
+            f"Memory consolidation failed {self._consolidation_failures} times this turn. Stop retrying "
+            "memory calls — leave memory unchanged for now and continue with your reply to the user. "
+            "The fact can be saved in a later turn.")}
 
     def load_from_disk(self):
         """Load MEMORY.md / USER.md and capture the frozen system-prompt snapshot.
-
         Threat hits are replaced by a ``[BLOCKED: …]`` placeholder in the SNAPSHOT only;
         live lists keep the raw text so the user can see and remove poisoned entries
-        (dropping them silently would hide the attack).
-
-        The frozen snapshot is what enters the system prompt. We scan each
-        entry for injection/promptware patterns at snapshot-build time —
-        ANY hit replaces the entry text in the snapshot with a placeholder
-        like ``[BLOCKED: …]``, so a poisoned-on-disk memory file (supply
-        chain, compromised tool, sister-session write) cannot inject into
-        the system prompt.
-
-        The live ``memory_entries`` / ``user_entries`` lists keep the
-        original text so the user can still inspect the source files directly
-        and remove poisoned entries — silently dropping them would hide the
-        attack from the user.
-
-        Scanning is deterministic from disk bytes, so the snapshot remains
-        stable for the entire session (prefix-cache invariant holds).
-        """
+        (dropping them silently would hide the attack)."""
+        from approval.threat_patterns import scan_for_threats
         from tools.context import host_feature_enabled
         if not host_feature_enabled("builtin_memory"):
             return  # hosted: this profile's MEMORY.md/USER.md are never the agent's
-        mem_dir = get_memory_dir()
-        mem_dir.mkdir(parents=True, exist_ok=True)
 
-        self.memory_entries = self._read_file(mem_dir / "MEMORY.md")
-        self.user_entries = self._read_file(mem_dir / "USER.md")
+        def _sanitize(entry, filename):
+            # Strict scope, same as writes; empty / already-blocked entries pass through.
+            findings = scan_for_threats(entry, scope="strict") if entry and not entry.startswith("[BLOCKED:") else None
+            if not findings:
+                return entry
+            logger.warning("Memory entry from %s blocked at load time: %s", filename, ", ".join(findings))
+            return (f"[BLOCKED: {filename} entry contained threat pattern(s): {', '.join(findings)}. "
+                    f"Removed from system prompt; use memory(action=remove, target='{_store_target(filename)}') "
+                    f"to delete the original.]")
 
-        # Deduplicate entries (preserves order, keeps first occurrence)
-        self.memory_entries = list(dict.fromkeys(self.memory_entries))
-        self.user_entries = list(dict.fromkeys(self.user_entries))
-
-        # Sanitize entries for the system-prompt snapshot only.  Live state
-        # (memory_entries / user_entries) keeps the raw text so the user
-        # can see + remove poisoned entries via the memory tool.
-        # Threat-blocked warning dedup (issue #138): entries whose text we
-        # have already warned about are still replaced with the [BLOCKED:]
-        # placeholder — only the WARNING is suppressed, so a poisoned entry
-        # warns once per unique text instead of at every session start.
-        warned = self._load_blocked_warnings()
-        sanitized_memory = self._sanitize_entries_for_snapshot(
-            self.memory_entries, "MEMORY.md", warned
-        )
-        sanitized_user = self._sanitize_entries_for_snapshot(
-            self.user_entries, "USER.md", warned
-        )
-        if warned:
-            self._persist_blocked_warnings(warned)
-
-        # Capture frozen snapshot for system prompt injection
-        self._system_prompt_snapshot = {
-            "memory": self._render_block("memory", sanitized_memory),
-            "user": self._render_block("user", sanitized_user),
-        }
-        # External writers (MCP bridges, hand edits) can exceed the cap; the limit only fires on
-        # add/replace, so the oversized block would silently ride in the prompt while every later
-        # add is refused with no visible cause (#10877). Warn; never truncate a user's memories.
         for target in ("memory", "user"):
+            path = self._path_for(target)
+            from hermes_constants import mkdir_under_hermes_home
+
+            mkdir_under_hermes_home(path.parent)
+            # Deduplicate (order-preserving, first occurrence wins).
+            entries = list(dict.fromkeys(self._read_file(path)))
+            self._set_entries(target, entries)
+            # External writers (MCP bridges, hand edits) can exceed the cap; the limit only fires on
+            # add/replace, so the oversized block would silently ride in the prompt while every later
+            # add is refused with no visible cause (#10877). Warn; never truncate a user's memories.
             if (count := self._char_count(target)) > (limit := self._char_limit(target)):
                 logger.warning("%s exceeds its char limit on load: %d/%d chars. Entries stay loaded; "
                                "further additions are blocked until it is back under the limit.",
-                               self._path_for(target).name, count, limit)
+                               path.name, count, limit)
+            self._system_prompt_snapshot[target] = self._render_block(target, [_sanitize(e, path.name) for e in entries])
 
-    @staticmethod
-    def _sanitize_entries_for_snapshot(
-        entries: list[str],
-        filename: str,
-        warned: Optional[set] = None,
-    ) -> list[str]:
-        """Return ``entries`` with any threat-matching entry replaced by a placeholder.
-
-        Each entry is scanned with the shared threat-pattern library at the
-        ``"strict"`` scope (same as memory writes).  On match, the entry is
-        replaced in the returned list with ``"[BLOCKED: <filename> entry
-        contained threat pattern: <ids>. Removed from system prompt.]"`` —
-        the placeholder enters the snapshot, the original entry stays in
-        live state for the user to inspect and delete.
-
-        Empty or already-block-marker entries pass through unchanged.
-
-        Provenance and non-authorizing grounding status remain visible in the
-        frozen snapshot. The scan still runs over the raw entry before rendering.
-        Legacy files are not rewritten or silently promoted to user approval.
-        """
-        from approval.threat_patterns import scan_for_threats
-
-        warned = warned if warned is not None else set()
-        sanitized: list[str] = []
-        for entry in entries:
-            if not entry or entry.startswith("[BLOCKED:"):
-                sanitized.append(entry)
-                continue
-            findings = scan_for_threats(entry, scope="strict")
-            if findings:
-                # Warn ONCE per unique entry text (issue #138): the raw entry
-                # stays on disk by design (live state keeps it visible and
-                # removable), so without dedup the same poisoned entry would
-                # re-warn at every session start. The fingerprint changes when
-                # the entry text changes, so an edited entry that still matches
-                # re-warns — the suppression is per-text, not permanent.
-                fp = f"{filename}|{hashlib.sha256(entry.encode('utf-8')).hexdigest()}"
-                if fp not in warned:
-                    logger.warning(
-                        "Memory entry from %s blocked at load time: %s",
-                        filename,
-                        ", ".join(findings),
-                    )
-                    warned.add(fp)
-                sanitized.append(
-                    f"[BLOCKED: {filename} entry contained threat pattern(s): "
-                    f"{', '.join(findings)}. Removed from system prompt; "
-                    f"use memory(action=remove, target='{_store_target(filename)}') "
-                    f"to delete the original.]"
-                )
-            else:
-                text, source, trust, grounding = _entry_grounding(entry)
-                sanitized.append(
-                    f"[grounding={grounding}; source={source}; trust={trust}; authority=none]\n{text}"
-                )
-        return sanitized
-
-    def _load_blocked_warnings(self) -> set:
-        """Load the set of already-warned blocked-entry fingerprints.
-
-        Best-effort: any read/parse failure degrades to an empty set — the
-        only cost is one extra warning on the next load. Results are cached
-        on the instance so repeated loads in one session read the file once.
-        """
-        if self._blocked_warned is not None:
-            return self._blocked_warned
-        warned: set = set()
-        try:
-            path = get_memory_dir() / BLOCKED_WARNINGS_FILE
-            if path.exists():
-                data = json.loads(path.read_text(encoding="utf-8-sig"))
-                if isinstance(data, list):
-                    warned = {str(item) for item in data if isinstance(item, str)}
-        except (OSError, ValueError):
-            logger.debug("Could not read blocked-warning dedup file", exc_info=True)
-        self._blocked_warned = warned
-        return warned
-
-    def _persist_blocked_warnings(self, warned: set) -> None:
-        """Persist the warned-fingerprint set (bounded, best-effort)."""
-        try:
-            items = sorted(warned)
-            # Bounded: keep only the most recent BLOCKED_WARNINGS_MAX
-            # fingerprints so a long-lived profile cannot grow the sidecar
-            # without bound. Dropping an old fingerprint only ever costs one
-            # re-warning for that exact text.
-            if len(items) > BLOCKED_WARNINGS_MAX:
-                items = items[-BLOCKED_WARNINGS_MAX:]
-            get_memory_dir().mkdir(parents=True, exist_ok=True)
-            atomic_write_text(
-                get_memory_dir() / BLOCKED_WARNINGS_FILE,
-                json.dumps(items, indent=2, sort_keys=True) + "\n",
-                tmp_prefix=".mem_",
-            )
-        except (OSError, ValueError, RuntimeError):
-            logger.debug("Could not persist blocked-warning dedup file", exc_info=True)
-
-    # Max time to wait for a file lock before giving up with a clear error.
+    # Longest wait for another process to release a memory file lock.
     _LOCK_TIMEOUT_SECONDS = 10.0
 
     @staticmethod
     @contextmanager
     def _file_lock(path: Path):
-        """Acquire an exclusive file lock for read-modify-write safety.
-
-        Uses a separate .lock file so the memory file itself can still be
-        atomically replaced via os.replace().
-
-        On Unix, uses non-blocking flock with bounded retry + exponential
-        backoff so a stuck lock doesn't hang the agent indefinitely. If the
-        lock can't be acquired within _LOCK_TIMEOUT_SECONDS, raises
-        TimeoutError with a diagnostic message.
-        """
-        lock_path = path.with_suffix(path.suffix + ".lock")
+        """Exclusive lock on a separate .lock file so the memory file itself can
+        still be atomically replaced. Raises ``TimeoutError`` when another holder
+        keeps it for ``_LOCK_TIMEOUT_SECONDS``."""
         from tools import memory_tool as _mt  # fcntl/msvcrt live (and are patched) there
         fcntl, msvcrt = _mt.fcntl, _mt.msvcrt
+        lock_path = path.with_suffix(path.suffix + ".lock")
         from hermes_constants import mkdir_under_hermes_home
 
         mkdir_under_hermes_home(lock_path.parent)
@@ -693,59 +383,49 @@ class MemoryStore:
             os.close(raw_fd)
             raise
         with fd:
-            try:
+            def _flock(unlock: bool):
                 if fcntl:
-                    MemoryStore._acquire_fcntl_lock(fd)
-                else:
+                    fcntl.flock(fd, fcntl.LOCK_UN if unlock else fcntl.LOCK_EX | fcntl.LOCK_NB)
+                elif msvcrt is not None:
                     fd.seek(0)
-                    msvcrt.locking(fd.fileno(), msvcrt.LK_LOCK, 1)
+                    locking = getattr(msvcrt, "locking", None)
+                    if callable(locking):
+                        # No default: 0 is LK_UNLCK, so a missing constant must raise.
+                        mode = getattr(msvcrt, "LK_UNLCK" if unlock else "LK_NBLCK")
+                        locking(fd.fileno(), mode, 1)
+            timeout = MemoryStore._LOCK_TIMEOUT_SECONDS
+            deadline = time.monotonic() + timeout
+            wait = 0.05
+            while True:
+                try:
+                    _flock(False)
+                    break
+                except (BlockingIOError, PermissionError) as exc:  # held elsewhere
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            f"Could not lock {lock_path} within {timeout:g}s: another process "
+                            "holds it. Nothing was saved.") from exc
+                    time.sleep(min(wait, remaining))
+                    wait = min(wait * 2, 1.0)
+            try:
                 yield
             finally:
-                with suppress(OSError, IOError):
-                    if fcntl:
-                        fcntl.flock(fd, fcntl.LOCK_UN)
-                    elif msvcrt:
-                        fd.seek(0)
-                        msvcrt.locking(fd.fileno(), msvcrt.LK_UNLCK, 1)
-
-    @staticmethod
-    def _acquire_fcntl_lock(fd, timeout: Optional[float] = None) -> None:
-        """Acquire an exclusive flock with bounded retry and backoff.
-
-        Uses LOCK_EX | LOCK_NB (non-blocking) in a retry loop with
-        exponential backoff (0.05s, 0.1s, 0.2s, ...). Raises TimeoutError
-        if the lock isn't acquired within *timeout* seconds.
-        """
-        from tools import memory_tool as _mt  # tests patch fcntl here
-        fcntl = _mt.fcntl
-        timeout = timeout if timeout is not None else MemoryStore._LOCK_TIMEOUT_SECONDS
-        deadline = time.monotonic() + timeout
-        wait = 0.05
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return  # acquired
-            except OSError:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError(
-                        f"Could not acquire memory file lock within "
-                        f"{timeout:.0f}s — another process may hold it. "
-                        f"Lock file: {fd.name}"
-                    )
-                sleep_time = min(wait, remaining)
-                time.sleep(sleep_time)
-                wait = min(wait * 2, 1.0)  # cap at 1s per attempt
+                with suppress(OSError):
+                    _flock(True)
 
     @staticmethod
     def _path_for(target: str) -> Path:
-        # Module-level get_memory_dir(): it delegates to tools.memory_tool at call
-        # time, so both `tools.memory_tool_store.get_memory_dir` and the
-        # `tools.memory_tool` patch points keep working.
-        return get_memory_dir() / ("USER.md" if target == "user" else "MEMORY.md")
+        from tools import memory_tool  # get_memory_dir is monkeypatched there
+        return memory_tool.get_memory_dir() / ("USER.md" if target == "user" else "MEMORY.md")
 
     def _entries_for(self, target: str) -> list[str]:
         return self.user_entries if target == "user" else self.memory_entries
+
+    def committed_version(self, target: str) -> str:
+        """Content version of *target*'s committed entries: equal text, equal version, in any
+        process. A memory provider that consolidates can skip a scope whose version it has seen."""
+        return _entries_version(list(self._entries_for(target)))
 
     def _set_entries(self, target: str, entries: list[str]):
         setattr(self, "user_entries" if target == "user" else "memory_entries", entries)
@@ -753,43 +433,8 @@ class MemoryStore:
     def _char_count(self, target: str) -> int:
         return len(ENTRY_DELIMITER.join(self._entries_for(target)))
 
-    def _char_limit(self, target: str, limit_override: Optional[int] = None) -> int:
-        """Budget for *target*; a per-batch override only applies to the ``memory``
-        target and only when ``allow_batch_override`` is on (issue #517)."""
-        if target == "user":
-            return self.user_char_limit
-        if limit_override is None or not getattr(self, "allow_batch_override", False):
-            return self.memory_char_limit
-        return int(limit_override)
-
-    def _gate_write(self, content: str):
-        """Decide whether ``content`` may be written, reusing the threat scanner.
-
-        Returns ``(error, effective_content, guard_event)``:
-
-        * ``error`` -- a non-None error string means BLOCK the write.
-        * ``effective_content`` -- the content to store (differs from the input only when a guard
-          ``strip`` action fired).
-        * ``guard_event`` -- an optional structured dict describing a warn/strip decision for the
-          caller to log; ``None`` for the legacy path and for clean content.
-
-        DEFAULT-OFF / BACKWARD-COMPAT (issue #315): when ``self._guard`` is ``None`` (the default)
-        this collapses to the pre-#315 behaviour -- the binary ``_scan_memory_content`` block -- so
-        clean writes pass and poisoned writes are refused exactly as before, with no strip/warn and
-        no event. The guard only participates when explicitly configured on.
-        """
-        if self._guard is None:
-            # Legacy path: binary block, byte-identical to pre-#315.
-            return _scan_memory_content(content), content, None
-        # The entry's provenance is resolved by the caller into self._last_provenance; the guard
-        # routes its action off the source class. It reuses the scanner internally for detection.
-        outcome = self._guard.evaluate(content, self._last_provenance)
-        if not outcome.allowed:
-            return outcome.message, content, None
-        if outcome.action in ("warn", "strip"):
-            return None, outcome.content, outcome.to_event()
-        # allow (clean content, or an explicit allow rule): no event.
-        return None, outcome.content, None
+    def _char_limit(self, target: str) -> int:
+        return self.user_char_limit if target == "user" else self.memory_char_limit
 
     def _usage(self, target: str) -> str:
         return f"{self._char_count(target):,}/{self._char_limit(target):,}"
@@ -798,73 +443,23 @@ class MemoryStore:
         limit = self._char_limit(target)
         return f"{min(100, int((current / limit) * 100)) if limit > 0 else 0}% — {current:,}/{limit:,} chars"
 
-    def _evict_to_fit(
-        self,
-        target: str,
-        new_entry: str,
-        limit: int,
-    ) -> Optional[list[str]]:
-        """Evict OLDEST entries until ``new_entry`` fits ``limit`` (issue #1283).
-
-        Returns the list of evicted DISPLAY texts (oldest-first), or ``None``
-        when the add still doesn't fit — e.g. the single new entry alone
-        exceeds the limit, or the safety floor (``auto_evict_keep_min``) was
-        reached before it fit. The caller must treat ``None`` as "give up and
-        return the consolidation-failure response" so behaviour degrades
-        gracefully to the pre-#1283 path.
-
-        Entries are stored in insertion order (a §-delimited file is
-        append-mostly), so index 0 is the oldest — that is what we evict.
-        We never evict below ``auto_evict_keep_min`` entries. Only the
-        ``memory`` target is eligible; ``user`` profile facts are scarce and
-        high-value, so they keep the manual-consolidation path.
-        """
-        if not self.auto_evict_on_full or target != "memory":
-            return None
-
-        entries = self._entries_for(target)
-        # Working copy we mutate locally; only commit back if it fits.
-        working = list(entries)
-        evicted: list[str] = []
-
-        while True:
-            candidate = working + [new_entry]
-            if len(ENTRY_DELIMITER.join(candidate)) <= limit:
-                return evicted
-            # Can't evict further without breaching the safety floor.
-            if len(working) <= self.auto_evict_keep_min:
-                return None
-            evicted.append(parse_provenance(working.pop(0))[0])
-
-    def _failure_with_entries(self, target: str, message: str, *,
-                              current_size: Optional[int] = None,
-                              max_size: Optional[int] = None,
-                              would_be_size: Optional[int] = None,
-                              **extra) -> dict[str, Any]:
+    def _failure_with_entries(self, target: str, message: str) -> dict[str, Any]:
         """Over-budget consolidation failure carrying the live entries so the model can consolidate."""
-        payload = {
-            "current_entries": self._entries_for(target),
-            "usage": self._usage(target),
-            "current_size": current_size if current_size is not None else self._char_count(target),
-            "max_size": max_size if max_size is not None else self._char_limit(target),
-        }
-        if would_be_size is not None:
-            payload["would_be_size"] = would_be_size
-        payload.update(extra)
         return self._consolidation_failure(
-            _error(message, "over_budget", **payload))
+            _error(message, "over_budget", current_entries=self._entries_for(target), usage=self._usage(target)))
 
     def _add_overflow(self, target: str, content: str, limit: int) -> dict[str, Any]:
         """A lone add over budget, legacy or one-item batch: the model has not consolidated yet,
         so the live entries come back (its prompt snapshot may predate other sessions' writes)."""
-        new_total = len(ENTRY_DELIMITER.join(self._entries_for(target) + [content]))
-        over = new_total - limit
+        entries = self._entries_for(target)
+        over = len(ENTRY_DELIMITER.join(entries + [content])) - limit
+        if message := _oversized_entry_message(target, entries, entries + [content], limit):
+            return self._consolidation_failure(_error(message, "over_budget", usage=self._usage(target)))
         return self._failure_with_entries(target, (
             f"Memory at {self._char_count(target):,}/{limit:,} chars; adding this entry ({len(content)} chars) "
             f"would exceed the limit by {over:,} chars. Retry as ONE 'operations' batch that "
             f"removes or shortens (patch) stale entries from current_entries below to free at least "
-            f"{over:,} chars AND adds this entry — the limit is checked only on the batch result."),
-            would_be_size=new_total, max_size=limit)
+            f"{over:,} chars AND adds this entry — the limit is checked only on the batch result."))
 
     def _batch_failure(self, target: str, message: str, failure_class: str,
                        closest_entries: Optional[list[str]] = None) -> dict[str, Any]:
@@ -877,8 +472,7 @@ class MemoryStore:
                    usage=self._usage(target),
                    **({"closest_entries": closest_entries} if closest_entries else {})))
 
-    def _mutate(self, target: str, mutate, *, skip_drift: bool = False,
-                limit_override: Optional[int] = None) -> dict[str, Any]:
+    def _mutate(self, target: str, mutate, *, skip_drift: bool = False, dropped: tuple | list = ()) -> dict[str, Any]:
         """Lock, re-read from disk, run ``mutate(entries, limit)`` -> ``(new_entries, message)``
         or an error dict, then persist and return the success response. The reload aborts
         on an existing-but-unreadable file (even append-only ``add`` rewrites the whole
@@ -888,7 +482,9 @@ class MemoryStore:
         third value, a dict merged into the success payload (``_error``'s ``**extra``
         convention) — e.g. the full text a replace overwrote (#117952). ANY dict the closure
         returns is passed through verbatim and nothing is persisted: error dicts, or the
-        success payload of a read-only closure (``resolve_entry``, ``resolve_batch_entries``)."""
+        success payload of a read-only closure (``resolve_entry``, ``resolve_batch_entries``).
+        *dropped* is filled by the closure with entries a remove named in FULL: once every oversized
+        entry is among them, the same write may add text."""
         from tools.context import host_feature_enabled
         if not host_feature_enabled("builtin_memory"):
             return {"success": False, "error": "Memory is not available to a hosted agent."}
@@ -901,83 +497,67 @@ class MemoryStore:
             before = list(dict.fromkeys(self._parse_entries(raw)))
             self._set_entries(target, before)
             FAILURE_CLASS.set("other")  # read below: only this closure's refusal counts
-            effective_limit = self._char_limit(target, limit_override)
-            result = mutate(self._entries_for(target), effective_limit)
+            limit = self._char_limit(target)
+            result = mutate(self._entries_for(target), limit)
+            blocked = oversized and not {e for e in before if len(e) > limit} <= set(dropped)
             if isinstance(result, dict):
                 # Over budget beside an oversized entry: that entry is the obstacle, so report
                 # the drift (with its snapshot) rather than a budget the model cannot meet.
-                if oversized and result.get("success") is False and FAILURE_CLASS.get() == "over_budget":
+                if blocked and result.get("success") is False and FAILURE_CLASS.get() == "over_budget":
                     return _drift_error(path, self._drift_backup(target, raw))
                 return result
+            if error := _separator_error(result[0]):
+                return error
             extra_fields = dict(result[2]) if len(result) > 2 else {}
             # An oversized entry is either free text appended without a delimiter or an entry written before the limit was lowered. Pruning is the way
             # back under a lowered limit, so a write that only deletes entries proceeds; one that
             # drops an oversized entry keeps the snapshot first, as it may hold appended text.
+            bak = None
             if oversized:
-                if not set(result[0]) <= set(before):
+                if blocked and not set(result[0]) <= set(before):
                     return _drift_error(path, self._drift_backup(target, raw))
-                limit = self._char_limit(target)
                 if any(len(e) > limit for e in before if e not in result[0]):
                     bak = self._drift_backup(target, raw)
                     if bak.endswith(_BACKUP_FAILED):  # no copy, no delete of possibly glued text
                         return _drift_error(path, bak)
                     extra_fields["drift_backup"] = bak
-            self._set_entries(target, result[0])
             from hermes_constants import mkdir_under_hermes_home
 
             mkdir_under_hermes_home(path.parent)
-            self._write_file(path, result[0])
-            return self._success_response(target, result[1], limit=effective_limit, **extra_fields)
 
-    def add(self, target: str, content: str,
-            source_class: str = DEFAULT_SOURCE_CLASS,
-            trust_tier: str = DEFAULT_TRUST_TIER) -> dict[str, Any]:
-        """Append a new entry. Returns error if it would exceed the char limit.
+            def unchanged():  # outside programs take no lock: look once more before dropping text
+                if self._read_raw_checked(path) != (raw, True):
+                    raise _ChangedOnDisk
 
-        ``source_class`` / ``trust_tier`` tag the entry's provenance (#316); both
-        defaults store the entry verbatim so the on-disk format stays compatible.
-        """
-        content = content.strip()
+            try:
+                self._write_file(path, result[0], **({"before_replace": unchanged} if bak else {}))
+            except _ChangedOnDisk:
+                return _error(f"Refusing to write {path.name}: another program changed it, or it could not be read "
+                              "again, while this edit was being saved. The edit was not applied. Re-read the entry, "
+                              "then retry.", "drift", drift_backup=bak)
+            self._set_entries(target, result[0])
+            _LAST_COMMITTED_SCOPE_VERSION.set(_entries_version(result[0]))
+            return self._success_response(target, result[1], **extra_fields)
+
+    def add(self, target: str, content: str) -> dict[str, Any]:
+        """Append a new entry. Returns error if it would exceed the char limit."""
+        content = _disk_text(content.strip())
         if not content:
             return _error("Content cannot be empty.", "missing_content")
-        prov_error = _validate_provenance(source_class, trust_tier)
-        if prov_error:
-            return _error(prov_error, "invalid_provenance")
-        # Scan the user-visible content (not the provenance trailer) before accepting. Guard-off
-        # (default) is the pre-#315 binary block; a configured guard may warn (store as-is) or strip
-        # (store the excised content).
-        if self._guard is not None:
-            self._last_provenance = _make_provenance(source_class, trust_tier)
-        scan_error, content, guard_event = self._gate_write(content)
-        if scan_error:
+        if scan_error := _scan_memory_content(content):
             return _error(scan_error, "scan_blocked")
-        if guard_event is not None:
-            _log_guard_event("add", target, guard_event)
-        stored = encode_provenance(content, source_class, trust_tier)
 
         def _add(entries, limit):
-            if stored in entries:
-                return self._success_response(target, "Entry already exists (no duplicate added).")
-            candidate = entries + [stored]
-            new_total = len(ENTRY_DELIMITER.join(candidate))
-            if new_total > limit:
-                evicted = self._evict_to_fit(target, stored, limit)
-                if evicted is not None:
-                    working = list(entries)
-                    for _ in evicted:
-                        working.pop(0)
-                    working.append(stored)
-                    extra = {"evicted": evicted, "evicted_entries": evicted} if evicted else {}
-                    return working, "Entry added.", extra
+            if content in entries:
+                return self._success_response(target, "Entry already exists (no duplicate added).", unchanged=True)
+            if len(ENTRY_DELIMITER.join(entries + [content])) > limit:
                 return self._add_overflow(target, content, limit)
-            return candidate, "Entry added."
+            return entries + [content], "Entry added."
         # Append-only: skip the drift guard (appending never clobbers foreign
         # content) but still refuse a failed read — add rewrites the WHOLE file.
         return self._mutate(target, _add, skip_drift=True)
 
     def replace(self, target: str, old_text: str, new_content: str,
-                source_class: str = DEFAULT_SOURCE_CLASS,
-                trust_tier: str = DEFAULT_TRUST_TIER,
                 matched_entry: Optional[str] = None) -> dict[str, Any]:
         """Find the entry containing old_text (whole-entry exact match first) and
         replace the WHOLE entry with new_content — old_text only locates the entry;
@@ -987,21 +567,9 @@ class MemoryStore:
             return _error("old_text cannot be empty.", "missing_old_text")
         if not new_content:
             return _error("new_content cannot be empty. Use 'remove' to delete entries.", "missing_content")
-        prov_error = _validate_provenance(source_class, trust_tier)
-        if prov_error:
-            return _error(prov_error, "invalid_provenance")
-        # Scan replacement content for injection/exfiltration. Guard-off (default) = pre-#315 binary
-        # block; guard-on may warn or strip.
-        if self._guard is not None:
-            self._last_provenance = _make_provenance(source_class, trust_tier)
-        scan_error, new_content, guard_event = self._gate_write(new_content)
-        if scan_error:
+        if scan_error := _scan_memory_content(new_content):
             return _error(scan_error, "scan_blocked")
-        if guard_event is not None:
-            _log_guard_event("replace", target, guard_event)
-        return self._edit(target, old_text.strip(),
-                          encode_provenance(new_content, source_class, trust_tier),
-                          matched_entry)
+        return self._edit(target, old_text.strip(), new_content, matched_entry)
 
     def patch(self, target: str, old_text: str, new_text: str,
               matched_entry: Optional[str] = None) -> dict[str, Any]:
@@ -1024,197 +592,26 @@ class MemoryStore:
             if isinstance(idx, dict):
                 return idx
             before = entries[idx]
-            after, message, failure_class = _patch_entry(before, old_text, new_text)
+            after, message, failure_class = _patch_entry(before, old_text, new_text, singleton=True)
             if after is None:
                 return _error(message, failure_class)
             patched = entries[:idx] + [after] + entries[idx + 1:]
+            patched = _final_entries(patched)
             new_total = len(ENTRY_DELIMITER.join(patched))
             if new_total > limit:
-                return self._failure_with_entries(target, (
+                return self._failure_with_entries(target, _oversized_entry_message(target, entries, patched, limit) or (
                     f"Patch would put memory at {new_total:,}/{limit:,} chars. Shorten the new "
                     f"text, or 'remove' other stale or less important entries to make room "
-                    f"(see current_entries below), then retry — all in this turn."),
-                    would_be_size=new_total, max_size=limit)
+                    f"(see current_entries below), then retry — all in this turn."))
             return patched, "Entry patched.", {
                 "patched_entry_before": before, "patched_entry_after": after}
         return self._mutate(target, _apply)
 
     def remove(self, target: str, old_text: str, matched_entry: Optional[str] = None) -> dict[str, Any]:
         """Remove the entry containing old_text substring."""
-        if not (old_text or "").strip():
+        if not old_text.strip():
             return _error("old_text cannot be empty.", "missing_old_text")
         return self._edit(target, old_text.strip(), None, matched_entry)
-
-    def compact(
-        self,
-        target: str,
-        target_size: int | None = None,
-        prefer: str = "longest",
-    ) -> dict[str, Any]:
-        """Shorten entries until the store fits ``target_size`` or no more can be trimmed.
-
-        This is the explicit compact/shorten helper requested in #516. It is a
-        destructive operation in the sense that entry text is shortened, but it
-        preserves the *semantic ordering* of entries and never drops an entry
-        entirely. The agent can call it before a write that would otherwise fail.
-
-        * ``target_size`` — goal in characters. Defaults to ``_char_limit`` so
-          the result is guaranteed to fit.
-        * ``prefer`` — which entries to trim first. ``longest`` (default) trims
-          the longest entries first because they yield the biggest reductions.
-          ``oldest`` trims the earliest entries first; in a §-delimited file
-          that is insertion order, so it matches "oldest first".
-        """
-        if target not in {"memory", "user"}:
-            return {
-                "success": False,
-                "error": f"Invalid target '{target}'. Use 'memory' or 'user'.",
-            }
-        if prefer not in {"longest", "oldest"}:
-            return {"success": False, "error": "prefer must be 'longest' or 'oldest'."}
-
-        limit = self._char_limit(target)
-        goal = min(target_size if target_size is not None else limit, limit)
-
-        def _compact(entries, lim):
-            start_total = len(ENTRY_DELIMITER.join(entries)) if entries else 0
-            if start_total <= goal:
-                return entries, f"Memory already fits ({start_total:,} chars ≤ {goal:,}). No compaction needed.", {
-                    "bytes_saved": 0, "entries_changed": 0, "target_size": goal, "current_size": start_total
-                }
-
-            parsed = [parse_provenance(e) for e in entries]
-            if prefer == "longest":
-                order = sorted(
-                    range(len(entries)), key=lambda i: len(parsed[i][0]), reverse=True
-                )
-            else:
-                order = list(range(len(entries)))
-
-            working_text = [text for text, _, _ in parsed]
-            working_src = [src for _, src, _ in parsed]
-            working_tier = [tier for _, _, tier in parsed]
-
-            overage = start_total - goal
-            changed_indices: set = set()
-            for idx in order:
-                if overage <= 0:
-                    break
-                text = working_text[idx]
-                if not text:
-                    continue
-                min_keep = 1
-                room_to_trim = len(text) - min_keep
-                if room_to_trim <= 0:
-                    continue
-                trim = min(room_to_trim, overage + 1)
-                trimmed = self._shorten_text(text, trim)
-                if trimmed != text:
-                    working_text[idx] = trimmed
-                    changed_indices.add(idx)
-                    overage -= len(text) - len(trimmed)
-
-            new_entries = [
-                encode_provenance(working_text[i], working_src[i], working_tier[i])
-                for i in range(len(entries))
-            ]
-            new_total = len(ENTRY_DELIMITER.join(new_entries)) if new_entries else 0
-            bytes_saved = start_total - new_total
-            return new_entries, f"Compacted {len(changed_indices)} entr(y/ies).", {
-                "bytes_saved": bytes_saved,
-                "entries_changed": len(changed_indices),
-                "target_size": goal,
-                "current_size": new_total,
-            }
-
-        return self._mutate(target, _compact)
-
-    @staticmethod
-    def _shorten_text(text: str, trim_chars: int) -> str:
-        """Remove up to ``trim_chars`` from the end of ``text`` at word/sentence boundaries."""
-        target_len = max(1, len(text) - trim_chars)
-        if target_len >= len(text):
-            return text
-
-        for i in range(target_len, len(text)):
-            if text[i] in ".!?":
-                candidate = text[: i + 1].rstrip()
-                if (
-                    len(candidate) <= len(text) - trim_chars
-                    or len(candidate) <= target_len
-                ):
-                    return candidate
-        for i in range(target_len, len(text)):
-            if text[i] in ",;:":
-                candidate = text[:i].rstrip()
-                if candidate and (
-                    len(candidate) <= len(text) - trim_chars
-                    or len(candidate) <= target_len
-                ):
-                    return candidate
-        for i in range(target_len, -1, -1):
-            if text[i].isspace():
-                candidate = text[:i].rstrip()
-                if candidate:
-                    return candidate
-        return text[: max(1, target_len)].rstrip()
-
-    def search(
-        self,
-        target: str,
-        source_filter: Optional[object] = None,
-        min_trust: Optional[str] = None,
-        include_superseded: bool = False,
-    ) -> list[dict[str, Any]]:
-        """Return live entries as provenance-resolved rows, optionally filtered."""
-        if isinstance(source_filter, str):
-            allowed = {source_filter}
-        elif source_filter is None:
-            allowed = None
-        else:
-            allowed = set(source_filter)
-
-        min_rank = _trust_rank(min_trust) if min_trust is not None else None
-
-        rows: list[dict[str, Any]] = []
-        for entry in self._entries_for(target):
-            entry_display, sup_ts = parse_supersession(entry)
-            if sup_ts is not None and not include_superseded:
-                continue
-            text, src, tier = parse_provenance(entry_display)
-            if allowed is not None and src not in allowed:
-                continue
-            if min_rank is not None and _trust_rank(tier) < min_rank:
-                continue
-            row = {"text": text, "source_class": src, "trust_tier": tier,
-                   "grounding": _entry_grounding(entry)[3], "authorizes_actions": False}
-            if sup_ts is not None:
-                row["superseded_at"] = sup_ts
-            rows.append(row)
-        return rows
-
-    def supersede(self, target: str, old_text: str) -> dict[str, Any]:
-        """Mark the entry containing *old_text* as superseded (#2437)."""
-        old_text = (old_text or "").strip()
-        if not old_text:
-            return _error("old_text cannot be empty.", "missing_old_text")
-
-        def _apply(entries, limit):
-            result = supersede_entry(entries, old_text)
-            if not result.get("success"):
-                return self._consolidation_failure({
-                    "success": False,
-                    "error": result.get("error", "supersede failed."),
-                    "current_entries": entries,
-                })
-            msg = (
-                "Entry already superseded (no change)."
-                if result.get("already_superseded")
-                else "Entry superseded; hidden from default recall."
-            )
-            return entries, msg
-
-        return self._mutate(target, _apply)
 
     def _locate(self, entries: list[str], old_text: str, verb: str, matched_entry: Optional[str] = None):
         """Index of the entry *old_text* selects, or the error dict the edit returns. A write
@@ -1233,43 +630,33 @@ class MemoryStore:
             return self._consolidation_failure(_no_match_error(entries, old_text, verb, current_entries=entries))
         return idx
 
-    def resolve_entry(self, target: str, old_text: str, verb: str) -> dict[str, Any]:
-        """``{"success": True, "matched_entry": <full entry>}`` for the entry *old_text* selects
-        now, read under the lock, or the error the direct edit would return."""
-        def _resolve(entries, limit):
-            idx = self._locate(entries, old_text.strip(), verb)
-            return idx if isinstance(idx, dict) else {"success": True, "matched_entry": entries[idx]}
-        return self._mutate(target, _resolve, skip_drift=True)
+    def resolve_entry(self, target: str, old_text: str, verb: str, *, content: Optional[str] = None) -> dict[str, Any]:
+        """Pin a single selection and check entry boundaries, not the eventual budget.
 
-
-    def _evict_replacement_to_fit(
-        self,
-        target: str,
-        entries: list[str],
-        new_text: str,
-        limit: int,
-    ) -> Optional[tuple[list[str], list[str]]]:
-        """Evict OLDEST entries (never *new_text*) until the list fits *limit*.
-
-        The replace-path twin of ``_evict_to_fit`` (#129): consolidation writes at
-        cap used to hard-reject. Returns ``(evicted_display_texts, surviving)`` or
-        ``None`` when it still doesn't fit or the safety floor was reached.
+        An earlier queued removal can free space before this write is approved.
         """
-        if not self.auto_evict_on_full or target != "memory":
-            return None
+        if verb in ("add", "replace") and content and (error := _scan_memory_content(content)):
+            return _error(error, "scan_blocked")
 
-        working = list(entries)
-        evicted: list[str] = []
-
-        while True:
-            if len(ENTRY_DELIMITER.join(working)) <= limit:
-                return evicted, working
-            if len(working) <= self.auto_evict_keep_min:
-                return None
-            victim = next((i for i, e in enumerate(working) if e != new_text), None)
-            if victim is None:
-                return None
-            evicted.append(parse_provenance(working.pop(victim))[0])
+        def _resolve(entries, limit):
+            matched = None
+            if verb != "add":
+                selector = old_text if verb == "patch" else old_text.strip()
+                idx = self._locate(entries, selector, verb)
+                if isinstance(idx, dict):
+                    return idx
+                matched = entries[idx]
+            if content is not None and verb != "remove":
+                working = list(entries)
+                message, _, failure, _ = self._apply_batch_op(
+                    working, verb, content if verb == "patch" else content.strip(), old_text, "Memory",
+                    matched, singleton=True)
+                if message:
+                    return _error(message, failure)
+                if error := _separator_error(_final_entries(working)):
+                    return error
+            return {"success": True, "matched_entry": matched}
+        return self._mutate(target, _resolve, skip_drift=True)
 
     def _edit(self, target: str, old_text: str, new_content: Optional[str],
               matched_entry: Optional[str] = None) -> dict[str, Any]:
@@ -1281,34 +668,20 @@ class MemoryStore:
             replaced = entries[:idx] + ([] if new_content is None else [new_content]) + entries[idx + 1:]
             if new_content is None:
                 return replaced, "Entry removed.", {"removed_entry": entries[idx]}
+            replaced = _final_entries(replaced)
             new_total = len(ENTRY_DELIMITER.join(replaced))
             if new_total > limit:
-                # Issue #129 replace-overflow auto-eviction
-                outcome = self._evict_replacement_to_fit(
-                    target, replaced, new_content, limit
-                )
-                if outcome is not None:
-                    evicted, surviving = outcome
-                    logger.info(
-                        "memory replace overflow: evicted %d old entr%s to fit",
-                        len(evicted),
-                        "y" if len(evicted) == 1 else "ies",
-                    )
-                    return surviving, (
-                        f"Entry replaced (evicted {len(evicted)} oldest "
-                        f"entr{'y' if len(evicted) == 1 else 'ies'} to make room)."
-                    ), {"replaced_entry": entries[idx]}
-                return self._failure_with_entries(target, (
+                return self._failure_with_entries(target, _oversized_entry_message(target, entries, replaced, limit) or (
                     f"Replacement {_over_limit(new_total, limit)}. Shorten the new content, or retry as ONE "
                     f"'operations' batch with this replace plus removes/shortenings of other stale entries "
-                    f"(see current_entries below) — the limit is checked only on the batch result."),
-                    would_be_size=new_total, max_size=limit)
+                    f"(see current_entries below) — the limit is checked only on the batch result."))
             return replaced, "Entry replaced.", {"replaced_entry": entries[idx]}
         return self._mutate(target, _apply)
 
     @staticmethod
     def _apply_batch_op(working: list[str], act: str, content: str, old_text: str, pos: str,
-                        matched_entry: Optional[str] = None) -> tuple[Optional[str], Any, str, Optional[str]]:
+                        matched_entry: Optional[str] = None, *,
+                        singleton: bool) -> tuple[Optional[str], Any, str, Optional[str]]:
         """Apply one batch op to *working*; return ``(error message, previous content, failure class,
         patched entry)`` — on a zero-match error the second value is that op's ``closest_entries``
         instead, and the fourth is the entry a patch produced (None for every other op).
@@ -1348,19 +721,18 @@ class MemoryStore:
         if act != "patch":
             working[idx:idx + 1] = [content] if act == "replace" else []
             return None, previous_content, "none", None
-        patched, message, failure_class = _patch_entry(previous_content, old_text, content)
+        patched, message, failure_class = _patch_entry(previous_content, old_text, content, singleton=singleton)
         if patched is None:
             return f"{pos}: {message}", None, failure_class, None
         working[idx:idx + 1] = [patched]
         return None, previous_content, "none", patched
 
-    def apply_batch(self, target: str, operations: list[dict[str, Any]],
-                    memory_char_limit: Optional[int] = None) -> dict[str, Any]:
+    def apply_batch(self, target: str, operations: list[dict[str, Any]]) -> dict[str, Any]:
         """Apply add/replace/remove ops atomically against the FINAL budget, so one call
         can free space and add entries. All-or-nothing: any malformed / unmatched op or
         an over-limit result writes NOTHING and returns the first failure. Aborts do not
         echo ``current_entries`` — the store is unchanged and the model already has it."""
-        return self._batch(target, operations, commit=True, memory_char_limit=memory_char_limit)
+        return self._batch(target, operations, commit=True)
 
     def resolve_batch_entries(self, target: str, operations: list[dict[str, Any]]) -> dict[str, Any]:
         """Dry-run ``apply_batch`` under the lock without persisting: the same content scan,
@@ -1369,8 +741,7 @@ class MemoryStore:
         entry its replace/remove selects now (None for add), in batch order."""
         return self._batch(target, operations, commit=False)
 
-    def _batch(self, target: str, operations: list[dict[str, Any]], *, commit: bool,
-               memory_char_limit: Optional[int] = None) -> dict[str, Any]:
+    def _batch(self, target: str, operations: list[dict[str, Any]], *, commit: bool) -> dict[str, Any]:
         from tools.memory_tool import _memory_target_error
         if target_error := _memory_target_error(self, target, operations):
             return target_error
@@ -1383,21 +754,32 @@ class MemoryStore:
             if scan_error:
                 return _error(f"Operation {i + 1}: {scan_error}", "scan_blocked")
 
+        dropped: list[str] = []
+
         def _apply(entries, limit):
             working = list(entries)  # only committed if the whole batch validates
             matched = []  # per op, the entry a replace/patch/remove selected (None for add)
             produced = {}  # 1-based op index -> the entry a patch produced
+            unchanged = []  # 1-based indices of adds whose entry was already present
             for i, op in enumerate(ops):
-                act = op.get("action")
+                act = str(op.get("action") or "")
                 content, old_text = op.get("content") or op.get("new_text") or "", op.get("old_text") or ""
                 if act != "patch":  # whole-entry actions; a patch span keeps its whitespace
                     content, old_text = content.strip(), old_text.strip()
+                    # Only a singleton has no later selector that needs the literal spelling.
+                    if len(ops) == 1:
+                        content = _disk_text(content)
+                if act == "add" and content and content in working:
+                    unchanged.append(i + 1)
                 msg, previous_content, failure_class, after = self._apply_batch_op(
                     working, act, content, old_text, f"Operation {i + 1} ({act or 'unknown'})",
-                    op.get("matched_entry"))
+                    op.get("matched_entry"), singleton=len(ops) == 1)
                 if msg:  # a failed op's second value is its closest_entries (or None)
                     return self._batch_failure(target, msg, failure_class, closest_entries=previous_content)
                 matched.append(previous_content)
+                # A short old_text may match an entry that outside text was glued onto since the caller read it.
+                if act == "remove" and previous_content in (old_text, op.get("matched_entry")):
+                    dropped.append(previous_content)
                 if after is not None:
                     produced[i + 1] = after
             if entries and not working and not (len(ops) == 1 and ops[0].get("action") == "remove"):
@@ -1412,6 +794,8 @@ class MemoryStore:
                     f"previously non-empty store. Keep at least one entry — merge overlapping "
                     f"entries into a shorter one instead of removing the last one. To delete the "
                     f"final entry deliberately, remove it alone in a one-item batch."), "would_empty")
+            # Match reload order only after every op has seen the full working list.
+            working = _final_entries(working)
             new_total = len(ENTRY_DELIMITER.join(working))  # budget check against the FINAL state only
             # A remove-only batch or a lone duplicate add never grows the store, so like the
             # legacy remove/add it is not refused for excess left by a lowered cap.
@@ -1419,16 +803,13 @@ class MemoryStore:
                          or (len(ops) == 1 and working == entries))
             if grows and new_total > limit:
                 if len(ops) == 1 and ops[0].get("action") == "add":  # the advertised single add
-                    return self._add_overflow(target, (ops[0].get("content") or ops[0].get("new_text") or "").strip(), limit)
-                return self._batch_failure(target, (
+                    return self._add_overflow(target, content, limit)
+                return self._batch_failure(target, _oversized_entry_message(target, entries, working, limit) or (
                     f"Applying all {len(operations)} operations {_over_limit(new_total, limit)} more. Add "
                     f"removes or shortening patches of other stale entries to the same batch, then retry."),
-                    "over_budget",
-                    current_size=self._char_count(target),
-                    max_size=limit,
-                    would_be_size=new_total)
+                    "over_budget")
             if not commit:
-                return {"success": True, "matched_entries": matched}
+                return _separator_error(working) or {"success": True, "matched_entries": matched}
             # op index -> full entry text its replace/remove selected (#117952), 1-based to
             # match the "Operation N" error numbering the model sees for failed ops.
             replaced, removed, patched = {}, {}, {}
@@ -1437,38 +818,23 @@ class MemoryStore:
                     result_map = {"replace": replaced, "patch": patched, "remove": removed}.get(op.get("action"))
                     if result_map is not None:
                         result_map[i] = previous_content
-            replaced_fields = {"replaced_entries": replaced} if replaced else {}
+            replaced_fields: dict[str, Any] = {"replaced_entries": replaced} if replaced else {}
+            if unchanged:
+                replaced_fields["unchanged_operations"] = unchanged
             if patched:
                 replaced_fields["patched_entries"] = patched
                 replaced_fields["patched_entries_after"] = produced
             if removed:
                 replaced_fields["removed_entries"] = removed
             return working, f"Applied {len(operations)} operation(s).", replaced_fields
-        return self._mutate(target, _apply, skip_drift=not commit, limit_override=memory_char_limit)
+        return self._mutate(target, _apply, skip_drift=not commit, dropped=dropped)
 
     def format_for_system_prompt(self, target: str) -> Optional[str]:
-        """
-        Return the frozen snapshot for system prompt injection.
+        """Frozen load-time snapshot (NOT live state — mid-session writes don't touch
+        it, preserving the prefix cache); None if empty."""
+        return self._system_prompt_snapshot.get(target, "") or None
 
-        This returns the state captured at load_from_disk() time, NOT the live
-        state. Mid-session writes do not affect this. This keeps the system
-        prompt stable across all turns, preserving the prefix cache.
-
-        Returns None if the snapshot is empty (no entries at load time).
-        """
-        block = self._system_prompt_snapshot.get(target, "")
-        return block if block else None
-
-    # -- Internal helpers --
-
-    @staticmethod
-    def _previews(entries: list[str], width: int = 80) -> list[str]:
-        """Truncated one-line previews of entries for error feedback."""
-        return [e[:width] + ("..." if len(e) > width else "") for e in entries]
-
-    def _success_response(
-        self, target: str, message: str | None = None, limit: Optional[int] = None, **extra
-    ) -> dict[str, Any]:
+    def _success_response(self, target: str, message: str | None = None, **extra) -> dict[str, Any]:
         """TERMINAL and WITHOUT the entries list: echoing entries invites the model to
         "find more to fix" and re-issue the same ops. A successful write resets the
         per-turn failure budget. ``**extra`` mirrors ``_error``'s convention — e.g. the
@@ -1477,56 +843,19 @@ class MemoryStore:
         # A successful write means the consolidation loop made progress, so the per-turn failure budget
         # resets (the cap counts consecutive failures, not lifetime ones within a turn) (#42405).
         self._consolidation_failures = 0
-        entries = self._entries_for(target)
-        current = self._char_count(target)
-        effective_limit = limit if limit is not None else self._char_limit(target)
-        pct = (
-            min(100, int((current / effective_limit) * 100))
-            if effective_limit > 0
-            else 0
-        )
-
-        # The success response is intentionally TERMINAL: it confirms the write
-        # landed and tells the model to stop. We do NOT echo the full entries
-        # list here -- dumping it invites the model to "find more to fix" and
-        # re-issue the same operations (observed thrash: the correct batch on
-        # call 1, then 5 redundant repeats). Entries are only shown on the
-        # error/over-budget paths, where the model genuinely needs them to
-        # decide what to consolidate.
-        resp = {
-            "success": True,
-            "done": True,
-            "target": target,
-            "usage": f"{pct}% — {current:,}/{effective_limit:,} chars",
-            "entry_count": len(entries),
-        }
-        if message:
-            resp["message"] = message
-        if extra:
-            resp.update(extra)
-        resp["note"] = "Write saved. This update is complete — do not repeat it."
-        return resp
+        return {"success": True, "done": True, "target": target,
+                "usage": self._usage_pct(target, self._char_count(target)),
+                "entry_count": len(self._entries_for(target)), **({"message": message} if message else {}),
+                **extra,
+                "note": "Write saved. This update is complete — do not repeat it."}
 
     def _render_block(self, target: str, entries: list[str]) -> str:
         """System prompt block: header + usage indicator + entries ("" when empty)."""
         if not entries:
             return ""
-
-        limit = self._char_limit(target)
-        content = ENTRY_DELIMITER.join(entries)
-        # Annotation overhead is prompt context, not persisted memory budget.
-        current = self._char_count(target)
-        pct = min(100, int((current / limit) * 100)) if limit > 0 else 0
-
-        if target == "user":
-            header = (
-                f"{MEMORY_BLOCK_HEADERS['user']} [{pct}% — {current:,}/{limit:,} chars]"
-            )
-        else:
-            header = f"{MEMORY_BLOCK_HEADERS['memory']} [{pct}% — {current:,}/{limit:,} chars]"
-
-        separator = "═" * 46
-        return f"{separator}\n{header}\n{separator}\n{content}"
+        content, sep = ENTRY_DELIMITER.join(entries), "═" * 46
+        title = MEMORY_BLOCK_HEADERS["user" if target == "user" else "memory"]
+        return f"{sep}\n{title} [{self._usage_pct(target, len(content))}]\n{sep}\n{content}"
 
     @staticmethod
     def _read_raw_checked(path: Path) -> tuple[str, bool]:
@@ -1536,14 +865,12 @@ class MemoryStore:
         if not path.exists():
             return "", True
         try:
-            # utf-8-sig strips a leading UTF-8 BOM (Notepad-edited memory
-            # files on Windows) and is byte-identical to utf-8 otherwise.
-            # Plain utf-8 kept U+FEFF glued to the first entry, corrupting
-            # matching/dedup for that entry forever (#10878 / PR #10888).
-            # Decode errors stay STRICT on purpose: errors="replace" would
-            # hand read-modify-write callers a lossy view that a subsequent
-            # save persists over the real bytes — the wipe class documented
-            # above. Undecodable bytes must surface as read_ok=False.
+            # utf-8-sig strips a leading UTF-8 BOM (Notepad-edited memory files on Windows) and is
+            # byte-identical to utf-8 otherwise. Plain utf-8 kept U+FEFF glued to the first entry,
+            # corrupting matching/dedup for that entry forever (#10878 / PR #10888). Decode errors stay
+            # STRICT on purpose: errors="replace" would hand read-modify-write callers a lossy view that a
+            # subsequent save persists over the real bytes — the wipe class documented above. Undecodable
+            # bytes must surface as read_ok=False.
             return path.read_text(encoding="utf-8-sig"), True
         except (OSError, UnicodeDecodeError):
             return "", False
@@ -1560,12 +887,12 @@ class MemoryStore:
         return MemoryStore._parse_entries(MemoryStore._read_raw_checked(path)[0])
 
     @staticmethod
-    def _write_file(path: Path, entries: list[str]):
+    def _write_file(path: Path, entries: list[str], before_replace=None):
         """Atomic temp-file + rename: readers never see a truncated file. Callers
         hold ``_file_lock`` (via ``_mutate``): a bare write from an earlier snapshot
         drops concurrent entries (#119668)."""
         try:
-            atomic_write_text(path, ENTRY_DELIMITER.join(entries), tmp_prefix=".mem_")
+            atomic_write_text(path, ENTRY_DELIMITER.join(entries), tmp_prefix=".mem_", before_replace=before_replace)
         except OSError as e:
             raise RuntimeError(f"Failed to write memory file {path}: {e}")
 
@@ -1584,13 +911,14 @@ class MemoryStore:
         each other, since a later delete's snapshot no longer holds what an earlier one removed."""
         path = self._path_for(target)
         stem = path.suffix + f".bak.{int(time.time())}"
-        for n in itertools.count():
+        n = 0
+        while True:
             bak_path = path.with_suffix(stem + (f".{n}" if n else ""))
             try:
                 with open(bak_path, "x", encoding="utf-8") as fh:
                     fh.write(raw)
                 return str(bak_path)
             except FileExistsError:
-                continue
+                n += 1
             except OSError:
                 return str(bak_path) + _BACKUP_FAILED

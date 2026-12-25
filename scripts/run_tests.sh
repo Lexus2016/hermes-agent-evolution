@@ -33,11 +33,6 @@
 
 set -euo pipefail
 
-# macOS defaults to a tiny 256 file-descriptor limit. With parallel workers
-# spawning pytest subprocesses, tmpdir cleanup and socket/pipe allocations
-# exhaust descriptors (OSError: [Errno 24] Too many open files).
-ulimit -n 10240 2>/dev/null || true
-
 # ── Locate repo root ────────────────────────────────────────────────────────
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -329,9 +324,6 @@ _pf86="$(awk 'BEGIN { for (name in ENVIRON) if (tolower(name) == "programfiles(x
 #     tests/e2e/core/terminal instead of a skip (set by the e2e CI job).
 #   * CI / GITHUB_ACTIONS tell suites they run on a disposable runner (e.g.
 #     tests/e2e/core/upgrade runs the real updater unsandboxed only there).
-#   * UV_PYTHON_INSTALL_DIR / UV_CACHE_DIR are the interpreter and wheel cache
-#     the workflow just warmed. env -i would hide them, and the N-1 venv
-#     sync would miss the managed CPython the job already installed.
 #   * HERMES_E2E_WINDOWS_INSTALL opts tests/e2e/core/windows_update into running
 #     the real install.ps1 (it writes HKCU PATH); HERMES_E2E_MACHINE_ROOT,
 #     HERMES_E2E_PROFILES_ROOT and HERMES_E2E_ARTIFACTS place its fake machines,
@@ -349,6 +341,10 @@ _pf86="$(awk 'BEGIN { for (name in ENVIRON) if (tolower(name) == "programfiles(x
 #     tests/tools/test_docker_backend_real.py); remote-backends.yml points them at
 #     a throwaway sshd container and a small public image. The key is a
 #     per-run throwaway, never a credential.
+#   * HERMES_TEST_WORKER_SLOT is set by run_tests_parallel.py in every pytest
+#     process it starts; a runner nested inside one (a test of this script)
+#     must see it to skip the machine-wide worker-slot pool, since its parent
+#     file already holds a slot and waiting for another could deadlock.
 #
 # These are test-infrastructure knobs, not credentials — same class as the
 # HERMES_RUN_SLOW_PET_TESTS / HERMES_E2E_BROWSER / HERMES_RUN_E2E opt-ins
@@ -361,8 +357,9 @@ _pf86="$(awk 'BEGIN { for (name in ENVIRON) if (tolower(name) == "programfiles(x
 TEST_ENV=()
 for _test_var in HERMES_TEST_IMAGE HERMES_TEST_WORKERS HERMES_TEST_PATHS \
   HERMES_TEST_FILE_TIMEOUT HERMES_TEST_FILE_RETRIES HERMES_TEST_SLICE HERMES_TEST_FORKSERVER \
+  HERMES_TEST_POOLED HERMES_TEST_BATCH_SIZE HERMES_TEST_SHUFFLE HERMES_TEST_POOLED_STRICT \
+  HERMES_TEST_WORKER_SLOT \
   SSL_CERT_FILE SSL_CERT_DIR HERMES_GATEWAY_LOCK_DIR HERMES_E2E_REQUIRE_TUI CI GITHUB_ACTIONS \
-  UV_PYTHON_INSTALL_DIR UV_CACHE_DIR \
   HERMES_E2E_WINDOWS_INSTALL HERMES_E2E_MACHINE_ROOT HERMES_E2E_PROFILES_ROOT HERMES_E2E_ARTIFACTS \
   HERMES_E2E_STRICT_ACCEPTANCE HERMES_E2E_UPGRADE_BASE HERMES_E2E_N1_REF \
   HERMES_E2E_INSTALL_REF HERMES_E2E_GIT_OBJECTS HERMES_E2E_KEEP_ROOT \
@@ -387,9 +384,12 @@ cd "$REPO_ROOT"
 # Each test file runs in its own subprocess via run_tests_parallel.py.
 # Pre-building the bytecode cache once here (instead of each subprocess
 # compiling on first import) avoids redundant work across ~2000 processes.
-# Uses git to list tracked .py files (skips venv, node_modules, etc).
+# Uses git to list tracked .py files (skips venv, node_modules, etc); which
+# ones and why a pool reading stdin: scripts/run_tests/precompile.py.
+# A failure only costs speed (children compile on import), so it warns.
 echo "▶ pre-compiling bytecode cache"
-"$PYTHON" -m compileall -q -j 0 -- $(git ls-files '*.py') >/dev/null 2>&1 || true
+git ls-files -z '*.py' | "$PYTHON" scripts/run_tests/precompile.py \
+  || echo "⚠ pre-compiling failed (exit $?); each test process compiles on import instead" >&2
 
 echo "▶ launching test runner"
 exec env -i \
@@ -402,8 +402,6 @@ exec env -i \
   LC_ALL=C.UTF-8 \
   PYTHONHASHSEED=0 \
   PYTHONUTF8=1 \
-  AWS_CONFIG_FILE=/dev/null \
-  AWS_SHARED_CREDENTIALS_FILE=/dev/null \
   ${HERMES_RUN_SLOW_PET_TESTS:+HERMES_RUN_SLOW_PET_TESTS="$HERMES_RUN_SLOW_PET_TESTS"} \
   ${HERMES_E2E_BROWSER:+HERMES_E2E_BROWSER="$HERMES_E2E_BROWSER"} \
   ${HERMES_RUN_E2E:+HERMES_RUN_E2E="$HERMES_RUN_E2E"} \

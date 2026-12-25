@@ -21,8 +21,6 @@ in a domain it does not live in.
 from __future__ import annotations
 
 import subprocess
-import sys
-from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
@@ -206,11 +204,6 @@ class TestGetServicePidsScoping:
         }
         monkeypatch.setattr(
             gw, "_locate_launchd_gateway_service", lambda label: located[label]
-        )
-        monkeypatch.setattr(
-            gw.subprocess,
-            "run",
-            lambda cmd, **kwargs: SimpleNamespace(returncode=0, stdout=""),
         )
 
     def test_all_profiles_returns_every_gateway_service_pid(self, monkeypatch):
@@ -550,38 +543,6 @@ class TestRestartMacosLaunchdGateways:
         assert rec.kickstarts == [f"gui/{UID}/ai.hermes.gateway-after"]
         assert restarted == ["ai.hermes.gateway", "ai.hermes.gateway-after"]
 
-    def test_timeout_during_kickstart_is_failed_and_rest_continue(
-        self, monkeypatch, tmp_path
-    ):
-        rec = _fleet(
-            monkeypatch,
-            tmp_path,
-            current="ai.hermes.gateway",
-            labels=[
-                "ai.hermes.gateway",
-                "ai.hermes.gateway-wedged",
-                "ai.hermes.gateway-after",
-            ],
-            located={
-                "ai.hermes.gateway": (f"gui/{UID}", 100),
-                "ai.hermes.gateway-wedged": (f"gui/{UID}", 200),
-                "ai.hermes.gateway-after": (f"gui/{UID}", 300),
-            },
-            kick_errors={
-                "ai.hermes.gateway-wedged": subprocess.TimeoutExpired(
-                    cmd=["launchctl", "kickstart"], timeout=90
-                )
-            },
-        )
-        restarted: list[str] = []
-        failed: list[str] = []
-
-        _restart_macos_launchd_gateways(restarted, failed, drain_budget=0.0)
-
-        assert failed == ["ai.hermes.gateway-wedged"]
-        assert rec.kickstarts == [f"gui/{UID}/ai.hermes.gateway-after"]
-        assert restarted == ["ai.hermes.gateway", "ai.hermes.gateway-after"]
-
     def test_sibling_that_never_comes_back_is_failed(self, monkeypatch, tmp_path):
         _fleet(
             monkeypatch,
@@ -715,22 +676,6 @@ class TestWaitForLaunchdServicePid:
         )
 
 
-class TestIncompleteWarningMentionsLaunchctl:
-    def test_launchd_labels_get_launchctl_hint(self, capsys, monkeypatch):
-        monkeypatch.setattr("hermes_cli.gateway.is_macos", lambda: False)
-        _warn_incomplete_gateway_fleet_restart(["ai.hermes.gateway-merit-ops"])
-        out = capsys.readouterr().out
-        assert "Update incomplete" in out
-        assert "launchctl kickstart -k" in out
-
-    def test_systemd_units_keep_systemctl_hint(self, capsys, monkeypatch):
-        monkeypatch.setattr("hermes_cli.gateway.is_macos", lambda: False)
-        _warn_incomplete_gateway_fleet_restart(["hermes-gateway-coder"])
-        out = capsys.readouterr().out
-        assert "systemctl" in out
-        assert "launchctl" not in out
-
-
 class TestIncompleteWarningOnMacos:
     """On the launchd host the hint is bootstrap/list, never the systemd or the
     ``kickstart`` line — a label in this list is likely deregistered (#88848)."""
@@ -740,4 +685,3 @@ class TestIncompleteWarningOnMacos:
         out = capsys.readouterr().out
         assert "launchctl bootstrap" in out
         assert "systemctl" not in out
-

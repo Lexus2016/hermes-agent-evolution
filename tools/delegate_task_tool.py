@@ -74,10 +74,10 @@ _DESCRIPTION_HEAD = (
     "RULES:\n"
     "- Children know nothing of this conversation: pass everything needed via 'context', including any required "
     "output language, tone, or style (e.g. \"respond in Chinese\").\n"
-    "- Child summaries are SELF-REPORTS, not verified facts: a child claiming \"uploaded successfully\" or "
-    "\"file written\" may be wrong. For external side effects (uploads, remote writes, publishing), require a "
-    "verifiable handle (URL, ID, absolute path) and verify it yourself before telling the user the operation "
-    "succeeded.\n"
+    "- Trust a child's finished work: never redo or re-test it. Results list the checks it ran, recorded by "
+    "Hermes; run only what is missing, failed or stale. Exception: external side effects (uploads, remote "
+    "writes, publishing) need a verifiable handle (URL, ID, absolute path) that you confirm before reporting "
+    "success.\n"
     "- Children cannot close tracked work: a child asked to close it returns findings instead; "
     "the parent applies the transition.\n"
 )
@@ -119,7 +119,7 @@ def _build_dynamic_schema_overrides() -> dict:
 def _p(type_: str, description: str, **extra) -> dict:
     return {"type": type_, **extra, "description": description}
 
-DELEGATE_TASK_SCHEMA = {
+DELEGATE_TASK_SCHEMA: dict[str, Any] = {
     "name": "delegate_task",
     # description is a placeholder: the real text, and tasks.maxItems, are built per get_definitions() call by
     # _build_dynamic_schema_overrides() so the model sees the user's actual max_concurrent_children / max_spawn_depth.
@@ -180,76 +180,6 @@ DELEGATE_TASK_SCHEMA = {
                     "One entry per subagent; several run in parallel. The user sets the entry limit with "
                     "delegation.max_concurrent_children. Required when spawning."
                 ),
-            },
-            "handoff_mode": {
-                "type": "string",
-                "enum": ["collapsed_summary", "graph", "auto"],
-                "description": (
-                    "Optional handoff strategy for parent conversation history. "
-                    "Omit (default) and children receive ONLY the explicit "
-                    "'context' you write — they never see your conversation "
-                    "history. Options: 'graph' (compact typed dependency graph of "
-                    "files and tool actions; saves 40-60% tokens for code/technical tasks), "
-                    "'collapsed_summary' (full prose summary of prior conversation), "
-                    "or 'auto' (adaptively selects graph vs prose based on task requirements)."
-                ),
-            },
-            "memory_briefing": {
-                "type": "boolean",
-                "description": (
-                    "Optional memory priming for spawned children. Omit/false "
-                    "(default) and children receive only the explicit 'context' "
-                    "you write. Set true to additionally prepend a bounded "
-                    "long-term-memory briefing — the parent's memory store "
-                    "queried via the standard prefetch path for the task's "
-                    "goals — ahead of each task's 'context', clearly marked as "
-                    "untrusted reference data. Use it for domain-knowledge-heavy "
-                    "tasks where the child would otherwise start cold. Adds "
-                    "retrieval work at spawn when enabled."
-                ),
-            },
-            "grader": {
-                "type": "object",
-                "description": (
-                    "Optional rubric grader that runs in a separate subagent "
-                    "context after each child returns. The grader receives only "
-                    "the rubric + the child's summary (no parent context) to "
-                    "avoid anchoring. If the score falls below 'min_score', the "
-                    "child is re-invoked with the grader's feedback appended to "
-                    "its goal, up to 'max_revisions' times. Hard fails (tests "
-                    "don't pass, secrets in output) always trigger revision."
-                ),
-                "properties": {
-                    "rubric": {
-                        "type": "string",
-                        "description": (
-                            "Markdown rubric describing pass/fail criteria. "
-                            "The grader scores the child's summary against this."
-                        ),
-                    },
-                    "min_score": {
-                        "type": "number",
-                        "description": (
-                            "Minimum acceptable score (0-10). Below this, the "
-                            "child is re-invoked with feedback. Default 7.0."
-                        ),
-                    },
-                    "max_revisions": {
-                        "type": "integer",
-                        "description": (
-                            "Max revision rounds. 0 = grade only (no re-invoke). "
-                            "Default 1."
-                        ),
-                    },
-                    "model": {
-                        "type": "string",
-                        "description": (
-                            "Optional model override for the grader subagent "
-                            "(e.g. 'openai/gpt-4o'). Defaults to the parent's model."
-                        ),
-                    },
-                },
-                "required": ["rubric"],
             },
             # `background` (bool) is also accepted — DEPRECATED, ignored: top-level
             # delegations always run in the background. Unadvertised; do not re-add.
@@ -347,8 +277,7 @@ registry.register(
         max_iterations=args.get("max_iterations"), role=args.get("role"),
         background=_model_background_value(args, kw.get("parent_agent")), output_schema=args.get("output_schema"),
         images=args.get("images"), action=args.get("action"), subagent_id=args.get("subagent_id"), message=args.get("message"),
-        parent_agent=kw.get("parent_agent"), handoff_mode=args.get("handoff_mode"),
-        memory_briefing=args.get("memory_briefing"), grader=args.get("grader"), team=args.get("team"),
+        parent_agent=kw.get("parent_agent"),
     ),
     check_fn=check_delegate_requirements,
     emoji="🔀",

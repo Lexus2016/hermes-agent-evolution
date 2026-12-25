@@ -203,6 +203,7 @@ def run_optimizer_loop(
                 "evaluate() crashed on pass %d — scoring as failed pass: %s",
                 current_pass,
                 exc,
+                exc_info=True,
             )
             decision = {
                 "verdict": STOP_BUDGET,
@@ -231,6 +232,7 @@ def run_optimizer_loop(
                 "refine() crashed on pass %d — terminating loop: %s",
                 current_pass,
                 exc,
+                exc_info=True,
             )
             last_decision = {
                 **last_decision,
@@ -341,7 +343,7 @@ def main(argv: list[str]) -> int:
         print(f"[evolution-optimizer] {err}", file=sys.stderr)
         return EXIT_BAD_INPUT
     candidates, load_err = _load_candidates(opts)
-    if load_err:
+    if load_err or candidates is None:
         print(f"[evolution-optimizer] {load_err}", file=sys.stderr)
         return EXIT_BAD_INPUT
     evaluate = make_default_evaluate(

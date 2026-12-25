@@ -5,7 +5,6 @@ auto-approve deleting, moving, truncating, or SQL-wiping them. Reads and copies 
 """
 
 import time
-from pathlib import Path
 
 import pytest
 
@@ -14,9 +13,7 @@ from approval.detection.patterns import detect_dangerous_command
 
 @pytest.fixture
 def home(monkeypatch, tmp_path):
-    # macOS tmp_path resolves to /private/tmp/..., which triggers the separate
-    # _MACOS_PRIVATE_SYSTEM_PATH rule on neighbour-path tests like `mv {h}2 /tmp/x`.
-    path = Path(str(tmp_path).removeprefix("/private")) / "data"
+    path = tmp_path / "data"
     monkeypatch.setenv("HERMES_HOME", str(path))
     return str(path)
 

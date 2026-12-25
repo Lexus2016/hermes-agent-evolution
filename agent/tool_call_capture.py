@@ -51,24 +51,32 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 import secrets
 import sys
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
-if False:  # TYPE_CHECKING
+logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
     from scripts.evolution_trajectory_logger import TrajectoryLog
 
 
-def _trajectory_log_cls():
-    """Lazily load ``TrajectoryLog`` from ``scripts/evolution_trajectory_logger.py``."""
+def _ensure_scripts_on_path() -> None:
+    """Make the bare-named modules under ``scripts/`` importable."""
     from hermes_cli._startup_fast import project_root_str
 
     scripts_dir = str(Path(project_root_str()) / "scripts")
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
+
+
+def _trajectory_log_cls():
+    """Lazily load ``TrajectoryLog`` from ``scripts/evolution_trajectory_logger.py``."""
+    _ensure_scripts_on_path()
     from evolution_trajectory_logger import TrajectoryLog
 
     return TrajectoryLog
@@ -222,12 +230,14 @@ def _result_status(content: Any) -> str:
     disagreeing classifiers is how a metric drifts from what it claims.
     """
     try:
+        _ensure_scripts_on_path()
         from introspection_extract import _tool_result_failed
 
         return "failure" if _tool_result_failed(content) else "success"
     except Exception:
         # Fall back to the same fail-open default the digest uses: without an
         # authoritative status, do not guess a failure.
+        logger.debug("_result_status: using the fallback after an error", exc_info=True)
         return "success"
 
 
@@ -404,6 +414,7 @@ def capture_turn(
         # only its last turn.
         return log.append(trajectory_dir)
     except Exception:
+        logger.debug("capture_turn: using the fallback after an error", exc_info=True)
         return None
 
 

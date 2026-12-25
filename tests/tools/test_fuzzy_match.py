@@ -2,7 +2,7 @@
 
 import pytest
 
-from tools.fuzzy_match import IDENTICAL_STRINGS_ERROR, fuzzy_find_and_replace
+from tools.builtin.files.fuzzy import IDENTICAL_STRINGS_ERROR, fuzzy_find_and_replace
 
 
 class TestExactMatch:
@@ -112,7 +112,7 @@ class TestWrappedProse:
         ``\\r\\n        `` run: the next line lost its indentation (the real patch tool)."""
         import json
 
-        from tools.file_tools import patch_tool
+        from tools.builtin.files.tool import patch_tool
 
         monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
         target = tmp_path / "a.py"
@@ -524,7 +524,7 @@ class TestNewlineLiteralDrift:
 
 class TestFindClosestLines:
     def setup_method(self):
-        from tools.fuzzy_match import find_closest_lines
+        from tools.builtin.files.fuzzy import find_closest_lines
         self.find_closest_lines = find_closest_lines
 
     def test_finds_similar_line(self):
@@ -541,7 +541,7 @@ class TestFormatNoMatchHint:
     """
 
     def setup_method(self):
-        from tools.fuzzy_match import format_no_match_hint
+        from tools.builtin.files.fuzzy import format_no_match_hint
         self.fmt = format_no_match_hint
 
     def test_fires_on_could_not_find_with_match(self):
@@ -589,34 +589,6 @@ class TestFormatNoMatchHint:
             0, "totally_unique_xyzzy_qux", "abc\nxyz\n",
         )
         assert result == ""
-
-
-class TestFormatStructuredErrorNoMatch:
-    """Structured no-match errors surface the file's dimensions so the
-    model can decide re-read vs write_file in one step (#1744)."""
-
-    def setup_method(self):
-        from tools.fuzzy_match import format_structured_error
-        self.fmt = format_structured_error
-
-    def test_no_match_includes_file_length(self):
-        content = "def foo():\n    return 1\ndef bar():\n    return 2\n"
-        err = self.fmt(
-            "Could not find a match for old_string in the file",
-            0, "def baz():", "x", content, file_path="/tmp/x.py", strategy=None,
-        )
-        assert "File length:" in err
-        # 4 content lines + trailing newline = 5 lines, 48 chars.
-        assert "5 lines" in err
-        assert "48 chars" in err
-
-    def test_no_match_still_has_closest_region(self):
-        content = "def foo():\n    return 1\n"
-        err = self.fmt(
-            "Could not find a match for old_string in the file",
-            0, "def baz():", "x", content, strategy=None,
-        )
-        assert "Closest matching region" in err
 
 
 class TestEscapeNormalizedNewString:
@@ -725,16 +697,6 @@ class TestEscapeNormalizedNewString:
         assert 'sep = "\\tab"' in new
         assert "\t" not in new
 
-    def test_no_escape_sequences_passthrough(self):
-        """When new_string has no \\t or \\r, the helper is a no-op."""
-        content = "def foo():\n    return 1\n"
-        old_string = "def foo():\n    return 1\n"
-        new_string = "def foo():\n    return 2\n"
-        new, count, _, err = fuzzy_find_and_replace(content, old_string, new_string)
-        assert err is None
-        assert count == 1
-        assert "return 2" in new
-
     @pytest.mark.parametrize("original, old_string", [
         (b"# Notes\r\n\r\nKeep the original\r\n  sentence intact.\r\nEnd.\r\n",
          "Keep the original sentence intact."),  # whitespace_collapsed absorbs the CRLF
@@ -750,7 +712,7 @@ class TestEscapeNormalizedNewString:
         tool wrote ``C:`` + line break + ``eports``)."""
         import json
 
-        from tools.file_tools import patch_tool
+        from tools.builtin.files.tool import patch_tool
 
         monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
         target = tmp_path / "notes.md"
@@ -762,59 +724,6 @@ class TestEscapeNormalizedNewString:
         start = original.index(b"Keep")
         end = original.index(b"intact.") + len(b"intact.")
         assert target.read_bytes() == original[:start] + new_string.encode() + original[end:]
-
-
-class TestAmbiguousMatchEnrichment:
-    """Tests for the enriched ambiguous-match error (#976).
-
-    The error must include the actual line content at each match location,
-    not just bare line numbers, so the agent can disambiguate without
-    re-reading the file.
-    """
-
-    def test_ambiguous_error_includes_line_content(self):
-        """The 'Found N matches' error shows the actual line text at each match."""
-        content = "def foo():\n    pass\ndef bar():\n    return 1\n"
-        _, count, _, err = fuzzy_find_and_replace(
-            content, "def ", "x ", replace_all=False
-        )
-        assert count == 0
-        assert "Found 2 matches" in err
-        # Line content (first line at each match) must appear, not just numbers
-        assert "def foo():" in err
-        assert "def bar():" in err
-
-    def test_ambiguous_error_includes_line_numbers(self):
-        """Line numbers are still present in the enriched format."""
-        content = "x = 1\nx = 1\n"
-        _, count, _, err = fuzzy_find_and_replace(
-            content, "x = 1\n", "x = 2\n", replace_all=False
-        )
-        assert count == 0
-        # Upstream changed format from "Line N" to "L{N}:" prefix
-        assert "L1:" in err
-        assert "L2:" in err
-
-    def test_ambiguous_error_format_is_multiline(self):
-        """The enriched error uses a multi-line format for readability."""
-        content = "aaa\naaa\naaa\n"
-        _, count, _, err = fuzzy_find_and_replace(
-            content, "aaa\n", "bbb\n", replace_all=False
-        )
-        assert count == 0
-        assert "Found 3 matches" in err
-        # The format should use newlines to separate match locations
-        assert "\n  " in err
-
-    def test_ambiguous_error_still_says_provide_more_context(self):
-        """The recovery guidance is still present."""
-        content = "aaa bbb aaa\n"
-        _, count, _, err = fuzzy_find_and_replace(
-            content, "aaa", "ccc", replace_all=False
-        )
-        assert count == 0
-        assert "Provide more context" in err
-        assert "replace_all=True" in err
 
 
 class TestContextAwareCorrectness:
@@ -855,10 +764,21 @@ class TestContextAwareCorrectness:
         assert count == 1, f"err={err}"
         assert "beta TWO" in result
 
+    def test_long_anchor_among_short_lines(self):
+        """Reject impossible lengths cheaply without losing a match exactly at 80%."""
+        import time
+        from tools.builtin.files.fuzzy import _strategy_context_aware
+
+        prefix = "x\n" * 12000
+        pattern = "a" * 6000
+        start = time.perf_counter()
+        assert _strategy_context_aware(prefix + "a" * 4000, pattern) == [(len(prefix), len(prefix) + 4000)]
+        assert time.perf_counter() - start < 2.0
+
     def test_no_match_on_large_file_is_fast(self):
         """The anchor pre-filter keeps a no-match scan from being O(file×pattern)."""
         import time
-        from tools.fuzzy_match import _strategy_context_aware
+        from tools.builtin.files.fuzzy import _strategy_context_aware
 
         big = "\n".join(f"line {i} content here" for i in range(10000))
         patt = "\n".join(f"nomatch xyzzy {i}" for i in range(40))
@@ -883,7 +803,7 @@ class TestBackslashDoublingDrift:
     """
 
     def setup_method(self):
-        from tools.fuzzy_match import fuzzy_find_and_replace
+        from tools.builtin.files.fuzzy import fuzzy_find_and_replace
         self.replace = fuzzy_find_and_replace
 
     def _make(self, n_file: int, n_args: int):

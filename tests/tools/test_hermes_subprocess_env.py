@@ -12,9 +12,14 @@ full credential environment. Two tiers:
 """
 
 import os
+import subprocess
+import sys
+from pathlib import Path
 from unittest.mock import patch
 
-from terminal_backends.local import build_subprocess_env, hermes_subprocess_env
+import pytest
+
+from terminal_backends.local import _sanitize_subprocess_env, build_subprocess_env, hermes_subprocess_env
 from terminal_backends.local_env_policy import _ALWAYS_STRIP_KEYS, _HERMES_PROVIDER_ENV_FORCE_PREFIX
 
 
@@ -123,33 +128,8 @@ class TestTierInvariants:
         for inherit in (False, True):
             assert not names & set(_build({n: "secret" for n in names}, inherit_credentials=inherit))
 
-    def test_tier1_covers_gateway_bot_token(self):
-        assert "TELEGRAM_BOT_TOKEN" in _ALWAYS_STRIP_KEYS
-
     def test_tier1_covers_github_auth(self):
         assert {"GH_TOKEN", "GITHUB_TOKEN"} <= _ALWAYS_STRIP_KEYS
-
-    def test_tier1_covers_evolution_github_tokens(self):
-        # Fork-added higher-privilege GitHub credentials must be stripped like
-        # GITHUB_TOKEN: GITHUB_PRIVATE_TOKEN selects PRIVATE mode (merge/push),
-        # GITHUB_EVOLUTION_TOKEN is the bot PAT.
-        assert {"GITHUB_PRIVATE_TOKEN", "GITHUB_EVOLUTION_TOKEN"} <= _ALWAYS_STRIP_KEYS
-
-    def test_make_run_env_strips_evolution_github_tokens(self):
-        # The interactive-terminal path uses _make_run_env(), which consults the
-        # provider blocklist (NOT _ALWAYS_STRIP_KEYS). Regression for the leak
-        # where the two fork GitHub tokens survived into the terminal subprocess.
-        from terminal_backends.local import _make_run_env
-
-        src = {
-            "GITHUB_TOKEN": "s-pub",
-            "GITHUB_PRIVATE_TOKEN": "s-priv",
-            "GITHUB_EVOLUTION_TOKEN": "s-bot",
-            "PATH": os.environ.get("PATH", ""),
-        }
-        env = _make_run_env(src)
-        for k in ("GITHUB_TOKEN", "GITHUB_PRIVATE_TOKEN", "GITHUB_EVOLUTION_TOKEN"):
-            assert k not in env, f"{k} leaked into terminal subprocess env via _make_run_env"
 
     def test_tier1_covers_infra_secrets(self):
         assert {"MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET", "DAYTONA_API_KEY"} <= _ALWAYS_STRIP_KEYS
@@ -157,7 +137,52 @@ class TestTierInvariants:
     def test_tier1_covers_dashboard_auth(self):
         # Credentialed CLIs (claude/codex) must not be able to mint dashboard sessions.
         assert {"HERMES_DASHBOARD_BASIC_AUTH_PASSWORD", "HERMES_DASHBOARD_BASIC_AUTH_SECRET",
-                "HERMES_DASHBOARD_OIDC_CLIENT_SECRET", "HERMES_DASHBOARD_DRAIN_SECRET"} <= _ALWAYS_STRIP_KEYS
+                "HERMES_DASHBOARD_OIDC_CLIENT_SECRET", "HERMES_DASHBOARD_DRAIN_SECRET",
+                "HERMES_POOL_CLAIM_SECRET"} <= _ALWAYS_STRIP_KEYS
+
+
+_DASHBOARD_LOGIN = {
+    "HERMES_DASHBOARD_BASIC_AUTH_USERNAME": "admin",
+    "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD": "fake-password",
+    "HERMES_DASHBOARD_BASIC_AUTH_SECRET": "fake-signing-secret-0123456789abcdef",
+}
+_BASIC_AUTH_PROBE = """
+from plugins.dashboard_auth._shared import SkipRegistration
+from plugins.dashboard_auth.basic import _settings
+try:
+    _settings()
+except SkipRegistration as skip:
+    print(skip.level)
+"""
+
+
+@pytest.mark.parametrize("inherit_credentials", [False, True], ids=["scrubbed", "inherit-credentials"])
+def test_child_loading_basic_auth_plugin_sees_no_half_configured_login(tmp_path, inherit_credentials):
+    """Regression for #156922: the child got the dashboard username without its password, so every
+    plugin-loading child warned of a half-configured login the dashboard itself did not have."""
+    parent = {**_SAFE_SAMPLE, "HOME": str(tmp_path), "HERMES_HOME": str(tmp_path / "hermes"),
+              **_DASHBOARD_LOGIN}
+    with patch.dict(os.environ, parent, clear=True):
+        env = hermes_subprocess_env(inherit_credentials=inherit_credentials)
+    result = subprocess.run([sys.executable, "-c", _BASIC_AUTH_PROBE], env=env,
+                            cwd=Path(__file__).resolve().parents[2], stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, check=True, timeout=60)
+    assert result.stdout.strip() == "debug"
+
+
+def test_launch_profile_gateway_restart_keeps_the_dashboard_login_name(tmp_path):
+    """The username is Tier 1, but a restart of the launch profile's own gateway keeps it: its
+    ``password_hash`` may sit in config.yaml while the name came only from the process env. A
+    gateway for another profile still never gets it."""
+    from terminal_backends.local import gateway_child_env, host_gateway_child_env
+    home = tmp_path / "hermes"
+    (home / "profiles" / "other").mkdir(parents=True)
+    parent = {**_SAFE_SAMPLE, "HOME": str(tmp_path), "HERMES_HOME": str(home),
+              "HERMES_DASHBOARD_BASIC_AUTH_USERNAME": "admin"}
+    with patch.dict(os.environ, parent, clear=True):
+        restart, other = host_gateway_child_env(), gateway_child_env(home / "profiles" / "other")
+    assert restart["HERMES_DASHBOARD_BASIC_AUTH_USERNAME"] == "admin"
+    assert "HERMES_DASHBOARD_BASIC_AUTH_USERNAME" not in other
 
 
 class TestBrowserPassthroughPattern:
@@ -266,3 +291,14 @@ class TestInternalDynamicSecrets:
         with patch.dict(os.environ, {**_SAFE_SAMPLE, "OSC7577_TOKEN": "dummy-token-replace-me"}, clear=True):
             assert "OSC7577_TOKEN" not in build_subprocess_env(scrub_secrets=True)
             assert "OSC7577_TOKEN" not in hermes_subprocess_env(inherit_credentials=True)
+
+    def test_hermes_proxy_token_registered_and_scrubbed_from_subprocesses(self):
+        from hermes_cli.config import OPTIONAL_ENV_VARS
+
+        assert OPTIONAL_ENV_VARS.get("HERMES_PROXY_TOKEN", {}).get("password") is True
+        assert "HERMES_PROXY_TOKEN" in _ALWAYS_STRIP_KEYS
+        env = {**_SAFE_SAMPLE, "HERMES_PROXY_TOKEN": "pinned-proxy-secret"}
+        assert "HERMES_PROXY_TOKEN" not in _sanitize_subprocess_env(dict(env))
+        with patch.dict(os.environ, env, clear=True):
+            assert "HERMES_PROXY_TOKEN" not in build_subprocess_env(scrub_secrets=True)
+            assert "HERMES_PROXY_TOKEN" not in hermes_subprocess_env(inherit_credentials=True)

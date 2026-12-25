@@ -46,6 +46,9 @@ def _make_up_to_date_side_effect(sha="abc123"):
         if "rev-list" in joined:
             return SimpleNamespace(returncode=0, stdout="0\n", stderr="")
 
+        if joined.endswith(("rev-parse -q --verify HEAD^{commit}", "rev-parse -q --verify origin/main^{commit}")):
+            return SimpleNamespace(returncode=0, stdout=f"{sha.ljust(40, '0')}\n", stderr="")
+
         if joined.endswith("rev-parse HEAD"):
             return SimpleNamespace(returncode=0, stdout=f"{sha}\n", stderr="")
 
@@ -596,20 +599,6 @@ def test_startup_warn_silent_when_nothing_pending(capsys):
     captured = capsys.readouterr()
     assert captured.err == ""
     assert captured.out == ""
-
-
-def test_main_startup_warning_call(capsys, monkeypatch, tmp_path):
-    """Verify hermes_cli.main re-exports _warn_pending_fleet_restart_on_startup."""
-    marker_file = tmp_path / "fleet_restart_pending"
-    monkeypatch.setattr(update_cmd, "_fleet_restart_pending_marker_path", lambda: marker_file)
-    monkeypatch.setattr(update_cmd_fleet, "_fleet_restart_pending_marker_path", lambda: marker_file)
-    marker_file.write_text("pending\n", encoding="utf-8")
-
-    # Call through the exported main module attribute
-    hermes_main._warn_pending_fleet_restart_on_startup()
-    err = capsys.readouterr().err
-    assert "did not restart running gateways" in err
-    assert "hermes gateway restart" in err
 
 
 # ── Self-heal: marker left behind by a supervisor-level restart (#105417 / #111272) ──

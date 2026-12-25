@@ -122,8 +122,7 @@ def test_kill_process_survives_psutil_snapshot_failure(monkeypatch):
     env = object.__new__(LocalEnvironment)
     proc = SimpleNamespace(
         pid=12345,
-        _hermes_pgid=12345,
-        _hermes_process_identity=(12345, 1000000),
+        _hermes_pgid=67890,
         poll=lambda: 0,
         wait=lambda timeout=None: 0,
         kill=lambda: None,
@@ -131,7 +130,7 @@ def test_kill_process_survives_psutil_snapshot_failure(monkeypatch):
     killpg_calls = []
 
     def fake_getpgid(_pid):
-        return 12345
+        return 67890
 
     def fake_killpg(pgid, sig):
         killpg_calls.append((pgid, sig))
@@ -142,7 +141,6 @@ def test_kill_process_survives_psutil_snapshot_failure(monkeypatch):
         raise RuntimeError("psutil exploded")
 
     monkeypatch.setattr(os, "getpgid", fake_getpgid)
-    monkeypatch.setattr("gateway.status.get_process_start_time", lambda pid: 1000000)
     monkeypatch.setattr(os, "killpg", fake_killpg)
     monkeypatch.setattr(psutil, "Process", boom)
 
@@ -150,8 +148,8 @@ def test_kill_process_survives_psutil_snapshot_failure(monkeypatch):
 
     # SIGTERM was delivered to the group and the alive-probe ran: the
     # escalation path completed despite the snapshot failure.
-    assert killpg_calls[0] == (12345, signal.SIGTERM)
-    assert (12345, 0) in killpg_calls
+    assert killpg_calls[0] == (67890, signal.SIGTERM)
+    assert (67890, 0) in killpg_calls
 
 
 def test_kill_process_never_killpgs_the_callers_own_group(monkeypatch):
@@ -164,8 +162,6 @@ def test_kill_process_never_killpgs_the_callers_own_group(monkeypatch):
     killed = []
     proc = SimpleNamespace(
         pid=12345,
-        _hermes_pgid=67890,
-        _hermes_process_identity=(12345, 1000000),
         poll=lambda: 0,
         wait=lambda timeout=None: 0,
         kill=lambda: killed.append(12345),
@@ -173,7 +169,6 @@ def test_kill_process_never_killpgs_the_callers_own_group(monkeypatch):
     killpg_calls = []
 
     monkeypatch.setattr(os, "getpgid", lambda _pid: 67890)
-    monkeypatch.setattr("gateway.status.get_process_start_time", lambda pid: 1000000)
     monkeypatch.setattr(os, "getpgrp", lambda: 67890)
     monkeypatch.setattr(os, "killpg", lambda pgid, sig: killpg_calls.append((pgid, sig)))
 
@@ -190,30 +185,6 @@ class TestReapUntrackedGroupGuard:
     pgid == pid only proves group leadership, not identity: a reaped child can
     be recycled onto an unrelated process that leads its own group, and the old
     raw killpg arm would have tree-killed the stranger."""
-
-    def test_termination_delegates_with_recorded_identity(self, monkeypatch):
-        """The shared terminate path receives the pid AND the start time
-        recorded at spawn; no group primitive is consulted or signalled."""
-        from unittest.mock import MagicMock
-
-        from terminal_backends.process_registry import ProcessRegistry
-
-        reg = ProcessRegistry()
-        proc = MagicMock()
-        proc.pid = 999
-        session = SimpleNamespace(systemd_unit="", _owned_pgid=None, host_start_time=4242)
-        calls, forbidden = [], []
-        monkeypatch.setattr(
-            ProcessRegistry, "_terminate_host_pid",
-            classmethod(
-                lambda cls, pid, expected_start=None: calls.append((pid, expected_start))))
-        monkeypatch.setattr(os, "getpgid", lambda pid: forbidden.append(("getpgid", pid)))
-        monkeypatch.setattr(os, "killpg", lambda pgid, sig: forbidden.append(("killpg", pgid)))
-
-        reg._reap_untracked(session, proc)
-
-        assert calls == [(999, 4242)]
-        assert forbidden == []
 
     def test_group_leader_child_is_reaped(self, monkeypatch):
         """Control: a real start_new_session child whose recorded start time

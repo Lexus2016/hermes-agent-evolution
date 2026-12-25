@@ -143,15 +143,9 @@ class TestHandleVisionAnalyze:
                 ))
                 st.enter_context(patch.dict(os.environ, {}, clear=False))
                 if config is not None:
-                    st.enter_context(
-                        patch("hermes_cli.config.load_config", return_value=config)
-                    )
-                    st.enter_context(
-                        patch(
-                            "hermes_cli.config.load_config_readonly",
-                            return_value=config,
-                        )
-                    )
+                    st.enter_context(patch(
+                        "hermes_cli.config.load_config", return_value=config,
+                    ))
                 if env_model is None:
                     os.environ.pop("AUXILIARY_VISION_MODEL", None)
                 else:
@@ -180,32 +174,6 @@ class TestHandleVisionAnalyze:
 
 class TestErrorLoggingExcInfo:
     """Verify that exc_info=True is used in error/warning log calls."""
-
-    @pytest.mark.asyncio
-    async def test_download_failure_logs_exc_info(self, tmp_path, caplog):
-        """After max retries, the download error should include exc_info."""
-        from tools.vision_tools import _download_image
-
-        with patch("tools.vision_tools.httpx.AsyncClient") as mock_client_cls:
-            mock_client = MagicMock()
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_client.stream.side_effect = ConnectionError("network down")
-            mock_client_cls.return_value = mock_client
-
-            dest = tmp_path / "image.jpg"
-            with (
-                caplog.at_level(logging.ERROR, logger="tools.vision_tools"),
-                pytest.raises(ConnectionError),
-            ):
-                await _download_image(
-                    "https://example.com/img.jpg", dest, max_retries=1
-                )
-
-            # Should have logged with exc_info (traceback present)
-            error_records = [r for r in caplog.records if r.levelno >= logging.ERROR]
-            assert len(error_records) >= 1
-            assert error_records[0].exc_info is not None
 
     @pytest.mark.asyncio
     async def test_cleanup_error_logs_exc_info(self, tmp_path, caplog):
@@ -263,7 +231,6 @@ class TestVisionConfig:
 
             with (
                 patch("hermes_cli.config.load_config", return_value=config),
-                patch("hermes_cli.config.load_config_readonly", return_value=config),
                 patch(
                     "tools.vision_tools._image_to_base64_data_url",
                     return_value="data:image/png;base64,abc",
@@ -1000,7 +967,6 @@ class TestVisionCpuBurstCap:
                 patch.dict(os.environ, {}, clear=False),
                 patch("tools.vision_tools._detect_host_cpus", return_value=host_cpus),
                 patch("hermes_cli.config.load_config", side_effect=Exception),
-                patch("hermes_cli.config.load_config_readonly", side_effect=Exception),
             ):
                 if env_value is None:
                     os.environ.pop("HERMES_VISION_MAX_CONCURRENCY", None)
@@ -1097,7 +1063,7 @@ class TestVisionCpuBurstCap:
                     enc_inflight -= 1
             return "data:image/jpeg;base64,AAAA"
 
-        async def fake_native(image_url, question, task_id=None, region=None, **_kwargs):
+        async def fake_native(image_url, question, task_id=None, **_kw):
             nonlocal calls_inflight, calls_peak
             calls_inflight += 1
             calls_peak = max(calls_peak, calls_inflight)
@@ -1133,119 +1099,3 @@ class TestVisionCpuBurstCap:
             f"analyses were serialized to the cap (peak={calls_peak}); only the "
             "encode burst should be bounded, not the whole call"
         )
-
-
-# ---------------------------------------------------------------------------
-# Structured error reasons (#2310)
-# ---------------------------------------------------------------------------
-
-
-class TestStructuredErrorReasons:
-    """#2310 — vision_analyze 'other' errors carry a structured reason +
-    recovery directive so the agent can distinguish 'retry later' from
-    'this input is invalid' (mirrors tool_call #2245 / patch #2244)."""
-
-    @pytest.mark.asyncio
-    async def test_insufficient_credits_reason(self, tmp_path):
-        img = tmp_path / "test.png"
-        img.write_bytes(VALID_PNG + b"\x00" * 8)
-        with (
-            patch(
-                "tools.vision_tools._image_to_base64_data_url",
-                return_value="data:image/png;base64,abc",
-            ),
-            patch(
-                "tools.vision_tools.async_call_llm",
-                new_callable=AsyncMock,
-                side_effect=RuntimeError("402 Payment Required: insufficient credits"),
-            ),
-        ):
-            result = json.loads(await vision_analyze_tool(str(img), "describe"))
-        assert result["success"] is False
-        assert result["reason"] == "insufficient_credits"
-        assert "top up" in result["recovery"].lower()
-
-    @pytest.mark.asyncio
-    async def test_vision_not_supported_reason(self, tmp_path):
-        img = tmp_path / "test.png"
-        img.write_bytes(VALID_PNG + b"\x00" * 8)
-        with (
-            patch(
-                "tools.vision_tools._image_to_base64_data_url",
-                return_value="data:image/png;base64,abc",
-            ),
-            patch(
-                "tools.vision_tools.async_call_llm",
-                new_callable=AsyncMock,
-                side_effect=RuntimeError("model does not support image input"),
-            ),
-        ):
-            result = json.loads(await vision_analyze_tool(str(img), "describe"))
-        assert result["success"] is False
-        assert result["reason"] == "vision_not_supported"
-        assert "vision-capable" in result["recovery"].lower()
-
-    @pytest.mark.asyncio
-    async def test_invalid_image_reason(self, tmp_path):
-        img = tmp_path / "test.png"
-        img.write_bytes(VALID_PNG + b"\x00" * 8)
-        with (
-            patch(
-                "tools.vision_tools._image_to_base64_data_url",
-                return_value="data:image/png;base64,abc",
-            ),
-            patch(
-                "tools.vision_tools.async_call_llm",
-                new_callable=AsyncMock,
-                side_effect=RuntimeError("invalid_request: image_url is malformed"),
-            ),
-        ):
-            result = json.loads(await vision_analyze_tool(str(img), "describe"))
-        assert result["success"] is False
-        assert result["reason"] == "invalid_image"
-        assert "JPEG/PNG" in result["recovery"]
-
-    @pytest.mark.asyncio
-    async def test_other_reason_fallback(self, tmp_path):
-        img = tmp_path / "test.png"
-        img.write_bytes(VALID_PNG + b"\x00" * 8)
-        with (
-            patch(
-                "tools.vision_tools._image_to_base64_data_url",
-                return_value="data:image/png;base64,abc",
-            ),
-            patch(
-                "tools.vision_tools.async_call_llm",
-                new_callable=AsyncMock,
-                side_effect=RuntimeError("some completely unexpected backend error"),
-            ),
-        ):
-            result = json.loads(await vision_analyze_tool(str(img), "describe"))
-        assert result["success"] is False
-        assert result["reason"] == "other"
-        assert "recovery" in result
-
-    @pytest.mark.asyncio
-    async def test_success_has_no_reason(self, tmp_path):
-        """A successful analysis must NOT carry error-only fields."""
-        img = tmp_path / "test.png"
-        img.write_bytes(VALID_PNG + b"\x00" * 8)
-        mock_response = MagicMock()
-        mock_choice = MagicMock()
-        mock_choice.message.content = "A test image"
-        mock_response.choices = [mock_choice]
-        with (
-            patch(
-                "tools.vision_tools._image_to_base64_data_url",
-                return_value="data:image/png;base64,abc",
-            ),
-            patch(
-                "tools.vision_tools.async_call_llm",
-                new_callable=AsyncMock,
-                return_value=mock_response,
-            ),
-        ):
-            result = json.loads(await vision_analyze_tool(str(img), "describe"))
-        assert result["success"] is True
-        assert "reason" not in result
-        assert "recovery" not in result

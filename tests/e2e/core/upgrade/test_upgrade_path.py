@@ -44,7 +44,6 @@ live gateway on the host.
 
 from __future__ import annotations
 
-import ast
 import contextlib
 import functools
 import hashlib
@@ -239,37 +238,12 @@ def user_config(base_url: str, version: int) -> str:
     )
 
 
-def _literal_config_version(source: str) -> int:
-    """The ``_config_version`` literal in a ``config_defaults`` module.
-
-    The module is data. Parsing it avoids importing it: inside bwrap the
-    writable bind covers the leg root, the parent of the process cwd, and the
-    sandboxed interpreter then cannot open the checkout file.
-    """
-    tree = ast.parse(source)
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Dict):
-            continue
-        for key, val in zip(node.keys, node.values):
-            if (
-                isinstance(key, ast.Constant)
-                and key.value == "_config_version"
-                and isinstance(val, ast.Constant)
-                and isinstance(val.value, int)
-            ):
-                return val.value
-    raise AssertionError("config_defaults.py has no literal _config_version")
-
-
 def _base_config_version(leg: Leg) -> int:
-    """The N-1 schema version, read from the checkout on the host.
-
-    The sandboxed ``python -c`` open fails with ``FileNotFoundError`` for this
-    path even when the clone contains the file. The test process is outside
-    the sandbox and can read the checkout directly.
-    """
-    src = leg.install / "hermes_cli" / "config_defaults.py"
-    return _literal_config_version(src.read_text(encoding="utf-8"))
+    """The N-1 schema version, as N-1's own code reports it (imported in the N-1 install's venv)."""
+    cp = leg.run("-c", "from hermes_cli.config_defaults import DEFAULT_CONFIG; print(DEFAULT_CONFIG['_config_version'])",
+                 argv0=leg.python)
+    assert cp.returncode == 0, "could not import the N-1 DEFAULT_CONFIG:\n" + H.describe(cp)
+    return int(cp.stdout.strip().splitlines()[-1])
 
 
 # ---------------------------------------------------------------------------
@@ -310,7 +284,7 @@ class Leg:
     def popen(self, *args: str) -> subprocess.Popen:
         log = open(self.root / f"popen-{int(time.monotonic() * 1000)}.log", "w")
         return subprocess.Popen(
-            H.sandbox_argv([*_KILLED_RUN_PREFIX, self.hermes, *args], writable=[self.root], cwd=self.install),
+            H.sandbox_argv([*_KILLED_RUN_PREFIX, self.hermes, *args], writable=[self.root]),
             env=self.env, cwd=str(self.install), stdin=subprocess.DEVNULL,
             stdout=log, stderr=subprocess.STDOUT, text=True, start_new_session=True,
         )
@@ -497,31 +471,6 @@ def migrate_oracle(leg: Leg, name: str, before: bytes) -> bytes:
     return (home / "config.yaml").read_bytes()
 
 
-def _without_tqmemory_server(raw: bytes) -> tuple[bytes, str | None]:
-    """Split off the tqmemory MCP entry ``hermes update`` registers.
-
-    The oracle is ``migrate_config`` only. The fork then calls
-    ``reconcile_tqmemory``, which appends one server block. Everything else
-    must still match the oracle byte for byte.
-    """
-    lines = raw.decode("utf-8").splitlines(keepends=True)
-    kept: list[str] = []
-    block: list[str] = []
-    skipping = False
-    for line in lines:
-        if not skipping and line.startswith("  tqmemory:"):
-            skipping = True
-            block.append(line)
-            continue
-        if skipping:
-            if line.strip() == "" or (len(line) - len(line.lstrip(" "))) > 2:
-                block.append(line)
-                continue
-            skipping = False
-        kept.append(line)
-    return "".join(kept).encode("utf-8"), ("".join(block) if block else None)
-
-
 def assert_healthy_at_head(leg: Leg, provider: FakeLLMServer, final: subprocess.CompletedProcess) -> None:
     before = leg.snapshot
     # 1. exit code matches reality
@@ -550,16 +499,13 @@ def assert_healthy_at_head(leg: Leg, provider: FakeLLMServer, final: subprocess.
             assert (home / ".env").read_bytes() == before[name]["env"], f"{name} .env rewritten by the update"
     jobs_after = json.loads((leg.hermes_home / "cron" / "jobs.json").read_text(encoding="utf-8"))
     assert _job_ids(jobs_after) == _job_ids(before["cron"]) and _job_ids(jobs_after), "cron jobs lost/changed"
-    # 3. config: exactly HEAD's documented migrations, nothing else (asserted last, see the end)
-    drift = []
+    # 3. config: exactly HEAD's documented migrations, nothing else
     for name, home in _profile_homes(leg).items():
         orig = before[name]["config"]
         after = (home / "config.yaml").read_bytes()
         expected = migrate_oracle(leg, name, orig)
-        if after != expected:
-            drift.append(f"{name} config.yaml differs from HEAD's own migration of the pre-update file\n"
-                         f"--- after update ---\n{after.decode()}\n--- expected ---\n{expected.decode()}")
-            assert after == expected.replace(b"    enabled: false\n", b"    disabled: true\n", 1), drift[-1]
+        assert after == expected, (f"{name} config.yaml differs from HEAD's own migration of the pre-update file\n"
+                                   f"--- after update ---\n{after.decode()}\n--- expected ---\n{expected.decode()}")
         # Independent of the oracle (a clobbering migration would be mirrored by it): the user's
         # values survive semantically and every comment line survives verbatim.
         o, a = yaml.safe_load(orig), yaml.safe_load(after)
@@ -596,10 +542,6 @@ def assert_healthy_at_head(leg: Leg, provider: FakeLLMServer, final: subprocess.
     calls = (leg.root / "shims" / "shim-calls.log")
     text = calls.read_text() if calls.exists() else ""
     assert not any(w in text for w in (" restart ", " stop ", " kill ", " kickstart ")), text
-    with known_failure(r"(?s)differs from HEAD's own migration.*--- after update ---.*disabled: true",
-                       "#150362 (fix #150370 open): an update from a release at the current config schema skips "
-                       "the stamp-independent steps, so a legacy `disabled: true` MCP entry stays enabled at runtime"):
-        assert not drift, "\n".join(drift)
 
 
 # ---------------------------------------------------------------------------

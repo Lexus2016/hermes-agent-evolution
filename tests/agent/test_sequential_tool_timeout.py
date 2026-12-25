@@ -31,11 +31,11 @@ def _deterministic_worker_start(monkeypatch):
        parsing / hooks / cold imports run BEFORE ``handle_function_call``;
        when the deadline expired in that window, the timeout interrupt made
        the middleware return without dispatching (``first_started`` unset).
-       Killed by using a 2.0s deadline: tight enough to keep the suite
+       Killed by using a 1.0s deadline: tight enough to keep the suite
        fast, ~7x the worst observed preamble.
 
     Together the countdown starts only once the worker is running and has
-    generous headroom to reach the dispatch (>= 2s per the flake policy) — which is the behavior these
+    generous headroom to reach the dispatch — which is the behavior these
     tests mean to pin.
     """
     from agent import daemon_pool
@@ -117,6 +117,42 @@ def _clarify_call(call_id: str = "clarify-1"):
     )
 
 
+@pytest.mark.parametrize("state,issuer", [("timeout", "timeout"), ("interrupted", "user")])
+def test_abandoned_pre_hook_cannot_start_late(tmp_path, monkeypatch, state, issuer):
+    from agent import tool_executor as te
+
+    agent = _make_agent(tmp_path)
+    monkeypatch.setattr(agent, "_session_db", None)
+    entered, release = threading.Event(), threading.Event()
+    futures, messages = [], []
+
+    def pre_hook(_agent, ref):
+        entered.set()
+        assert release.wait(15)
+        return None, ref.args
+
+    def poll(_agent, future, *_args):
+        futures.append(future)
+        assert entered.wait(10)
+        if state == "interrupted":
+            agent._tool_interrupt_reason = "user interrupt"
+        return state, None
+
+    monkeypatch.setattr(te, "_pre_tool_block", pre_hook)
+    monkeypatch.setattr(te, "_poll_sequential_future", poll)
+    monkeypatch.setattr(te, "_resolve_sequential_tool_timeout", lambda: 1.0)
+    with patch.object(agent, "_invoke_tool", return_value="late") as handler, patch.object(te, "_emit_terminal_post_tool_call") as post:
+        try:
+            execute_tool_calls_sequential(agent, SimpleNamespace(tool_calls=[_tool_call("waiting")]), messages, "task")
+        finally:
+            release.set()
+        futures[0].result(timeout=10)
+        post.assert_called_once()
+        assert post.call_args.kwargs["cancellation"] == {"issuer": issuer, "phase": "not_started"}
+        handler.assert_not_called()
+        assert messages[0]["effect_disposition"] == "none"
+
+
 def test_sequential_tool_timeout_emits_result_and_continues(tmp_path, monkeypatch):
     agent = _make_agent(tmp_path)
     first_started = threading.Event()
@@ -138,7 +174,7 @@ def test_sequential_tool_timeout_emits_result_and_continues(tmp_path, monkeypatc
     calls = [_tool_call("hung"), _tool_call("next")]
     assistant = SimpleNamespace(tool_calls=calls)
     messages: list[dict] = []
-    monkeypatch.setenv("HERMES_CONCURRENT_TOOL_TIMEOUT_S", "2.0")
+    monkeypatch.setenv("HERMES_CONCURRENT_TOOL_TIMEOUT_S", "1.0")
 
     started = time.monotonic()
     try:
@@ -157,12 +193,13 @@ def test_sequential_tool_timeout_emits_result_and_continues(tmp_path, monkeypatc
     assert time.monotonic() - started < 10.0
     assert dispatched == ["hung", "next"]
     assert [message["tool_call_id"] for message in messages] == ["hung", "next"]
-    assert "timed out after 2.0s" in messages[0]["content"]
+    assert "timed out after 1.0s" in messages[0]["content"]
     assert messages[0]["effect_disposition"] == "unknown"
     assert messages[1]["content"] == "second result"
     timeout_events = [event for event in terminal_events if event.get("error_type") == "tool_timeout"]
     assert len(timeout_events) == 1
     assert timeout_events[0]["status"] == "timeout"
+    assert timeout_events[0]["cancellation"] == {"issuer": "timeout", "phase": "in_flight"}
     agent._flush_messages_to_session_db.assert_called()
 
 
@@ -170,12 +207,6 @@ def test_sequential_tool_timeout_suppresses_late_terminal_event(tmp_path, monkey
     from hermes_cli import lifecycle
     from tools import schemas as tool_schemas
 
-    # Fork: the deterministic tool-argument contract (#904) would reject the
-    # empty-args call against the REAL web_extract schema before the mocked
-    # dispatch runs — this test pins timeout mechanics, not arg validation.
-    monkeypatch.setattr(
-        "agent.tool_arg_contract.tool_arg_contract_enabled", lambda: False
-    )
     agent = _make_agent(tmp_path)
     release_first = threading.Event()
     first_returned = threading.Event()
@@ -193,7 +224,7 @@ def test_sequential_tool_timeout_suppresses_late_terminal_event(tmp_path, monkey
 
     calls = [_tool_call("hung"), _tool_call("next")]
     messages: list[dict] = []
-    monkeypatch.setenv("HERMES_CONCURRENT_TOOL_TIMEOUT_S", "2.0")
+    monkeypatch.setenv("HERMES_CONCURRENT_TOOL_TIMEOUT_S", "1.0")
 
     try:
         with (
@@ -309,7 +340,7 @@ def test_sequential_timeout_does_not_cut_clarify_human_wait(
     wait, never ``HERMES_CONCURRENT_TOOL_TIMEOUT_S``.
     """
     agent = _make_agent(tmp_path)
-    monkeypatch.setenv("HERMES_CONCURRENT_TOOL_TIMEOUT_S", "2.0")
+    monkeypatch.setenv("HERMES_CONCURRENT_TOOL_TIMEOUT_S", "1.0")
     monkeypatch.setattr(
         "approval.clarify_gateway.get_clarify_timeout",
         lambda: clarify_timeout,
@@ -353,3 +384,18 @@ def test_sequential_timeout_does_not_cut_clarify_human_wait(
     assert "timed out" not in messages[0]["content"]
     assert messages[1]["content"] == "second result"
     assert not any(event.get("error_type") == "tool_timeout" for event in terminal_events)
+
+
+def test_invalid_arguments_result_stamps_effect_disposition_none(tmp_path):
+    agent = _make_agent(tmp_path)
+    bad_call = SimpleNamespace(
+        id="bad-args-1",
+        function=SimpleNamespace(name="terminal", arguments='["not", "an", "object"]'),
+    )
+    messages: list[dict] = []
+    with patch("tools.calls.handle_function_call") as handler:
+        execute_tool_calls_sequential(agent, SimpleNamespace(tool_calls=[bad_call]), messages, "task")
+    handler.assert_not_called()
+    assert len(messages) == 1
+    assert messages[0]["tool_call_id"] == "bad-args-1"
+    assert messages[0]["effect_disposition"] == "none"

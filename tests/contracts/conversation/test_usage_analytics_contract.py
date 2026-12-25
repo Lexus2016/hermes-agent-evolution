@@ -130,16 +130,6 @@ def test_daily_usage_groups_window_sessions_by_local_day(backend, scope_a):
     assert daily_usage(started_after=FAR) == []
 
 
-def test_daily_usage_rows_are_fresh_mutable_dicts(backend, scope_a):
-    store = backend.open(scope_a)
-    (daily_usage,) = _reads(store, "daily_usage")
-    _seed_sessions(backend, scope_a, store)
-    rows = daily_usage(started_after=C)
-    rows[0]["sessions"] = -1
-    # CONTRACT: callers edit rows in place; an edit never reaches the next read.
-    assert daily_usage(started_after=C)[0]["sessions"] == 4
-
-
 def test_session_usage_by_model_keeps_empty_model_drops_unset(backend, scope_a):
     store = backend.open(scope_a)
     (by_model,) = _reads(store, "session_usage_by_model")
@@ -306,7 +296,7 @@ def test_insight_model_usage_reads_every_row_at_or_after_the_bound(backend, scop
 
 
 def _insight_session(session_id: str, started_at: float, **cells: Any) -> dict[str, Any]:
-    return {"id": session_id, "source": "cli", "model": None, "parent_session_id": None, "started_at": started_at, "ended_at": None, "message_count": 0, "tool_call_count": 0,
+    return {"id": session_id, "source": "cli", "model": None, "started_at": started_at, "ended_at": None, "message_count": 0, "tool_call_count": 0,
             "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0, "billing_provider": None,
             "billing_base_url": None, "billing_mode": None, "estimated_cost_usd": None, "actual_cost_usd": None, "cost_status": None,
             "cost_source": None, "api_call_count": 0, **cells}

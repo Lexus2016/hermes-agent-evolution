@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import sys
 from types import SimpleNamespace
 
 import pytest
@@ -42,7 +41,7 @@ def _agent(provider="openrouter", model="anthropic/claude-sonnet", **extra):
 # ---- file edits ------------------------------------------------------------------------------
 
 def test_patch_and_write_file_count_outcome_and_the_strategy_that_landed(direct_runtime, tmp_path):
-    from tools.file_tools import _handle_patch, _handle_write_file
+    from tools.builtin.files.tool import _handle_patch, _handle_write_file
 
     target = tmp_path / "work" / "a.py"
     _handle_write_file({"path": str(target), "content": "def f():\n    return 1\n\nx = 1\nx = 1\n"}, task_id="t")
@@ -70,7 +69,7 @@ def test_patch_and_write_file_count_outcome_and_the_strategy_that_landed(direct_
 
 
 def test_matcher_calls_outside_an_edit_tool_call_are_not_counted(direct_runtime, tmp_path):
-    from tools.fuzzy_match import fuzzy_find_and_replace
+    from tools.builtin.files.fuzzy import fuzzy_find_and_replace
 
     fuzzy_find_and_replace("a = 1\n", "a = 1", "a = 2")  # e.g. a skill patch, internal callers
     assert _rows(tmp_path, contract.FILE_EDIT_METRIC, "outcome") == []
@@ -116,8 +115,7 @@ def test_foreground_terminal_commands_count_by_kind_and_outcome(direct_runtime, 
     results = [json.loads(terminal_tool(command, task_id="harness", timeout=timeout)) for command, timeout in (
         ("ls /definitely/not/here", 30), ("echo ok", 30), ("sh -c 'exit 124'", 30), ("sleep 5", 1),
     )]
-    expected_ls_exit = 1 if sys.platform == "darwin" else 2
-    assert [r["exit_code"] for r in results] == [expected_ls_exit, 0, 124, 124]
+    assert [r["exit_code"] for r in results] == [2, 0, 124, 124]
     terminal_tool("true", task_id="harness", _host_local=True)  # Hermes' own control plane: never counted
     rows = _rows(tmp_path, contract.TERMINAL_OUTCOME_METRIC, "backend", "command_kind", "outcome")
     assert rows == sorted([
@@ -175,7 +173,7 @@ def test_real_guardrail_halt_reaches_the_metric(direct_runtime, tmp_path):
     agent._set_tool_guardrail_halt = lambda decision: AIAgent._set_tool_guardrail_halt(agent, decision)
     for i in range(8):
         AIAgent._append_guardrail_observation(
-            agent, "terminal", {"command": "echo ok"}, '{"exit_code": 0, "output": "ok"}', failed=False,
+            agent, "terminal", {"command": "false"}, '{"exit_code": 1, "error": "boom"}', failed=True,
             tool_call_id=f"c{i}",
         )
     # #96247: the identical-call streak steers (the turn goes on) and still meters as a detected loop.

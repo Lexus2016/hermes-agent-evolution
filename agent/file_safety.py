@@ -9,19 +9,20 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import posixpath
 import re
 import socket
 from contextlib import suppress
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Optional
+from typing import Optional
 
 from hermes_cli.home_data_layout import (
-    CREDENTIAL_STORE_DIRS, HERMES_PROTECTED_SUBPATHS, HOME_ENV_FILES, SECRET_CACHE_STORES)
+    CREDENTIAL_STORE_DIRS, HERMES_PROTECTED_SUBPATHS, HOME_ENV_FILES, PROXY_TOKEN_FILE, SECRET_CACHE_STORES)
 from hermes_platform.host.facts import os_family
 
 
-# The bundled google-workspace skill's OAuth stores at the HERMES_HOME root: the live refresh token,
+# The google-workspace skill's OAuth stores at the HERMES_HOME root: the live refresh token,
 # the OAuth client secret and the in-flight PKCE exchange state. Only the skill's own scripts touch
 # them (direct file I/O, never through these guards); terminal_backends.credential_files still mounts the two
 # the skill declares in required_credential_files.
@@ -95,15 +96,35 @@ def deny_path_under(resolved: str | Path, base: str | Path) -> bool:
     return target == root or target.startswith(root.rstrip(os.sep) + os.sep)
 
 
+_PSEUDO_FILESYSTEM_WRITE_ROOTS = ("/dev", "/proc", "/sys")
+# Ordinary tmpfs scratch under /dev that programs legitimately write files into.
+_DEV_SCRATCH_ROOT = "/dev/shm"
+
+
+def is_pseudo_filesystem_write_path(path: str) -> bool:
+    """True for a /dev, /proc or /sys mutation target (no filesystem I/O)."""
+    raw = str(path)
+    if not raw.startswith("/"):
+        return False
+    normalized = "/" + posixpath.normpath(raw).lstrip("/")
+    # The exemption compares exactly: deny_key folds case, which may widen a deny list, never an exemption.
+    if normalized == _DEV_SCRATCH_ROOT or normalized.startswith(_DEV_SCRATCH_ROOT + "/"):
+        return False
+    key = deny_key(normalized)
+    return any(key == deny_key(root) or key.startswith(deny_key(root) + "/") for root in _PSEUDO_FILESYSTEM_WRITE_ROOTS)
+
+
 def _is_under(resolved: str | Path, base: str | Path) -> bool:
-    """True when ``resolved`` equals ``base`` or lies below it (both already resolved);
-    ``Path`` inputs use ``relative_to`` (platform semantics), ``str`` a realpath prefix test."""
-    if isinstance(resolved, Path):
-        try:
-            return resolved.relative_to(base) is not None
-        except ValueError:
+    """True when ``resolved`` equals ``base`` or lies below it (stdlib-only for python -S bootstrap)."""
+    try:
+        path_str, root_str = os.fspath(resolved), os.fspath(base)
+        if not path_str or not root_str:
             return False
-    return resolved == base or resolved.startswith(str(base) + os.sep)
+        target = Path(os.path.normpath(path_str))
+        root = Path(os.path.normpath(root_str))
+        return ".." not in target.relative_to(root).parts
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
 
 
 def _resolve_target(path: str) -> Optional[Path]:
@@ -149,20 +170,6 @@ def _homes_and_resolved(path: str) -> tuple[set[str], str]:
     from terminal_backends.hosted_scope import sandbox_lexical_path
     lexical = sandbox_lexical_path(path)
     return _guard_homes(path), lexical if lexical is not None else os.path.realpath(os.path.expanduser(str(path)))
-
-
-_ACTIVE_VERIFICATION_SCOPE: Any = None
-
-
-def set_active_verification_scope(scope: Any) -> None:
-    """Set the active VerificationScope for least-agency boundary enforcement."""
-    global _ACTIVE_VERIFICATION_SCOPE
-    _ACTIVE_VERIFICATION_SCOPE = scope
-
-
-def get_active_verification_scope() -> Any:
-    """Return the currently active VerificationScope, or None if unbounded."""
-    return _ACTIVE_VERIFICATION_SCOPE
 
 
 # ---------------------------------------------------------------------------
@@ -279,7 +286,6 @@ def get_nt_namespace_error(path: str, *, verb: str = "Access") -> Optional[str]:
     )
 
 
-
 def build_write_denied_paths(home: str) -> set[str]:
     """Return exact sensitive paths that must never be written."""
     # ``~/.ssh/config`` is deliberately NOT hard-denied: no key bytes, and editing
@@ -302,7 +308,7 @@ def build_write_denied_paths(home: str) -> set[str]:
     hermes_files = (
         *HOME_ENV_FILES, ".anthropic_oauth.json",
         os.path.join("auth", "google_oauth.json"), *GOOGLE_WORKSPACE_CREDENTIAL_FILES,
-        *SECRET_CACHE_STORES,
+        *SECRET_CACHE_STORES, PROXY_TOKEN_FILE,
     )
     paths = [
         *(os.path.join(home, *f) for f in home_files),
@@ -318,7 +324,36 @@ HOME_CREDENTIAL_FILES = (".netrc", "_netrc", ".pgpass", ".npmrc", ".pypirc", ".g
 
 # Home-relative credential directories (POSIX paths). Also dropped from profile exports (hermes_cli.profiles)
 # and hidden by the dashboard Files API.
-HOME_CREDENTIAL_DIRS = (".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure", ".config/gh", ".config/gcloud")
+HOME_CREDENTIAL_DIRS = (".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure", ".codex", ".config/gh", ".config/gcloud")
+
+
+# Basename globs (matched case-folded) that name credential material wherever it sits. Outbound uploads
+# refuse or skip them under every root, including operator-allowed ones (agent.outbound_files).
+CREDENTIAL_NAME_GLOBS = (
+    ".env*", ".envrc", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*",
+    "*_history", *HOME_CREDENTIAL_FILES)
+
+
+def is_credential_name(name: str) -> bool:
+    """True when basename ``name`` matches ``CREDENTIAL_NAME_GLOBS`` (case-folded, like ``is_project_env_basename``)."""
+    import fnmatch
+    folded = name.casefold()
+    return any(fnmatch.fnmatchcase(folded, glob) for glob in CREDENTIAL_NAME_GLOBS)
+
+
+def credential_locations() -> tuple[frozenset[str], tuple[str, ...]]:
+    """``(files, dirs)`` as ``deny_key`` text: every resolved home credential store plus the Hermes credential
+    files and directories of every Hermes home, for callers that vet many paths against one snapshot."""
+    files, dirs = resolved_home_credential_stores()
+    for home in _credential_store_dirs():
+        files.update(os.path.realpath(home / name) for name in _CREDENTIAL_FILE_NAMES)
+        dirs.extend(os.path.realpath(home / entry[0]) for entry in _READ_DENIED_DIRS)
+    return frozenset(map(deny_key, files)), tuple(map(deny_key, dirs))
+
+
+def is_broad_root(resolved: str) -> bool:
+    """True for ``/`` (or a drive root) and every guard home: never a sensible tree to send anywhere."""
+    return os.path.dirname(resolved) == resolved or resolved in _guard_homes()
 
 
 def hermes_credential_homes() -> list[Path]:
@@ -376,7 +411,7 @@ def _approval_paths_by_key(home: str) -> dict[str, str]:
 
 
 def _classify_write_denial(path: str, *, entry: bool = False) -> Optional[str]:
-    """Return ``'credential'``, ``'safe_root'``, ``'nt_namespace'``, or ``None`` if writes are allowed.
+    """Return a credential, safe-root, device, or NT-namespace denial, else None.
 
     ``entry=True`` is for ops that unlink/rename the directory entry itself (a
     symlink, not its target): the entry — parent realpath'd, final component
@@ -387,6 +422,8 @@ def _classify_write_denial(path: str, *, entry: bool = False) -> Optional[str]:
     if is_nt_namespace_path(path):
         return "nt_namespace"
     path = local_drive_spelling(path)
+    if is_pseudo_filesystem_write_path(os.path.expanduser(path)):
+        return "device"
     homes, resolved = _homes_and_resolved(path)
 
     # The runtime's own interpreter/venv is never agent-writable (an overwrite
@@ -408,6 +445,8 @@ def _classify_write_denial(path: str, *, entry: bool = False) -> Optional[str]:
 
 def _classify_resolved_write_denial(homes: set[str], resolved: str) -> Optional[str]:
     """Credential / protected-subpath / safe-root verdict for an already-resolved path."""
+    if is_pseudo_filesystem_write_path(resolved):
+        return "device"
     # Only ``~/.ssh/config`` skips the credential deny (so the ``.ssh/`` prefix doesn't swallow it)
     # and reaches the approval prompt. Shell rc files need no exemption, and granting one would let
     # ``~/.bashrc`` -> ``~/.ssh/authorized_keys`` turn the credential deny into a shell_rc_write
@@ -431,34 +470,6 @@ def _classify_resolved_write_denial(homes: set[str], resolved: str) -> Optional[
     if safe_roots and not any(_is_under(resolved, root) for root in safe_roots):
         return "safe_root"
 
-    return _verification_scope_denial(resolved, mode="write")
-
-
-def _verification_scope_denial(resolved: str | Path, *, mode: str) -> Optional[str]:
-    """Fail closed when an active scope cannot be evaluated; optional when unset."""
-    scope = _ACTIVE_VERIFICATION_SCOPE
-    if scope is None:
-        return None
-    try:
-        from agent.verification_scope import VerificationScopeEnforcer
-    except ImportError:
-        return "verification_scope_unavailable"
-    except Exception:
-        # An active check must not turn import-time initialization errors into permission.
-        return "verification_scope_error"
-    try:
-        ok, _ = VerificationScopeEnforcer(scope).check_file_access(resolved, mode=mode)
-    except Exception:
-        # Exceptions may contain sensitive paths or credentials; expose only a safe reason.
-        return "verification_scope_error"
-    return None if ok else "verification_scope"
-
-
-def _verification_scope_check_error(denial: str, *, verb: str) -> Optional[str]:
-    if denial == "verification_scope_unavailable":
-        return f"{verb} denied: active verification scope checker is unavailable. Restore the checker and retry."
-    if denial == "verification_scope_error":
-        return f"{verb} denied: active verification scope could not be evaluated. Repair the checker and retry."
     return None
 
 
@@ -471,14 +482,6 @@ def get_write_denied_error(path: str, *, verb: str = "Write", entry: bool = Fals
     """Return a user/model-facing error when writes to ``path`` are blocked
     (``entry``: see :func:`_classify_write_denial`)."""
     denial = _classify_write_denial(path, entry=entry)
-    if denial is None:
-        return None
-    check_error = _verification_scope_check_error(denial, verb=verb)
-    if check_error:
-        return check_error
-    if denial == "verification_scope":
-        scope_name = getattr(_ACTIVE_VERIFICATION_SCOPE, "name", "active_scope")
-        return f"{verb} denied: '{path}' violates active verification scope ({scope_name})."
     if denial == "safe_root":
         roots_display = os.pathsep.join(sorted(get_safe_write_roots()))
         return (
@@ -487,6 +490,8 @@ def get_write_denied_error(path: str, *, verb: str = "Write", entry: bool = Fals
         )
     if denial == "nt_namespace":
         return get_nt_namespace_error(path, verb=verb)
+    if denial == "device":
+        return f"{verb} denied: '{path}' is a device or kernel pseudo-filesystem path."
     return f"{verb} denied: '{path}' is a protected system/credential file." if denial else None
 
 
@@ -524,7 +529,7 @@ _DID_SUFFIX = (
 _CREDENTIAL_FILE_NAMES = (
     "auth.json", "auth.json.corrupt", "auth.lock", ".anthropic_oauth.json", *HOME_ENV_FILES,
     "webhook_subscriptions.json",
-    os.path.join("auth", "google_oauth.json"), *SECRET_CACHE_STORES,
+    os.path.join("auth", "google_oauth.json"), *SECRET_CACHE_STORES, PROXY_TOKEN_FILE,
     *GOOGLE_WORKSPACE_CREDENTIAL_FILES,
 )
 
@@ -649,36 +654,19 @@ def get_read_block_error(path: str) -> Optional[str]:
                 "is a secret-bearing environment file and cannot be read to prevent credential "
                 "leakage. If you need to check the file structure, read .env.example instead." + _DID_SUFFIX
             )
-    if reason:
-        return f"Access denied: {path} {reason}"
-
-    denial = _verification_scope_denial(resolved, mode="read")
-    if denial:
-        check_error = _verification_scope_check_error(denial, verb="Access")
-        if check_error:
-            return check_error
-        scope_name = getattr(_ACTIVE_VERIFICATION_SCOPE, "name", "active_scope")
-        return f"Access denied: '{path}' violates active verification scope ({scope_name})."
-
-    return None
+    return f"Access denied: {path} {reason}" if reason else None
 
 
 def raise_if_read_blocked(path: str) -> None:
     """Raise ``ValueError`` if ``path`` is a denied Hermes read (see ``get_read_block_error``).
 
     Shared chokepoint for provider input-loading sites (e.g. image-gen local
-    paths). Without an active verification scope, unexpected internal errors
-    retain best-effort loading. An active scope fails closed; real blocks propagate.
+    paths). Best-effort: unexpected internal errors no-op rather than break
+    local-file loading; a real block still propagates.
     """
     try:
         blocked = get_read_block_error(path)
     except Exception:
-        if _ACTIVE_VERIFICATION_SCOPE is not None:
-            raise ValueError(
-                _verification_scope_check_error(
-                    "verification_scope_error", verb="Access"
-                )
-            ) from None
         return
     if blocked:
         raise ValueError(blocked)

@@ -485,6 +485,41 @@ class TestWriteClaudeCodeCredentials:
         assert data["otherField"] == "keep-me"
         assert data["claudeAiOauth"]["accessToken"] == "new-tok"
 
+    def test_preserves_claude_code_subscription_metadata(self, tmp_path, monkeypatch):
+        """Regression for #83338: a Hermes refresh replaced the whole ``claudeAiOauth`` object,
+        dropping ``subscriptionType``/``rateLimitTier``, so Claude Code fell back to API billing
+        (``claude auth status``: ``subscriptionType: null``) until the user ran ``/login`` again."""
+        monkeypatch.setattr("agent.anthropic_credentials.Path.home", lambda: tmp_path)
+        cred_file = tmp_path / ".claude" / ".credentials.json"
+        cred_file.parent.mkdir()
+        cred_file.write_text(json.dumps({"claudeAiOauth": {
+            "accessToken": "old-tok", "refreshToken": "old-ref", "expiresAt": 1,
+            "refreshTokenExpiresAt": 2, "scopes": ["user:inference", "user:profile"],
+            "subscriptionType": "pro", "rateLimitTier": "default_claude_ai",
+            "accountUuid": "acct", "organizationUuid": "org", "subscriptionTypeSource": "profile",
+        }}))
+        _write_claude_code_credentials("new-tok", "new-ref", 99999, spent_refresh_token="old-ref")
+        oauth = json.loads(cred_file.read_text())["claudeAiOauth"]
+        assert oauth == {
+            "accessToken": "new-tok", "refreshToken": "new-ref", "expiresAt": 99999,
+            "scopes": ["user:inference", "user:profile"],
+            "subscriptionType": "pro", "rateLimitTier": "default_claude_ai",
+            "accountUuid": "acct", "organizationUuid": "org", "subscriptionTypeSource": "profile",
+        }  # refreshTokenExpiresAt described the spent refresh token, so it must not survive
+
+    def test_explicit_scopes_replace_stored_scopes_and_keep_metadata(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("agent.anthropic_credentials.Path.home", lambda: tmp_path)
+        cred_file = tmp_path / ".claude" / ".credentials.json"
+        cred_file.parent.mkdir()
+        cred_file.write_text(json.dumps({"claudeAiOauth": {
+            "accessToken": "old", "refreshToken": "old", "expiresAt": 1,
+            "scopes": ["user:profile"], "subscriptionType": "max",
+        }}))
+        _write_claude_code_credentials("tok", "ref", 5, scopes=["user:inference"], spent_refresh_token="old")
+        oauth = json.loads(cred_file.read_text())["claudeAiOauth"]
+        assert oauth["scopes"] == ["user:inference"]
+        assert oauth["subscriptionType"] == "max"
+
     @pytest.mark.platforms("posix")  # POSIX mode bits not enforced on Windows
     def test_credentials_file_created_with_0o600(self, tmp_path, monkeypatch):
         """Refreshed Claude Code credentials must land on disk at 0o600.
@@ -1617,104 +1652,6 @@ class TestReplayAllBlankFallback:
         result = self._convert(msg)
         texts = [b for b in result["content"] if b.get("type") == "text"]
         assert texts == [{"type": "text", "text": "(empty)"}]
-
-
-class TestServerSideCompaction:
-    """Server-side compaction (compact_20260112) on native Anthropic 4.6+."""
-
-    def _build(self, model, base_url=None):
-        from agent.anthropic_adapter import build_anthropic_kwargs
-
-        return build_anthropic_kwargs(
-            model=model,
-            messages=[{"role": "user", "content": "hi"}],
-            tools=None,
-            max_tokens=4096,
-            reasoning_config=None,
-            base_url=base_url,
-        )
-
-    def test_native_adaptive_claude_enables_compaction(self):
-        from agent.anthropic_adapter import _COMPACTION_BETA
-
-        kwargs = self._build("claude-opus-4-6")
-        assert kwargs["context_management"] == {
-            "edits": [{"type": "compact_20260112"}]
-        }
-        beta_header = (kwargs.get("extra_headers") or {}).get("anthropic-beta", "")
-        assert _COMPACTION_BETA in beta_header
-
-    def test_native_adaptive_claude_sonnet_enables_compaction(self):
-        kwargs = self._build("claude-sonnet-4-6")
-        assert kwargs["context_management"] == {
-            "edits": [{"type": "compact_20260112"}]
-        }
-
-    def test_third_party_endpoint_skips_compaction(self):
-        """MiniMax/Kimi/Foundry must not receive the Anthropic beta/param."""
-        for base_url in (
-            "https://api.minimax.io/anthropic/v1",
-            "https://api.kimi.com/coding",
-        ):
-            kwargs = self._build("claude-opus-4-6", base_url=base_url)
-            assert "context_management" not in kwargs
-            beta_header = (kwargs.get("extra_headers") or {}).get(
-                "anthropic-beta", ""
-            )
-            assert "compact-2026-01-12" not in beta_header
-
-    def test_legacy_manual_thinking_claude_skips_compaction(self):
-        """Claude 3.x / 4.5 (manual thinking) predate the compaction API."""
-        for model in ("claude-sonnet-4-5", "claude-3-5-sonnet"):
-            kwargs = self._build(model)
-            assert "context_management" not in kwargs
-
-    def test_disabled_via_config_skips_compaction(self):
-        from agent import anthropic_adapter
-
-        with patch.object(anthropic_adapter, "_compaction_config", return_value=(False, "")):
-            kwargs = self._build("claude-opus-4-6")
-        assert "context_management" not in kwargs
-        beta_header = (kwargs.get("extra_headers") or {}).get("anthropic-beta", "")
-        assert "compact-2026-01-12" not in beta_header
-
-    def test_custom_instructions_added(self):
-        from agent import anthropic_adapter
-
-        with patch.object(
-            anthropic_adapter,
-            "_compaction_config",
-            return_value=(True, "Preserve code snippets and technical decisions."),
-        ):
-            kwargs = self._build("claude-opus-4-6")
-        assert kwargs["context_management"] == {
-            "edits": [
-                {
-                    "type": "compact_20260112",
-                    "instructions": "Preserve code snippets and technical decisions.",
-                }
-            ]
-        }
-
-    def test_compaction_beta_merges_with_fast_mode_beta(self):
-        """Compaction + fast-mode beta headers must co-exist in one header."""
-        from agent.anthropic_adapter import (
-            _COMPACTION_BETA,
-            _FAST_MODE_BETA,
-            build_anthropic_kwargs,
-        )
-
-        kwargs = build_anthropic_kwargs(
-            model="claude-opus-4-8",
-            messages=[{"role": "user", "content": "hi"}],
-            tools=None,
-            max_tokens=4096,
-            reasoning_config=None,
-            fast_mode=True,
-        )
-        beta_header = (kwargs.get("extra_headers") or {}).get("anthropic-beta", "")
-        assert _COMPACTION_BETA in beta_header
-        assert _FAST_MODE_BETA in beta_header
 
 
 def _find_blank_text_blocks(messages):

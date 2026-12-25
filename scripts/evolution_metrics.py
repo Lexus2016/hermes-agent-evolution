@@ -25,6 +25,7 @@ evolution_funnel.load_records (single source of truth for reading the log).
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
 from pathlib import Path
@@ -32,6 +33,8 @@ from typing import Any, Dict, List, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from evolution_funnel import is_evolution_halted, load_records
+
+logger = logging.getLogger(__name__)
 
 
 def _int(rec: dict[str, Any], key: str) -> int:
@@ -173,6 +176,7 @@ def compute_health(
         )
         flags.extend(gate_flags(gate_rates))
     except Exception:
+        logger.debug("compute_health: using the fallback after an error", exc_info=True)
         gate_rates = {}
 
     return {

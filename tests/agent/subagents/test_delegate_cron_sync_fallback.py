@@ -93,12 +93,7 @@ def test_cron_sync_fallback_returns_and_spawns_no_review_fork(monkeypatch):
     background-review fork (``fork_constructed`` fires).  With the
     ``_delegate_depth`` guard the fork is never built, removing the wedge site
     entirely, and ``delegate_task`` returns the child's result promptly.
-
-    Fork note: shallow-result auto-retry is disabled for this test — the mock
-    child legitimately completes with a narration-only summary, and this test
-    exercises the delivery path, not the shallow-result heuristic.
     """
-    monkeypatch.setattr("agent.subagents.spawn._get_shallow_retry_budget", lambda: 0)
     fork_spawned = threading.Event()
     release_fork = threading.Event()
 
@@ -167,10 +162,7 @@ def test_cron_sync_fallback_returns_and_spawns_no_review_fork(monkeypatch):
         results = parsed["results"]
         assert len(results) == 1
         assert results[0]["status"] == "completed"
-        # Trivial narration is not shallow (#102 flags evidence-seeking goals
-        # only). The delivery contract is the child's own output in the summary.
-        assert results[0].get("shallow_result") is not True
-        assert results[0]["summary"].endswith("child work done")
+        assert results[0]["summary"] == "child work done"
 
         # 2) The wedge site must not exist at all: a delegated child
         #    (_delegate_depth > 0) must never spawn the automatic background

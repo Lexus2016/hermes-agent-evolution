@@ -27,10 +27,13 @@ Pure, deterministic, import-safe, no LLM, no IO. The judge signature reuses
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import Any, List, Sequence, Tuple
 
 from evolution.lib.rubric_forge import RubricJudge
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "DECISION_ACCEPT",
@@ -128,6 +131,7 @@ def _verdict_breakdown(
         try:
             accepted = bool(judge(candidate, ex))
         except Exception:
+            logger.debug("_verdict_breakdown: skipping one entry after an error", exc_info=True)
             continue  # unknown outcome: count as neither fixed nor regressed
         if not lb and not accepted:
             fixed += 1  # previously-failing, now correctly rejected
@@ -189,6 +193,10 @@ def grasp_regression_gate(
             baseline, probe_ex, probe_lb, judge
         )
     except Exception:
+        logger.warning(
+            "grasp gate: baseline could not be judged; counting zero baseline regressions",
+            exc_info=True,
+        )
         baseline_regressed = 0
     hard_budget = max(regression_budget, baseline_regressed)
 

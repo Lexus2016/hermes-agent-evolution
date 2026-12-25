@@ -22,6 +22,7 @@ arm_source_redirect() {
   # serve.git publishes commits on main, not releases: HEAD's installer would otherwise
   # install the latest stable release its tags name. Older installers ignore the variable.
   export HERMES_INSTALL_CHANNEL=main
+  export HERMES_REPO_URL="$https"
   [ "$(git -C "$repo" remote get-url origin)" = "file://$serve" ] \
     || fail 'git URL redirect did not reach the staged repository'
 

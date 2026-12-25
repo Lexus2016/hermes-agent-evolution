@@ -112,7 +112,7 @@ class CompressionTriggerEvaluator:
     def evaluate(
         self,
         token_count: int,
-        messages: list[dict[str, Any]],
+        messages: list[dict[str, Any]] | None,
         compression_count: int,
     ) -> CompressionTrigger:
         """Return the trigger that applies, or ``NONE``."""

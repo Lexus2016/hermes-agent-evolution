@@ -32,40 +32,6 @@ except ImportError:
 # Test 1: Tool resolution includes terminal + file tools
 # =========================================================================
 
-class TestToolResolution:
-    """Verify get_tool_definitions returns all expected tools for eval."""
-
-    def test_terminal_and_file_toolsets_resolve_all_tools(self):
-        """enabled_toolsets=['terminal', 'file'] should produce 6 tools."""
-        from unittest.mock import patch as _patch
-
-        from model_tools import get_tool_definitions
-        from tools.deferral import ToolSearchConfig
-
-        # Pin the RESOLUTION contract independent of deferral policy —
-        # #97979 defers process_manage by default (legacy defer: [] override).
-        _legacy = ToolSearchConfig.from_raw({"enabled": "on", "defer": []})
-        with _patch("tools.deferral.load_config", return_value=_legacy), \
-             _patch("tools.deferral.load_config_readonly", return_value=_legacy):
-            tools = get_tool_definitions(
-                enabled_toolsets=["terminal", "file"],
-                quiet_mode=True,
-            )
-        names = {t["function"]["name"] for t in tools}
-        expected = {"terminal", "process_manage", "read_file", "write_file", "search_files", "patch", "repo_map"}
-        assert expected == names, f"Expected {expected}, got {names}"
-
-    def test_terminal_tool_present(self):
-        """The terminal tool must be present (not silently dropped)."""
-        from tools.schemas import get_tool_definitions
-        tools = get_tool_definitions(
-            enabled_toolsets=["terminal", "file"],
-            quiet_mode=True,
-        )
-        names = [t["function"]["name"] for t in tools]
-        assert "terminal" in names, f"terminal tool missing! Only got: {names}."
-
-
 # =========================================================================
 # Test 2-4: CWD handling for container backends
 # =========================================================================

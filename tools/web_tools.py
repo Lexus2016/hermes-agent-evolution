@@ -12,8 +12,7 @@ Debug: ``WEB_TOOLS_DEBUG=true`` writes ``logs/web_tools_debug_<UUID>.json``.
 import json
 import logging
 import os
-import threading
-from typing import List, Dict, Any, Optional
+from typing import Any, List, Optional, overload
 # Per-vendor client cache slots; plugins read/write these via tools.web_tools (tests reset them to None).
 _firecrawl_client = _firecrawl_client_config = _parallel_client = _async_parallel_client = _exa_client = None
 
@@ -21,12 +20,7 @@ from plugins.web.firecrawl.provider import _is_tool_gateway_ready, check_firecra
 from tools.debug_helpers import DebugSession
 from tools.tool_backend_helpers import NOUS_MANAGED_PROVIDER, read_selection, selection_exists
 from utils.url_safety import async_is_safe_url
-from tools.web_tools_rescue import (
-    _keyless_rescue_enabled,
-    _managed_search_fallback,
-    _rescue_eligible,
-    _rescue_search,
-)
+from tools.web_tools_rescue import _managed_search_fallback, _rescue_eligible, _rescue_search
 from tools.web_tools_truncate import _effective_char_limit, _trim_results, _truncate_results, convert_base64_images_to_links
 from tools.web_tools_extract import (
     _extract_safe_urls, _merge_in_order, _no_provider_error, _resolve_extract_provider, _result_entry,
@@ -46,8 +40,12 @@ def _env_value(name: str) -> str:
     Without this, a config-only ``SEARXNG_URL`` (or any provider key) leaves the backend auto-detect cascade
     and ``check_web_api_key()`` blind to it. See #34290.
     """
-    from agent.web_search_provider import get_provider_env
-    return get_provider_env(name)
+    try:
+        from hermes_cli.config import get_env_value
+        val = get_env_value(name)
+    except Exception:
+        val = None
+    return ((os.getenv(name, "") if val is None else val) or "").strip()
 
 
 def _has_env(name: str) -> bool:
@@ -196,7 +194,7 @@ def _get_extract_backend() -> str:
 def _ddgs_package_importable() -> bool:
     """ddgs is the only backend gated on package presence; single symbol so tests can patch it."""
     try:
-        import ddgs
+        import ddgs  # ty: ignore[import-not-found]  # optional dependency probed at runtime
         return True
     except ImportError:
         return False
@@ -291,6 +289,14 @@ def _ensure_web_plugins_loaded() -> None:
         logger.warning("Web plugin discovery failed (non-fatal): %s", exc)
 
 
+@overload
+def _finish_debug(call_name: str, debug_call_data: dict, error_msg: None = None) -> None: ...
+
+
+@overload
+def _finish_debug(call_name: str, debug_call_data: dict, error_msg: str) -> str: ...
+
+
 def _finish_debug(call_name: str, debug_call_data: dict, error_msg: Optional[str] = None) -> Optional[str]:
     """Log the call into the debug session; with *error_msg*, record it and return its ``tool_error`` envelope."""
     if error_msg is not None:
@@ -301,130 +307,7 @@ def _finish_debug(call_name: str, debug_call_data: dict, error_msg: Optional[str
     return None if error_msg is None else tool_error(error_msg)
 
 
-
-DEFAULT_WEB_SEARCH_STREAK_THRESHOLD = 5
-_web_search_default_key = "_default_"
-_web_search_streak: dict[str, int] = {}
-_web_search_lock = threading.Lock()
-
-
-def _web_search_streak_key(session_id: Optional[str]) -> Optional[str]:
-    if session_id is None:
-        return None
-    session_id = session_id.strip()
-    if not session_id:
-        return _web_search_default_key
-    return session_id
-
-
-def _get_web_search_streak_threshold() -> int:
-    """Resolve the consecutive-search threshold from config, clamped 0..20."""
-    try:
-        configured = _load_web_config().get("search_streak_threshold")
-        if configured is not None:
-            return max(0, min(int(configured), 20))
-    except (TypeError, ValueError):
-        pass
-    return DEFAULT_WEB_SEARCH_STREAK_THRESHOLD
-
-
-def note_web_search(session_id: Optional[str]) -> int:
-    """Increment the consecutive web_search streak for ``session_id``."""
-    key = _web_search_streak_key(session_id)
-    if key is None:
-        return 0
-    with _web_search_lock:
-        _web_search_streak[key] = _web_search_streak.get(key, 0) + 1
-        return _web_search_streak[key]
-
-
-def reset_web_search_streak(session_id: Optional[str]) -> None:
-    """Reset the streak — the model acted on (or abandoned) results."""
-    key = _web_search_streak_key(session_id)
-    if key is None:
-        return
-    with _web_search_lock:
-        _web_search_streak.pop(key, None)
-
-
-def _web_search_fallback_directive(streak: int) -> str:
-    """The nudge appended to a web_search result when the streak is high."""
-    return (
-        f"You have run web_search {streak} times in a row without an intervening "
-        "action. STOP re-querying and either: (a) synthesize the results you "
-        "already have into a decision or write, (b) extract a specific page "
-        "with web_extract to get full content, or (c) try a fundamentally "
-        "different approach (terminal, files, or direct action) instead of "
-        "another web search."
-    )
-
-
-def _search_backend_fallback_chain() -> list[str]:
-    """Parse ``web.search_backend_fallback_chain`` from config.yaml.
-
-    Returns a list of backend names (stripped, lower-cased) after the
-    currently active backend. If unset or empty, returns [].
-    """
-    raw = (_load_web_config().get("search_backend_fallback_chain") or "").strip()
-    if not raw:
-        return []
-    return [b.strip().lower() for b in raw.split(",") if b.strip()]
-
-
-def _search_with_fallbacks(
-    provider: Any,
-    query: str,
-    limit: int,
-    backend: str,
-) -> dict[str, Any]:
-    """Execute ``provider.search`` and, if it fails or returns empty, try the
-    configured fallback chain. Returns the first successful non-empty result,
-    or the last attempted provider's error. The returned dict includes a
-    ``provider`` key naming the backend that produced the answer.
-    """
-    from agent.web_search_registry import get_provider as _wsp_get_provider
-
-    tried = [backend]
-    result = provider.search(query, limit)
-    if result.get("success") and result.get("data", {}).get("web"):
-        result["provider"] = backend
-        return result
-
-    for fallback in _search_backend_fallback_chain():
-        if fallback in tried:
-            continue
-        fb_provider = _wsp_get_provider(fallback)
-        if fb_provider is None or not fb_provider.supports_search():
-            logger.debug(
-                "Fallback search backend '%s' is not registered/available", fallback
-            )
-            continue
-        tried.append(fallback)
-        logger.info(
-            "Web search fallback to %s: '%s' (limit: %d)", fallback, query, limit
-        )
-        result = fb_provider.search(query, limit)
-        if result.get("success") and result.get("data", {}).get("web"):
-            result["provider"] = fallback
-            return result
-
-    # Preserve the original provider's error (or empty success) but label it.
-    result["provider"] = backend
-    if result.get("success") and not result.get("data", {}).get("web"):
-        result["success"] = False
-        result["error"] = (
-            f"Search backend '{backend}' returned no results and no fallback "
-            "chain produced results. Configure an alternative search_backend "
-            "or search_backend_fallback_chain in config.yaml."
-        )
-    return result
-
-
-def _get_extract_char_limit() -> int:
-    return _effective_char_limit(None)
-
-
-def web_search_tool(query: str, limit: int = 5, session_id: Optional[str] = None) -> str:
+def web_search_tool(query: str, limit: int = 5) -> str:
     """Search the web via the configured backend.
 
     Returns a JSON string ``{"success": bool, "data": {"web": [{"title", "url", "description", "position"},
@@ -449,7 +332,7 @@ def web_search_tool(query: str, limit: int = 5, session_id: Optional[str] = None
             return tool_error("Interrupted", success=False)
         # Sync only — every provider's search() is sync.
         _ensure_web_plugins_loaded()
-        from agent.web_search_registry import get_active_search_provider, get_provider as _wsp_get_provider
+        from agent.web_search_registry import get_active_search_provider, get_provider as _wsp_get_provider  # ty: ignore[missing-module-member]  # dynamically exported by ProviderRegistry.export(globals())
         backend = _get_search_backend()
         provider = _wsp_get_provider(backend) if backend else None
         if provider is None or not provider.supports_search():
@@ -467,12 +350,8 @@ def web_search_tool(query: str, limit: int = 5, session_id: Optional[str] = None
             logger.info("Web search via %s: '%s' (limit: %d)", provider.name, query, limit)
             response_data = _memoized_search(provider, query, limit)
 
-        streak = note_web_search(session_id)
-        threshold = _get_web_search_streak_threshold()
-        if threshold > 0 and streak >= threshold and response_data.get("success"):
-            response_data["fallback_directive"] = _web_search_fallback_directive(streak)
-
-        debug_call_data["results_count"] = len(response_data.get("data", {}).get("web", []))
+        data_block = response_data.get("data")
+        debug_call_data["results_count"] = len(data_block.get("web", [])) if isinstance(data_block, dict) else 0
         result_json = json.dumps(response_data, indent=2, ensure_ascii=False)
         debug_call_data["final_response_size"] = len(result_json)
         _finish_debug("web_search_tool", debug_call_data)
@@ -692,11 +571,7 @@ WEB_EXTRACT_SCHEMA = {
 
 registry.register(
     name="web_search", toolset="web", schema=WEB_SEARCH_SCHEMA,
-    handler=lambda args, **kw: web_search_tool(
-        args.get("query", ""),
-        limit=args.get("limit", 5),
-        session_id=kw.get("session_id"),
-    ),
+    handler=lambda args, **kw: web_search_tool(args.get("query", ""), limit=args.get("limit", 5)),
     check_fn=check_web_api_key, requires_env=_web_requires_env(), emoji="🔍",
     max_result_size_chars=100_000,
 )

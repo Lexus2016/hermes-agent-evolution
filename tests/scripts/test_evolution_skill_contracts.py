@@ -44,19 +44,22 @@ def repo(tmp_path):
     return tmp_path, target, git("rev-parse", "HEAD")
 
 
+REGRESSIONS = {
+    "delete": lambda target: target.unlink(),
+    "rename": lambda target: target.rename(target.with_name("OLD.md")),
+    "remove_contract": lambda target: target.write_text(
+        "---\nname: example\ndescription: example\n---\nKeep sources.\n", encoding="utf-8"),
+    "replay": lambda target: target.write_text(
+        BASE.replace("version: 1", "version: 2").replace("applies_to: [research]", "applies_to: []"),
+        encoding="utf-8"),
+    "rewrite": lambda target: target.write_text(BASE + "Changed without version bump.\n", encoding="utf-8"),
+}
+
+
 @pytest.mark.parametrize("change", ["remove_contract", "delete", "rename", "rewrite", "replay"])
 def test_pre_pr_rejects_skill_only_regression_without_mutation(repo, change):
     root, target, base = repo
-    if change == "delete":
-        target.unlink()
-    elif change == "rename":
-        target.rename(target.with_name("OLD.md"))
-    elif change == "remove_contract":
-        target.write_text("---\nname: example\ndescription: example\n---\nKeep sources.\n", encoding="utf-8")
-    elif change == "replay":
-        target.write_text(BASE.replace("version: 1", "version: 2").replace("applies_to: [research]", "applies_to: []"), encoding="utf-8")
-    else:
-        target.write_text(BASE + "Changed without version bump.\n", encoding="utf-8")
+    REGRESSIONS[change](target)
     before = {p.relative_to(root): p.read_bytes() for p in root.glob("skills/**/*") if p.is_file()}
     assert check_repository_edits(root, base)
     assert main(["--repo-root", str(root), "--contract-base", base, "--changed-files", "skills/example/SKILL.md"]) == 1

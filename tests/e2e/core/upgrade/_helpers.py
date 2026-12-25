@@ -160,12 +160,13 @@ def isolated_env(
     return env
 
 
-def sandbox_argv(argv: Sequence[str], *, writable: Iterable[Path], cwd: Path | None = None,
-                 unshare_net: bool = False, ro_binds: Iterable[tuple[Path, Path]] = ()) -> list[str]:
+def sandbox_argv(argv: Sequence[str], *, writable: Iterable[Path], unshare_net: bool = False,
+                 ro_binds: Iterable[tuple[Path, Path]] = ()) -> list[str]:
     """Wrap ``argv`` in the bwrap sandbox (no-op when bubblewrap is unusable).
 
-    Opt-in: ``unshare_net`` gives the sandbox its own network namespace; ``ro_binds`` are
-    ``(host_path, sandbox_path)`` read-only overlays; ``cwd`` sets ``--chdir``.
+    Opt-in: ``unshare_net`` gives the sandbox its own network namespace (loopback only; the
+    hostile-network suites bridge their fakes in); ``ro_binds`` are ``(host_path, sandbox_path)``
+    read-only overlays (e.g. a CA bundle over the distro trust store).
     """
     if not BWRAP_OK:
         if unshare_net:
@@ -188,8 +189,6 @@ def sandbox_argv(argv: Sequence[str], *, writable: Iterable[Path], cwd: Path | N
         cmd += ["--ro-bind", str(src), str(dest)]
     if unshare_net:
         cmd += ["--unshare-net"]
-    if cwd is not None:
-        cmd += ["--chdir", str(Path(cwd).resolve())]
     cmd += ["--unshare-pid", "--proc", "/proc", "--die-with-parent", "--"]
     return cmd + list(argv)
 
@@ -207,7 +206,7 @@ def run(
 ) -> subprocess.CompletedProcess:
     """Run one sandboxed process to completion; kills the whole sandbox on timeout."""
     proc = subprocess.Popen(
-        sandbox_argv(argv, writable=writable, cwd=cwd, unshare_net=unshare_net, ro_binds=ro_binds),
+        sandbox_argv(argv, writable=writable, unshare_net=unshare_net, ro_binds=ro_binds),
         env=env, cwd=str(cwd), text=True,
         stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,

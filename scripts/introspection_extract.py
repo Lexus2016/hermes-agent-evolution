@@ -41,15 +41,15 @@ Output: a JSON digest to stdout (and optionally a file), a few KB max.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
-import sqlite3
 import sys
 import time
 from datetime import UTC, datetime, timedelta
 from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Mapping
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -68,6 +68,8 @@ except ImportError:
         aggregate_step_annotations,
         prelabel_step,
     )
+
+logger = logging.getLogger(__name__)
 
 
 def _tool_result_failed(content: Any) -> bool:
@@ -328,6 +330,45 @@ _SAFETY_GATE_ARM_RE = re.compile(
 )
 
 
+def _safety_gate_reason(envelope_reason: str, haystack: str) -> Optional[str]:
+    """The ``safety-gate-*`` tag of a gate block, or None for any other failure."""
+    if not (envelope_reason.startswith("safety-gate-") or re.search(
+        r"tool execution blocked by safety gate:", haystack, re.IGNORECASE
+    )):
+        return None
+    arm = _SAFETY_GATE_ARM_RE.search(haystack)
+    if arm:
+        return f"safety-gate-{arm.group('arm').lower()}"
+    return (
+        envelope_reason
+        if envelope_reason.startswith("safety-gate-")
+        else "safety-gate-blocked"
+    )
+
+
+#: First match wins, so the order is the priority.
+_FAILURE_REASON_PATTERNS = (
+    (_FILE_NOT_FOUND_RE, "file-not-found"),
+    (_PERMISSION_RE, "permission-denied"),
+    (_TIMEOUT_DETAIL_RE, "timeout"),
+    (_QUOTA_RE, "quota/billing"),
+    (_PARSE_RE, "parse-error"),
+    (_PATCH_OLD_STRING_EMPTY_RE, "patch-old-string-empty"),
+    (_PATCH_INDENTATION_MISMATCH_RE, "patch-indentation-mismatch"),
+    (_PATCH_AMBIGUOUS_RE, "patch-ambiguous"),
+    (_PATCH_NO_MATCH_RE, "patch-no-match"),
+    (_WRITE_SENSITIVE_PATH_RE, "write-sensitive-path"),
+    (_WRITE_PROTECTED_INSTRUCTION_RE, "write-protected-instruction"),
+    (_WRITE_BINARY_CONTENT_RE, "write-binary-content"),
+    (_WRITE_STALE_OVERWRITE_RE, "write-stale-overwrite"),
+    (_WRITE_INTERNAL_CONTENT_RE, "write-internal-content"),
+    (_WRITE_CROSS_PROFILE_RE, "write-cross-profile"),
+    (_WRITE_PATH_IS_DIRECTORY_RE, "write-path-is-directory"),
+    (_WRITE_CONTENT_TOO_LARGE_RE, "write-content-too-large"),
+    (_NO_MATCH_RE, "no-match"),
+)
+
+
 def _classify_failure_reason(content: Any) -> Optional[str]:
     """Sub-classify a *failed* tool result into a coarse reason tag (issue #1325).
 
@@ -379,54 +420,12 @@ def _classify_failure_reason(content: Any) -> Optional[str]:
             hints.append(v)
     haystack = " ".join(hints)
 
-    envelope_reason = str(data.get("reason", ""))
-    if envelope_reason.startswith("safety-gate-") or re.search(
-        r"tool execution blocked by safety gate:", haystack, re.IGNORECASE
-    ):
-        arm = _SAFETY_GATE_ARM_RE.search(haystack)
-        if arm:
-            return f"safety-gate-{arm.group('arm').lower()}"
-        return (
-            envelope_reason
-            if envelope_reason.startswith("safety-gate-")
-            else "safety-gate-blocked"
-        )
-    if _FILE_NOT_FOUND_RE.search(haystack):
-        return "file-not-found"
-    if _PERMISSION_RE.search(haystack):
-        return "permission-denied"
-    if _TIMEOUT_DETAIL_RE.search(haystack):
-        return "timeout"
-    if _QUOTA_RE.search(haystack):
-        return "quota/billing"
-    if _PARSE_RE.search(haystack):
-        return "parse-error"
-    if _PATCH_OLD_STRING_EMPTY_RE.search(haystack):
-        return "patch-old-string-empty"
-    if _PATCH_INDENTATION_MISMATCH_RE.search(haystack):
-        return "patch-indentation-mismatch"
-    if _PATCH_AMBIGUOUS_RE.search(haystack):
-        return "patch-ambiguous"
-    if _PATCH_NO_MATCH_RE.search(haystack):
-        return "patch-no-match"
-    if _WRITE_SENSITIVE_PATH_RE.search(haystack):
-        return "write-sensitive-path"
-    if _WRITE_PROTECTED_INSTRUCTION_RE.search(haystack):
-        return "write-protected-instruction"
-    if _WRITE_BINARY_CONTENT_RE.search(haystack):
-        return "write-binary-content"
-    if _WRITE_STALE_OVERWRITE_RE.search(haystack):
-        return "write-stale-overwrite"
-    if _WRITE_INTERNAL_CONTENT_RE.search(haystack):
-        return "write-internal-content"
-    if _WRITE_CROSS_PROFILE_RE.search(haystack):
-        return "write-cross-profile"
-    if _WRITE_PATH_IS_DIRECTORY_RE.search(haystack):
-        return "write-path-is-directory"
-    if _WRITE_CONTENT_TOO_LARGE_RE.search(haystack):
-        return "write-content-too-large"
-    if _NO_MATCH_RE.search(haystack):
-        return "no-match"
+    gate_reason = _safety_gate_reason(str(data.get("reason", "")), haystack)
+    if gate_reason is not None:
+        return gate_reason
+    for pattern, tag in _FAILURE_REASON_PATTERNS:
+        if pattern.search(haystack):
+            return tag
     if "exit_code" in data:
         return "non-zero-exit"
     return "other"
@@ -515,7 +514,7 @@ def _parse_timestamp(value: Any) -> Optional[float]:
     return parsed.timestamp()
 
 
-def _message_row_to_dict(row: sqlite3.Row) -> Optional[dict[str, Any]]:
+def _message_row_to_dict(row: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     """Convert a SessionDB messages row into the role-tagged dict scan_messages
     consumes (#399). Drops DB-only columns (session_id) but keeps
     the original id for ordering and timestamp for cutoff filtering (#3145)."""
@@ -526,13 +525,8 @@ def _message_row_to_dict(row: sqlite3.Row) -> Optional[dict[str, Any]]:
         obj["content"] = row["content"]
     if "tool_call_id" in row.keys():
         obj["tool_call_id"] = row["tool_call_id"]
-    if "tool_calls" in row.keys() and row["tool_calls"] is not None:
-        try:
-            parsed = json.loads(row["tool_calls"])
-            if isinstance(parsed, list):
-                obj["tool_calls"] = parsed
-        except ValueError:
-            pass
+    if row.get("tool_calls"):
+        obj["tool_calls"] = list(row["tool_calls"])
     if "tool_name" in row.keys():
         obj["tool_name"] = row["tool_name"]
     if "timestamp" in row.keys() and row["timestamp"] is not None:
@@ -545,52 +539,45 @@ def _message_row_to_dict(row: sqlite3.Row) -> Optional[dict[str, Any]]:
 
 
 def _iter_state_db(db_path: Path) -> Iterable[tuple[str, list[dict[str, Any]]]]:
-    """Yield (session_id, messages) from a SQLite state.db messages table.
+    """Yield (session_id, messages) for every session stored in *db_path*.
 
-    Messages are grouped by session_id and ordered by id (insertion order) so
-    tool_call_id -> tool name resolution works exactly as it does for JSONL.
-    Malformed rows / missing columns are skipped without crashing the scan."""
+    Messages are ordered by id (insertion order) so tool_call_id -> tool name
+    resolution works exactly as it does for JSONL. A store that cannot be read
+    is reported and skipped without crashing the scan."""
     try:
-        conn = sqlite3.connect(str(db_path))
-    except sqlite3.Error:
+        from persistence.conversation.messages import TranscriptRead, TranscriptView
+        from persistence.conversation.sessions import SessionQuery, SessionWindow
+        from persistence.core.errors import PersistenceError
+        from persistence_assembly import open_persistence_reader
+    except ImportError:
+        # The transcript and request-dump sources still make a digest without it.
+        logger.warning("state.db scan skipped: the storage layer is not importable", exc_info=True)
         return
+
+    everything = SessionQuery(
+        include_children=True,
+        include_archived=True,
+        include_hidden=True,
+        include_subagents=True,
+        project_compression_tips=False,
+    )
     try:
-        conn.row_factory = sqlite3.Row
-        cur = conn.cursor()
-        # Probe schema; the expected columns are id, session_id, role, content,
-        # tool_call_id, tool_calls, tool_name, timestamp. Any subset is fine.
-        try:
-            cur.execute(
-                "SELECT session_id, id, role, content, tool_call_id, tool_calls, "
-                "tool_name, timestamp FROM messages ORDER BY session_id, id"
+        with open_persistence_reader(db_path) as reader:
+            entries = reader.sessions.list_sessions(
+                everything, SessionWindow(limit=None), compact_rows=True, include_preview=False
             )
-        except sqlite3.OperationalError:
-            try:
-                cur.execute(
-                    "SELECT session_id, id, role, content, tool_call_id, tool_calls, "
-                    "tool_name FROM messages ORDER BY session_id, id"
+            for session_id in sorted(entry.session.session_id for entry in entries):
+                rows = reader.messages.read_transcript(
+                    session_id, TranscriptRead(view=TranscriptView.ALL)
                 )
-            except sqlite3.Error:
-                return
-        except sqlite3.Error:
-            return
-        current_session: Optional[str] = None
-        current_messages: list[dict[str, Any]] = []
-        for row in cur:
-            sid = row["session_id"]
-            msg = _message_row_to_dict(row)
-            if msg is None:
-                continue
-            if sid != current_session:
-                if current_session is not None:
-                    yield current_session, current_messages
-                current_session = sid
-                current_messages = []
-            current_messages.append(msg)
-        if current_session is not None:
-            yield current_session, current_messages
-    finally:
-        conn.close()
+                messages = [
+                    msg for row in rows
+                    if (msg := _message_row_to_dict(row.as_wire_row())) is not None
+                ]
+                if messages:
+                    yield str(session_id), messages
+    except (PersistenceError, OSError) as exc:
+        logger.warning("state.db scan skipped for %s: %s", db_path, exc, exc_info=True)
 
 
 def _state_db_session_signals(msgs: list[dict[str, Any]]) -> dict[str, Any]:
@@ -605,6 +592,43 @@ def _state_db_session_signals(msgs: list[dict[str, Any]]) -> dict[str, Any]:
         m.pop(_MESSAGE_ROW_ID_KEY, None)
         m.pop("timestamp", None)
     return scan_messages(ordered)
+
+
+def _called_tool_names(tool_calls, id_to_tool: dict[str, str]) -> list[str]:
+    """Names of the tools one assistant turn calls, recording each call id's tool."""
+    names = []
+    for tc in tool_calls:
+        if isinstance(tc, dict) and tc.get("function"):
+            nm = tc["function"].get("name")
+            if nm:
+                names.append(nm)
+                if tc.get("id"):
+                    id_to_tool[tc["id"]] = nm
+    return names
+
+
+def _result_envelope(content: Any) -> dict[str, Any]:
+    """The structured envelope of a tool result, or ``{}`` when it carries none."""
+    if isinstance(content, dict):
+        return content
+    if not isinstance(content, (str, bytes)):
+        return {}
+    try:
+        parsed = json.loads(content if isinstance(content, str) else content.decode("utf-8", "replace"))
+    except ValueError:
+        logger.debug("tool result is not JSON", exc_info=True)
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _annotate_failed_step(step_id: str, tool: str, reason: Optional[str], content: Any) -> dict[str, Any]:
+    """Step-level pre-labelling against the failure codebook (#3508)."""
+    step_data: dict[str, Any] = {"step_id": step_id, "tool": tool, "tool_name": tool, "reason": reason}
+    envelope = _result_envelope(content)
+    inspect_payload: dict[str, Any] = {**step_data, **envelope}
+    is_delegation = tool in ("delegate_task", "subagent") or "subagent" in tool.lower()
+    stype = "delegation" if is_delegation else "tool_call"
+    return prelabel_step(inspect_payload, step_type=stype).to_dict()
 
 
 def scan_messages(messages) -> dict[str, Any]:
@@ -631,15 +655,7 @@ def scan_messages(messages) -> dict[str, Any]:
             continue
         role = obj.get("role")
         if role == "assistant":
-            tcs = obj.get("tool_calls") or []
-            names = []
-            for tc in tcs:
-                if isinstance(tc, dict) and tc.get("function"):
-                    nm = tc["function"].get("name")
-                    if nm:
-                        names.append(nm)
-                        if tc.get("id"):
-                            id_to_tool[tc["id"]] = nm
+            names = _called_tool_names(obj.get("tool_calls") or [], id_to_tool)
             # consecutive same-single-tool run tracking
             if len(set(names)) == 1:
                 tool = names[0]
@@ -672,34 +688,10 @@ def scan_messages(messages) -> dict[str, Any]:
                     tool_failures_by_reason[tool][reason] = (
                         tool_failures_by_reason[tool].get(reason, 0) + 1
                     )
-                # Step-level pre-labelling against failure codebook (#3508)
-                step_data: dict[str, Any] = {
-                    "step_id": obj.get("tool_call_id") or f"tool-{tool}-{len(step_annotations)}",
-                    "tool": tool,
-                    "tool_name": tool,
-                    "reason": reason,
-                }
-                inspect_payload: dict[str, Any] = dict(step_data)
-                if isinstance(content, (str, bytes)):
-                    try:
-                        parsed = json.loads(content if isinstance(content, str) else content.decode("utf-8", "replace"))
-                        if isinstance(parsed, dict):
-                            for k in ("exit_code", "exit_code_meaning", "status", "reason"):
-                                if k in parsed and isinstance(parsed[k], (str, int, float, bool)):
-                                    step_data[k] = parsed[k]
-                            inspect_payload.update(parsed)
-                    except Exception:
-                        pass
-                elif isinstance(content, dict):
-                    for k in ("exit_code", "exit_code_meaning", "status", "reason"):
-                        if k in content and isinstance(content[k], (str, int, float, bool)):
-                            step_data[k] = content[k]
-                    inspect_payload.update(content)
-
-                is_delegation = tool in ("delegate_task", "subagent") or "subagent" in tool.lower()
-                stype = "delegation" if is_delegation else "tool_call"
-                ann = prelabel_step(inspect_payload, step_type=stype)
-                step_annotations.append(ann.to_dict())
+                step_annotations.append(_annotate_failed_step(
+                    obj.get("tool_call_id") or f"tool-{tool}-{len(step_annotations)}",
+                    tool, reason, content,
+                ))
             if failed and isinstance(content, str) and _TIMEOUT_RE.search(content):
                 timeouts += 1
 
@@ -767,6 +759,77 @@ def _fresh(path: Path, cutoff: float) -> bool:
         return False
 
 
+def _latest_request_dumps(sessions_dir: Path, cutoff: float) -> list[dict[str, Any]]:
+    """The most complete fresh request_dump_*.json of each session (#238).
+
+    This install persists sessions this way, so the JSONL glob found zero and
+    the whole pipeline went blind. Multiple dumps of one session each carry a
+    growing prefix of the same conversation, so dedup by session_id keeping the
+    most complete snapshot — one session contributes its signals once."""
+    dumps: dict[str, tuple] = {}  # session_id -> (msg_count, obj)
+    for path in sorted(sessions_dir.glob("request_dump_*.json")):
+        if not _fresh(path, cutoff):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8-sig", errors="replace") as fh:
+                obj = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        sid = obj.get("session_id") or path.stem
+        n_msgs = len(_request_dump_messages(obj))
+        if n_msgs >= dumps.get(sid, (-1, None))[0]:
+            dumps[sid] = (n_msgs, obj)
+    return [obj for _n, obj in dumps.values()]
+
+
+def _state_db_paths(sessions_dir: Path) -> list[Path]:
+    """The existing state.db files to scan, de-duplicated by resolved path.
+
+    Some installs keep state.db at HERMES_HOME/state.db rather than under
+    sessions_dir, so both locations are probed."""
+    found: dict[str, Path] = {}
+    for db_path in (
+        sessions_dir / "state.db",
+        Path(os.environ.get("HERMES_HOME", str(get_hermes_home()))) / "state.db",
+        get_hermes_home() / "state.db",
+    ):
+        try:
+            resolved = db_path.resolve()
+        except OSError:
+            continue
+        found.setdefault(str(resolved), db_path)
+    return [path for path in found.values() if path.is_file()]
+
+
+def _recent_state_db_sessions(
+    sessions_dir: Path, cutoff: float
+) -> Iterable[tuple[list[dict[str, Any]], bool]]:
+    """Yield (messages, undated) for every SessionDB session inside the window.
+
+    Issue #3145: filtered by the --days cutoff so a 7-day digest doesn't
+    aggregate all historical sessions. A session is fresh if any message
+    timestamp >= cutoff; with no timestamps at all, the database file's mtime
+    decides."""
+    for db_path in _state_db_paths(sessions_dir):
+        for _sid, msgs in _iter_state_db(db_path):
+            if not msgs:
+                continue
+            if any("timestamp" in m for m in msgs):
+                if any(m.get("timestamp", 0) >= cutoff for m in msgs):
+                    yield msgs, False
+            elif any(m.get(_MESSAGE_ROW_UNDATED_KEY) for m in msgs):
+                # The store does carry timestamps; we just could not read
+                # them (#3538). Falling back to the database file mtime is
+                # what turned a parsing gap into a silent
+                # "sessions_scanned: 0", so count the session and let the
+                # digest say how many were undated.
+                yield msgs, True
+            elif _fresh(db_path, cutoff):
+                yield msgs, False
+
+
 def build_digest(
     sessions_dir: Path, window_days: int = 7, now: float | None = None
 ) -> dict[str, Any]:
@@ -817,71 +880,16 @@ def build_digest(
             scanned += 1
             _aggregate(scan_session(path))
 
-        # 2. request_dump_*.json snapshots (#238 — this install persists sessions
-        #    this way, so the JSONL glob found zero and the whole pipeline went
-        #    blind). Multiple dumps of one session each carry a growing prefix of
-        #    the same conversation, so dedup by session_id keeping the most
-        #    complete snapshot — one session contributes its signals once.
-        dumps: dict[str, tuple] = {}  # session_id -> (msg_count, obj)
-        for path in sorted(sessions_dir.glob("request_dump_*.json")):
-            if not _fresh(path, cutoff):
-                continue
-            try:
-                with open(path, "r", encoding="utf-8-sig", errors="replace") as fh:
-                    obj = json.load(fh)
-            except (OSError, ValueError):
-                continue
-            if not isinstance(obj, dict):
-                continue
-            sid = obj.get("session_id") or path.stem
-            n_msgs = len(_request_dump_messages(obj))
-            if n_msgs >= dumps.get(sid, (-1, None))[0]:
-                dumps[sid] = (n_msgs, obj)
-        for _sid, (_n, obj) in dumps.items():
+        # 2. request_dump_*.json snapshots (#238).
+        for obj in _latest_request_dumps(sessions_dir, cutoff):
             scanned += 1
             _aggregate(scan_request_dump(obj))
 
-        # 3. SQLite SessionDB messages table (#399 / #623) — canonical store
-        #    for real sessions.  Some installs keep state.db at
-        #    HERMES_HOME/state.db rather than under sessions_dir, so probe both
-        #    locations and de-duplicate by resolved path.
-        seen_db_paths: set[str] = set()
-        for db_path in (
-            sessions_dir / "state.db",
-            Path(os.environ.get("HERMES_HOME", str(get_hermes_home()))) / "state.db",
-            get_hermes_home() / "state.db",
-        ):
-            try:
-                resolved = db_path.resolve()
-            except OSError:
-                continue
-            key = str(resolved)
-            if key in seen_db_paths:
-                continue
-            seen_db_paths.add(key)
-            if db_path.is_file():
-                for _sid, msgs in _iter_state_db(db_path):
-                    if not msgs:
-                        continue
-                    # Issue #3145: Filter by --days cutoff so 7-day digest
-                    # doesn't aggregate all historical SessionDB sessions.
-                    # A session is fresh if any message timestamp >= cutoff,
-                    # or if no messages carry timestamps, fall back to file mtime.
-                    has_ts = any("timestamp" in m for m in msgs)
-                    if has_ts:
-                        if not any(m.get("timestamp", 0) >= cutoff for m in msgs):
-                            continue
-                    elif any(m.get(_MESSAGE_ROW_UNDATED_KEY) for m in msgs):
-                        # The store does carry timestamps; we just could not read
-                        # them (#3538). Falling back to the database file mtime is
-                        # what turned a parsing gap into a silent
-                        # "sessions_scanned: 0", so count the session and let the
-                        # digest say how many were undated.
-                        undated += 1
-                    elif not _fresh(db_path, cutoff):
-                        continue
-                    scanned += 1
-                    _aggregate(_state_db_session_signals(msgs))
+        # 3. SQLite SessionDB messages table (#399 / #623).
+        for msgs, is_undated in _recent_state_db_sessions(sessions_dir, cutoff):
+            undated += is_undated
+            scanned += 1
+            _aggregate(_state_db_session_signals(msgs))
 
     # Normalize raw counts by session volume so growing volume does not inflate
     # the absolute failure counts (issue #1324 — false "regressed" verdicts).

@@ -10,10 +10,13 @@ from __future__ import annotations
 
 import ast
 import json
+import logging
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Union
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "ControlFlowEdge",
@@ -92,6 +95,7 @@ class _Extractor(ast.NodeVisitor):
         try:
             return ast.unparse(node)
         except Exception:
+            logger.debug("_txt: using the fallback after an error", exc_info=True)
             return type(node).__name__
 
     def _handle_func(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:

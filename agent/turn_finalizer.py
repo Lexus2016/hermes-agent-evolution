@@ -15,10 +15,9 @@ from typing import Any, Callable, List, Optional, Tuple
 from agent.codex_responses_adapter import _summarize_user_message_for_log
 from agent.delegation_context import is_dispatcher_owned_worker_context
 from agent.interrupt_control import interrupted_during_api_call_reason
-from agent.turn_failure_copy import (
-    FAILED_TURN_DISPLAY_KIND, OPEN_TURN_TAIL_ROLES, exit_reason_failure, failed_turn_notice, site_copy, stamp_failure,
-)
+from agent.turn_failure_copy import exit_reason_failure, stamp_failure
 from agent.context_compressor import _DB_PERSISTED_MARKER
+from session_rules.recovery import trailing_tool_run_has_receipt
 from session_rules.turns import flatten_message_text
 from agent.message_metadata import append_message, stamp_message_timestamp
 from agent.message_sanitization import _sanitize_surrogates
@@ -28,11 +27,7 @@ from agent.served_model import result_model_fields
 # Verification-continuation nudges (verify-on-stop / pre_verify) must be stripped from
 # returned/live history to avoid role-alternation breaks; the assistant response is
 # real content and is not flagged. (#65919)
-_VERIFICATION_CONTINUATION_FLAGS = (
-    "_verification_stop_synthetic",
-    "_pre_verify_synthetic",
-    "_refusal_recovery_synthetic",
-)
+_VERIFICATION_CONTINUATION_FLAGS = ("_verification_stop_synthetic", "_pre_verify_synthetic")
 
 _SENTENCE_END = {".", "!", "?", "。", "！", "？", "`", ")"}
 
@@ -128,6 +123,19 @@ def _guarded_cleanup(label: str, fn: Callable[[], Any], errors: list[str], logge
         logger.error("finalize_turn: _%s failed: %s", label, err, exc_info=True)
 
 
+def _stamp_unsaved(agent, result: dict, saved) -> None:
+    """A turn whose closing flush wrote nothing says so: ``unsaved`` names the storage cause and
+    ``warning`` (the line every viewer renders on ``message.complete``) tells the user, so no surface
+    offers to resume a reply the store does not hold. A turn already failed for persistence carries
+    its own error instead."""
+    if saved is not False or str(result.get("failure_reason") or "").startswith("session_persistence_failed"):
+        return
+    from storage_user_copy import unsaved_reply_notice
+    cause = getattr(agent, "_last_persistence_error_cause", None) or "unknown"
+    result["unsaved"] = cause
+    result.setdefault("warning", unsaved_reply_notice(cause))
+
+
 def _resolve_budget_fallback(
     agent, *, final_response, api_call_count, interrupted, failed, messages, _turn_exit_reason,
     _pending_verification_response, _pending_verification_response_previewed, logger,
@@ -166,8 +174,15 @@ def _resolve_budget_fallback(
                     "— requesting summary...", diagnostic=True,
                 )
             _summary_start = time.time()
+            _pre_summary_len = len(messages)
             try:
+                from agent.interrupt_control import note_model_dispatch, note_model_response
+                # The summary request carries ``messages`` (including any staged steer) directly through
+                # ``_interruptible_api_call`` without ``perform_api_call``: close staging before dispatch.
+                note_model_dispatch(agent)
                 final_response = agent._handle_max_iterations(messages, api_call_count)
+                if len(messages) > _pre_summary_len and messages[-1].get("role") == "assistant":
+                    note_model_response(agent)
             except InterruptedError:
                 # The turn ends interrupted, so the pending interrupt message is returned
                 # for requeue instead of being cleared behind a fallback summary. A redirect
@@ -409,26 +424,19 @@ def _log_turn_exit(agent, messages, final_response, api_call_count, _turn_exit_r
         logger.info(_diag_msg, *_diag_args)
 
 
-def _append_file_mutation_footer(agent, final_response, logger):
-    """Append the verifier advisory when ``write_file`` / ``patch`` calls failed and were
-    never superseded by a successful write to the same path (surfaces over-claiming)."""
-    try:
-        # File-mutation verifier footer. This catches the specific case — reported by Ben Eng
-        # (#15524-adjacent) — where a model issues a batch of parallel patches, half of them fail with
-        # "Could not find old_string", and the model summarises the turn claiming every file was edited. The
-        # user then has to manually run ``git status`` to catch the lie. With this footer the truth is
-        # surfaced on every turn, so over-claiming is structurally impossible past the model. Gate: only
-        # applied when a real text response exists for this turn and the user didn't interrupt.
-        # Empty/interrupted turns already have other surface text that shouldn't be augmented.
-        _failed = getattr(agent, "_turn_failed_file_mutations", None) or {}
-        if _failed and agent._file_mutation_verifier_enabled():
-            _failed = agent._file_mutations_still_failed(_failed)
-            footer = agent._format_file_mutation_failure_footer(_failed)
-            if footer:
-                final_response = final_response.rstrip() + "\n\n" + footer
-    except Exception as _ver_err:
-        logger.debug("file-mutation verifier footer failed: %s", _ver_err)
-    return final_response
+def render_exit_explanation(agent, turn_exit_reason) -> str:
+    """The turn-completion explainer text for ``turn_exit_reason`` from the agent's turn state."""
+    from agent.agent_init_session import agent_interface
+    from agent.turn_tool_tally import unsaved_after_run
+    from persistence_assembly import store_location
+    store = agent_interface(agent)
+    return agent._format_turn_completion_explanation(
+        turn_exit_reason, getattr(agent, "_last_persistence_error_cause", None),
+        db_path=(store_location(store.scope) if store is not None
+                 else getattr(getattr(agent, "_session_db", None), "db_path", None)),
+        model=str(getattr(agent, "model", "") or ""),
+        tools_may_have_run=unsaved_after_run(agent),
+    )
 
 
 def _explain_abnormal_exit(agent, final_response, _turn_exit_reason, preserved_verification_fallback, logger):
@@ -451,15 +459,7 @@ def _explain_abnormal_exit(agent, final_response, _turn_exit_reason, preserved_v
             and _stripped[-1:] not in _SENTENCE_END
         )
         if _is_empty_terminal or _is_partial_fragment or str(_turn_exit_reason) == "partial_stream_recovery":
-            from agent.agent_init_session import agent_interface
-            from persistence_assembly import store_location
-            _store = agent_interface(agent)
-            _explanation = agent._format_turn_completion_explanation(
-                _turn_exit_reason, getattr(agent, "_last_persistence_error_cause", None),
-                db_path=(store_location(_store.scope) if _store is not None
-                         else getattr(getattr(agent, "_session_db", None), "db_path", None)),
-                model=str(getattr(agent, "model", "") or ""),
-            )
+            _explanation = render_exit_explanation(agent, _turn_exit_reason)
             if _explanation:
                 # Replace the bare sentinel; keep a partial fragment and append why.
                 final_response = _explanation if _is_empty_terminal else _stripped + "\n\n" + _explanation
@@ -501,11 +501,18 @@ def _apply_output_hooks(
         # Leased on the turn thread so the capture holds this turn's context; None unless a
         # loaded plugin holds llm.side_question. The response must survive a failed capture.
         try:
-            from agent.side_question_lease import issue_side_question_token
+            from agent.side_question_lease import issue_side_question_token, lease_capture
             side_question_token = issue_side_question_token(agent, messages, turn_id)
         except Exception:
             side_question_token = None
+            lease_capture = None
             logger.warning("side question lease failed", exc_info=True)
+        try:
+            from agent.prompt_suggestion import capture_after_turn
+            shared_capture = lease_capture(side_question_token) if lease_capture is not None else None
+            capture_after_turn(agent, messages, turn_id, capture=shared_capture)
+        except Exception:
+            logger.warning("prompt suggestion capture failed", exc_info=True)
         from hermes_cli.lifecycle import has_hook
         review_signals = build_review_signals(
             agent, memory_review_due=memory_review_due, skill_review_due=skill_review_due,
@@ -627,51 +634,59 @@ def public_pre_transform(agent, pre_transform: Optional[Any]) -> Optional[Any]:
 
 
 def _mirror_turn_to_memory(
-    agent, *, original_user_message, final_response, interrupted, messages, vetoed,
+    agent, *, original_user_message, final_response, interrupted, messages, review_memory, review_skills, vetoed,
 ) -> None:
-    """External-memory sync (+ next prefetch). A prompt a ``pre_llm_call`` hook vetoed never leaves
-    the host, so nothing runs for that turn. The background memory/skill review is decided
-    separately, by ``decide_correction_review`` — it has to fire on the interrupted/denied turns
-    the old healthy-completion gate here dropped."""
+    """External-memory sync (+ next prefetch), then the background memory/skill review. A prompt a
+    ``pre_llm_call`` hook vetoed never leaves the host, so neither runs for that turn."""
     if vetoed:
         return
     agent._sync_external_memory_for_turn(
         original_user_message=original_user_message, final_response=final_response,
         interrupted=interrupted, messages=messages,
     )
-
-
-def _synthesize_pending_tool_stop_reply(
-    agent, final_response, interrupted, messages, _turn_exit_reason, failed,
-):
-    """Turn-end silent-stop guard: synthesize a user-visible reply after a pending tool row."""
+    # Background memory/skill review runs AFTER delivery so it never competes with the
+    # user's task. Suppressed by skip_background_review (e.g. cron): the fork costs
+    # ~30K tokens / event with no human-in-the-loop benefit. Best-effort; the review
+    # clones the snapshot structurally so its sanitizers can't reach the live transcript.
     if (
-        not final_response
+        final_response
         and not interrupted
-        and messages
-        and isinstance(messages[-1], dict)
-        and messages[-1].get("role") == "tool"
-        and not (getattr(agent, "_current_streamed_assistant_text", "") or "").strip()
+        and not getattr(agent, "skip_background_review", False)
+        and (review_memory or review_skills)
     ):
-        _turn_exit_reason = "pending_tool_result"
-        failed = True
-        final_response = ""
-        try:
-            if agent._turn_completion_explainer_enabled():
-                final_response = (
-                    agent._format_turn_completion_explanation("pending_tool_result", None) or ""
-                )
-        except Exception:  # health: allow BLE001 -- turn-completion explainer failure falls back to the static pending-tool notice
-            from agent.conversation_loop import logger
-
-            logger.debug("turn completion explanation unavailable", exc_info=True)
-            final_response = ""
-        if not final_response:
-            final_response = (
-                "No reply: the turn stopped while a tool result was still pending. "
-                "Send `continue` to let the model summarize."
+        with suppress(Exception):
+            agent._spawn_background_review(
+                messages_snapshot=list(messages), review_memory=review_memory,
+                review_skills=review_skills,
             )
-    return final_response, _turn_exit_reason, failed
+
+
+def _settle_leftover_steer(agent, result) -> bool:
+    """Hand back a leftover /steer and clear the interrupt at turn end.
+
+    A /steer landing after the final assistant turn has no tool batch to drain into; hand it
+    back so it becomes the next user turn instead of being lost. A gateway transfer (ticketed)
+    stays buffered: the claim's settlement returns it to its own queue place. The user's own Stop
+    is the exception: handing a steer back would start the turn they just stopped, so it is
+    dropped (a ticketed transfer unread, so its owner's withdraw still reclaims it). Read live,
+    not from the loop's ``interrupted`` snapshot: a Stop during finalizer cleanup counts too. A Stop also ends the
+    route's open provider outage. Returns whether the user's Stop was pending, read in the same step that clears it."""
+    from agent.turn_interrupt_exit import settle_turn_end
+
+    leftover, user_stop = settle_turn_end(agent)
+    if leftover:
+        result["pending_steer"] = leftover
+        from agent.voice_turn_route import note_leftover_aside
+        note_leftover_aside(agent, leftover, vars(agent).get("_steer_leftover_voices") or [None])
+    return user_stop
+
+
+def _restore_unsubmitted_corrections(agent, messages, interrupted) -> None:
+    # Any turn exit (interrupt, budget, preflight break, or normal finish) that lands after a steer
+    # or redirect drain but before a model request carries it must return the correction unread so
+    # the owner's settlement runs it once and it never stays orphaned in the transcript.
+    from agent.interrupt_control import take_back_undispatched_steers
+    take_back_undispatched_steers(agent, messages)
 
 
 def finalize_turn(
@@ -696,6 +711,8 @@ def finalize_turn(
         logger=logger,
     )
 
+    _restore_unsubmitted_corrections(agent, messages, interrupted)
+
     # A non-interrupted turn that fell out of the loop after a tool result, with no
     # follow-up assistant text, is the Desktop/TUI "silent stop" (#55316, #54756): the
     # composer returns to ready (or keeps spinning) while the durable transcript ends
@@ -705,9 +722,30 @@ def finalize_turn(
     # exit reason, fail the turn, and synthesize the visible close so the tail close in
     # ``_persist_step`` persists an assistant row. A turn that already streamed text is
     # left alone: ``_recover_final_from_stream`` owns that recovery (#95514).
-    final_response, _turn_exit_reason, failed = _synthesize_pending_tool_stop_reply(
-        agent, final_response, interrupted, messages, _turn_exit_reason, failed,
-    )
+    if (
+        not final_response
+        and not interrupted
+        # A known storage failure keeps its cause and warning; a synthetic tail result must not relabel it.
+        and _turn_exit_reason != "session_persistence_failed"
+        and trailing_tool_run_has_receipt(messages)
+        and not (getattr(agent, "_current_streamed_assistant_text", "") or "").strip()
+    ):
+        _turn_exit_reason = "pending_tool_result"
+        failed = True
+        final_response = ""
+        try:
+            if agent._turn_completion_explainer_enabled():
+                final_response = (
+                    agent._format_turn_completion_explanation("pending_tool_result", None) or ""
+                )
+        except Exception:
+            final_response = ""
+        if not final_response:
+            # The turn-completion explainer opt-out must not reintroduce the silent stop.
+            final_response = (
+                "No reply: the turn stopped while a tool result was still pending. "
+                "Send `continue` to let the model summarize."
+            )
 
     # Loop exits that are failures in their own right (outer-loop error cap, shutdown, context
     # that could not be shrunk) carry the verdict the UI descriptor needs; a bare
@@ -752,8 +790,10 @@ def finalize_turn(
     # stream-recovered ``final_response`` is rebound the moment it is computed — BEFORE
     # the fallible tail-shaping / override / micro-compaction / persist calls — so a
     # raise in any of them can't drop text the user already saw (#95514, #8049).
+    saved = False  # stays False when the step raises: those rows are not proven written either
+
     def _persist_step():
-        nonlocal final_response
+        nonlocal final_response, saved
         _drop_transcript_scaffolding(agent, messages)
         final_response, _recovered_from_stream = _recover_final_from_stream(
             agent, final_response, interrupted, failed
@@ -769,7 +809,16 @@ def finalize_turn(
         _close_transcript_tail(agent, messages, final_response, interrupted, _recovered_from_stream)
         if not interrupted and not failed and not vetoed:
             _micro_compact_after_turn(agent, messages, final_response, logger, effective_task_id)
-        agent._persist_session(messages, conversation_history)
+        # A closing save that fails for another reason (a full disk after a lock) must show that cause's steps.
+        explained = _turn_exit_reason == "session_persistence_failed" and bool(final_response)
+        cause = agent._last_persistence_error_cause if explained else None
+        from agent.turn_usage import flush_pending_moa_usage
+        flush_pending_moa_usage(agent)
+        saved = agent._persist_session(messages, conversation_history)
+        if explained and saved is False and agent._last_persistence_error_cause != cause:
+            # The tail close already stored the old cause's text; a reopened chat must match the reply.
+            stale, final_response = final_response, render_exit_explanation(agent, _turn_exit_reason)
+            _store_rewrite_on_tail(agent, messages, stale, final_response)
 
     _guarded_cleanup("persist_session", _persist_step, _cleanup_errors, logger)
 
@@ -781,8 +830,6 @@ def finalize_turn(
     _log_turn_exit(agent, messages, final_response, api_call_count, _turn_exit_reason, interrupted, logger)
 
     # Response transforms apply only to real, uninterrupted responses.
-    if final_response and not interrupted:
-        final_response = _append_file_mutation_footer(agent, final_response, logger)
     if not interrupted:
         final_response = _explain_abnormal_exit(
             agent, final_response, _turn_exit_reason, preserved_verification_fallback, logger,
@@ -791,6 +838,8 @@ def finalize_turn(
     # Skill trigger: decided ONCE, from the tool iterations THIS turn used, before post_llm_call so
     # the hook's review_signals and the review spawn below agree.
     _should_review_skills = skill_review_due(agent)
+    if _should_review_memory and not interrupted:  # an interrupted turn keeps its review due
+        agent._turns_since_memory = 0
     _platform = getattr(agent, "platform", None) or ""
     _response_transformed = False
     _pre_transform_response = None
@@ -800,6 +849,9 @@ def finalize_turn(
             turn_id=turn_id, original_user_message=original_user_message, messages=messages,
             memory_review_due=_should_review_memory, skill_review_due=_should_review_skills,
         )
+    else:
+        from agent.prompt_suggestion import score_previous_offer
+        score_previous_offer(agent, messages)
 
     # Context engine observation hook: the turn finished with the finalized transcript.
     # Fail-open. ``_last_turn_usage`` is the last response's canonical usage dict, or
@@ -866,11 +918,16 @@ def finalize_turn(
     # surfaces status="error" (desktop can toast) instead of a quiet complete frame, plus
     # the machine-readable cause 'session_persistence_failed:<locked|compression|...>'.
     if failed and str(_turn_exit_reason) == "session_persistence_failed":
+        from agent.turn_tool_tally import unsaved_after_run
         from hermes_constants import profile_cli_selector
 
         # Never rebind final_response here: the memory sync and the background-review gate
-        # below must still see an empty response on a persistence-failed turn.
+        # below must still see an empty response on a persistence-failed turn. With explanations
+        # off the reply is empty, and once a tool may have run the generic resend advice could repeat it;
+        # ``tools_may_have_run`` lets the gateway say so without echoing ``error``.
+        result["tools_may_have_run"] = unsaved_after_run(agent)
         result["error"] = final_response or (
+            render_exit_explanation(agent, _turn_exit_reason) if result["tools_may_have_run"] else
             "session storage could not be written — check the state database "
             f"health (`hermes {profile_cli_selector()}doctor`), then send your message again"
         )
@@ -880,32 +937,15 @@ def finalize_turn(
         if failed:
             result["error"] = final_response or str(_turn_exit_reason)
         stamp_failure(result, _exit_failure.reason, _exit_failure.retryable)
+    _stamp_unsaved(agent, result, saved)
     # Cleanup failures are surfaced, but the response is returned either way (#8049).
     if _cleanup_errors:
         result["cleanup_errors"] = _cleanup_errors
-    # A /steer landing after the final assistant turn has no tool batch to drain into;
-    # hand it back so it becomes the next user turn instead of being lost. A gateway transfer
-    # (ticketed) stays buffered: the claim's settlement returns it to its own queue place.
-    _leftover_steer = (getattr(agent, "_drain_leftover_steer", None) or agent._drain_pending_steer)()
-    if _leftover_steer:
-        result["pending_steer"] = _leftover_steer
     agent._response_was_previewed = False
     agent._reused_response_text = None
-
-    # Capture the interrupt redirect message into a LOCAL *before*
-    # clear_interrupt() nulls it (run_agent.py sets _interrupt_message = None).
-    # The structured-correction detector below (decide_correction_review) runs
-    # ~46 lines AFTER this clear, so reading the live attribute there would
-    # always see None and the INTERRUPT correction branch would be DEAD on the
-    # default runtime. Capture-before-clear keeps that branch live.
-    _captured_interrupt = getattr(agent, "_interrupt_message", None)
-
-    # Include interrupt message if one triggered the interrupt
-    if interrupted and _captured_interrupt:
-        result["interrupt_message"] = _captured_interrupt
-
-    # Clear interrupt state after handling
-    agent.clear_interrupt()
+    if interrupted and agent._interrupt_message:
+        result["interrupt_message"] = agent._interrupt_message
+    stopped = _settle_leftover_steer(agent, result)
     agent._stream_callback = None  # don't leak into future calls
 
     # A voice turn's model route ends with the turn: memory sync and the background review
@@ -913,65 +953,28 @@ def finalize_turn(
     from agent.voice_turn_route import end_voice_turn_route
     end_voice_turn_route(agent)
 
-    if _should_review_skills:
+    if _should_review_skills and not interrupted:
         agent._iters_since_skill = 0
 
     _mirror_turn_to_memory(
         agent, original_user_message=original_user_message, final_response=final_response,
-        interrupted=interrupted, messages=messages, vetoed=vetoed,
+        interrupted=interrupted, messages=messages, review_memory=_should_review_memory,
+        review_skills=_should_review_skills, vetoed=vetoed,
     )
 
-    # Detect a structured user correction on this turn (INTERRUPT / DENY / STEER) and decide
-    # whether to spawn the background memory/skill review. Shared with the Codex-runtime
-    # finalizer (``agent/codex_runtime.py``) through ``agent/correction_review.py`` so the two
-    # runtimes cannot drift.
-    #
-    # Detection + recording (the deterministic CorrectionLearner via
-    # ``agent._record_turn_correction``) ALWAYS runs when a correction is present — the
-    # highest-signal feedback the agent gets, including the loud interrupted/denied turns the
-    # legacy ``not interrupted`` gate dropped.
-    #
-    # The LLM review fork runs AFTER the response is delivered so it never competes with the
-    # user's task. It is spawned ONLY when a nudge counter fired (the legacy healthy-completion
-    # path) OR the correction was promoted to DURABLE. A pure-transient correction with no nudge
-    # is recorded deterministically but does NOT spawn the fork — the fork would be barred from
-    # durable writes anyway (X1), so it would burn an aux-model call for nothing. When the fork
-    # DOES spawn for an unpromoted correction (because a nudge co-occurred), X1 strips its
-    # durable writers universally.
-    if not vetoed:
-        from agent.correction_review import decide_correction_review
-
-        _review_decision = decide_correction_review(
-            agent,
-            final_text=final_response,
-            interrupted=interrupted,
-            messages=messages,
-            interrupt_message=_captured_interrupt,
-            turn_exit_reason=_turn_exit_reason,
-            should_review_memory=_should_review_memory,
-            should_review_skills=_should_review_skills,
-        )
-        if _review_decision["spawn"]:
-            with suppress(Exception):
-                # _spawn_background_review clones the snapshot structurally so the fork's
-                # in-place sanitizers can't reach the live transcript.
-                agent._spawn_background_review(
-                    messages_snapshot=list(messages),
-                    review_memory=_review_decision["review_memory"],
-                    review_skills=_review_decision["review_skills"],
-                    correction_hint=_review_decision["correction_hint"],
-                    block_durable_writes=_review_decision["block_durable_writes"],
-                )
-
-    # Opt-in (compression.prepare_ahead): near the trigger, write the next compaction summary
-    # between turns. No-op otherwise; never raises. Not after a vetoed turn (no model calls).
+    # compression.prepare_ahead (default on): near the trigger, write the next compaction summary
+    # between turns. No-op otherwise; never raises. Not after a vetoed turn (no model calls), nor after a
+    # stopped one: Stop cancels the turn's pending pass and must not start a fresh summary request. ``stopped``
+    # covers a Stop that landed after the loop, during cleanup, whose flags the settle step just cleared.
     from agent.prepared_compaction import maybe_prepare
-    if not vetoed:
+    if not vetoed and not interrupted and not stopped:
         maybe_prepare(agent, messages, origin="turn-end")
 
     # Memory provider on_session_end()/shutdown_all() are NOT called here:
     # run_conversation() runs once per message; CLI/gateway own session-end cleanup.
     if not getattr(agent, "_persist_disabled", False):
+        from agent.turn_observer_lifecycle import mark_turn_finished, turn_conversation_id, turn_failure_fields
+        mark_turn_finished(agent, turn_id)
         _invoke_hook_safely(
             "on_session_end", logger,
             session_id=agent.session_id,
@@ -983,146 +986,10 @@ def finalize_turn(
             turn_exit_reason=_turn_exit_reason,
             model=agent.model,
             platform=_platform,
+            conversation_id=turn_conversation_id(agent),
+            **turn_failure_fields(result, interrupted=interrupted),
         )
 
     agent._turn_preflight_display_snapshot = None
     agent._turn_received_provider_response = False
     return result
-
-
-def _partial_turn_result(
-    final_response: str, messages: list[dict], api_call_count: int, **flags: Any
-) -> dict[str, Any]:
-    """Incomplete-turn result whose ``error`` mirrors ``final_response``."""
-    return {
-        "final_response": final_response, "messages": messages, "completed": False,
-        "api_calls": api_call_count, "error": final_response, "partial": True, **flags,
-    }
-
-
-def _compression_deferred_result(agent, messages: list[dict], api_call_count: int, reason: str = "lock") -> dict[str, Any]:
-    """Soft turn result for a transiently-deferred compression."""
-    from agent.conversation_loop import logger
-
-    session = agent.session_id or "none"
-    if reason == "transient_block":
-        block = getattr(agent, "_compression_blocked_transient", None)
-        logger.info(
-            "turn deferred: compression transiently blocked (%s) (session=%s) — not counting as "
-            "compression exhaustion", block if isinstance(block, str) else "unknown guard", session,
-        )
-        _final = (
-            "Context compression is temporarily paused after a recent failed attempt. Please retry "
-            "in a moment — compression will resume automatically (or run /compress to force a retry now)."
-        )
-    else:
-        holder = getattr(agent, "_compression_skipped_due_to_lock", None)
-        logger.info(
-            "turn deferred: compression lock held by another path (session=%s holder=%s) — not "
-            "counting as compression exhaustion", session, holder if isinstance(holder, str) else "unconfirmed",
-        )
-        _final = (
-            "Context compression is already running for this session. Please retry in a moment — "
-            "your next message will be processed once the concurrent compression finishes."
-        )
-    try:
-        agent._flush_status_buffer()
-    except Exception:
-        logger.debug("flush status buffer failed during deferred compression", exc_info=True)
-    return _partial_turn_result(
-        _final, messages, api_call_count,
-        failed=False, compression_deferred=True, session_id=agent.session_id,
-    )
-
-
-def _provider_overflow_exhausted_result(
-    agent, messages: list[dict], conversation_history, api_call_count: int,
-    request_pressure_tokens: int, max_compression_attempts: int,
-) -> dict[str, Any]:
-    """Fail closed when a rebuilt request is still too large after recovery."""
-    from agent.conversation_loop import logger
-
-    agent._flush_status_buffer()
-    logger.error(
-        "%sContext compression failed after %d attempts; rebuilt request "
-        "remains over threshold at ~%s tokens.",
-        agent.log_prefix, max_compression_attempts, f"{request_pressure_tokens:,}",
-    )
-    agent._persist_session(messages, conversation_history)
-    return _partial_turn_result(
-        site_copy("context_overflow", model=agent.model),
-        messages, api_call_count, failed=True, compression_exhausted=True,
-        turn_exit_reason="context_compression_exhausted",
-        failure_reason="context_overflow", failure_retryable=False,
-    )
-
-
-_FAILED_TURN_ERROR_MAX_CHARS = 2000
-
-
-def _failed_turn_display_metadata(agent, result: dict) -> dict:
-    """Redact error metadata persisted alongside a failed-turn boundary."""
-    from agent.conversation_loop import logger
-    from agent.error_surface import build_error_surface_from_result
-
-    try:
-        surface = build_error_surface_from_result(
-            result, provider=agent.provider or "", model=agent.model or ""
-        )
-    except Exception:  # health: allow BLE001 -- moved unchanged from conversation_loop; error_surface decoration falls back cleanly
-        logger.debug("failed-turn error surface unavailable", exc_info=True)
-        surface = None
-    error = str(result.get("error") or "").strip()[:_FAILED_TURN_ERROR_MAX_CHARS]
-    metadata = {k: v for k, v in (("error", error), ("error_surface", surface)) if v}
-    return _redact_display_metadata(metadata)
-
-
-def _redact_display_metadata(metadata: dict) -> dict:
-    """Force-redact every string in a display_metadata payload (dicts and lists included)."""
-    from agent.redact import redact_sensitive_text
-
-    def _redact(value):
-        if isinstance(value, str):
-            return redact_sensitive_text(value, force=True)
-        if isinstance(value, dict):
-            return {k: _redact(v) for k, v in value.items()}
-        if isinstance(value, list):
-            return [_redact(v) for v in value]
-        return value
-
-    return {k: _redact(v) for k, v in metadata.items()}
-
-
-def _close_durable_failed_turn(agent, result: Any) -> None:
-    """Append a Hermes-authored assistant boundary when a failed turn left its durable tail open."""
-    from agent.conversation_loop import logger
-
-    try:
-        if not isinstance(result, dict) or result.get("completed") is True:
-            return
-        if (
-            result.get("compression_exhausted") or result.get("compression_deferred")
-            or result.get("failure_reason") in ("context_overflow", "content_policy_blocked")
-        ):
-            return
-        messages = result.get("messages")
-        db, session_id = getattr(agent, "_session_db", None), getattr(agent, "session_id", None)
-        if not isinstance(messages, list) or not messages or db is None or not session_id:
-            return
-        from agent.agent_init_session import agent_interface
-        store = agent_interface(agent)
-        if getattr(agent, "_persist_disabled", False) or (
-            (store.messages if store is not None else db).latest_conversation_role(session_id) not in OPEN_TURN_TAIL_ROLES
-        ):
-            return
-        start = result.get("current_turn_user_idx")
-        turn_messages = messages[start:] if isinstance(start, int) and 0 <= start < len(messages) else messages
-        boundary = {
-            "role": "assistant", "content": failed_turn_notice(turn_messages), "display_kind": FAILED_TURN_DISPLAY_KIND,
-        }
-        if failure := _failed_turn_display_metadata(agent, result):
-            boundary["display_metadata"] = failure
-        append_message(messages, boundary)
-        agent._flush_messages_to_session_db(messages)
-    except Exception:  # health: allow BLE001 -- moved unchanged from conversation_loop; failed-turn notice persistence is best-effort cleanup
-        logger.debug("failed-turn boundary not written", exc_info=True)

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import re
 import shutil
@@ -33,6 +34,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from hermes_constants import get_hermes_home
+
+logger = logging.getLogger(__name__)
 
 # -----------------------------------------------------------------------------
 # Constants
@@ -298,7 +301,7 @@ def _resolve_github_token() -> str:
         if result.returncode == 0:
             return result.stdout.strip()
     except Exception:
-        pass
+        logger.debug("_resolve_github_token: optional step failed", exc_info=True)
     return ""
 
 
@@ -316,7 +319,7 @@ def default_client(
 
 
 def _get(client: Client, url: str) -> Optional[Any]:
-    status, body = client("GET", url)
+    status, body = client("GET", url, None)
     if status != 200 or not body:
         return None
     try:

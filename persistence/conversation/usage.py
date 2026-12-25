@@ -238,7 +238,7 @@ class UsageAnalytics(Protocol):
     # ── insights reads: sessions started at or after ``started_since`` ────────
 
     def insight_sessions(self, *, started_since: float, source: Optional[str] = None) -> list[dict[str, JsonValue]]:
-        """The window's sessions, newest ``started_at`` first, ties unordered: ``id``, ``source``, ``model``, ``parent_session_id``, ``started_at``, ``ended_at``, ``message_count``, ``tool_call_count``, ``input_tokens``, ``output_tokens``, ``cache_read_tokens``, ``cache_write_tokens``, ``billing_provider``, ``billing_base_url``, ``billing_mode``, ``estimated_cost_usd``, ``actual_cost_usd``, ``cost_status``, ``cost_source`` and ``api_call_count``, as stored."""
+        """The window's sessions, newest ``started_at`` first, ties unordered: ``id``, ``source``, ``model``, ``started_at``, ``ended_at``, ``message_count``, ``tool_call_count``, ``input_tokens``, ``output_tokens``, ``cache_read_tokens``, ``cache_write_tokens``, ``billing_provider``, ``billing_base_url``, ``billing_mode``, ``estimated_cost_usd``, ``actual_cost_usd``, ``cost_status``, ``cost_source`` and ``api_call_count``, as stored."""
         ...
 
     def insight_tool_result_counts(self, *, started_since: float, source: Optional[str] = None) -> list[dict[str, JsonValue]]:

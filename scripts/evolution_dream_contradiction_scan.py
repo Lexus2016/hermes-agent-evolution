@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sys
 from pathlib import Path
 
@@ -36,6 +37,8 @@ from pathlib import Path
 # is installed there as a unit (register_evolution_cron.py), so the import
 # below resolves at runtime exactly as it does in the repo checkout.
 from evolution_dream_pass import TQMEMORY_DEFAULT_ROOT, dream_contradiction_scan
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_REPORT = Path.home() / ".hermes" / "evolution" / "dream_contradiction_scan.json"
 
@@ -71,6 +74,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         summary = dream_contradiction_scan(Path(args.root), dry_run=args.dry_run)
     except Exception as exc:
+        logger.debug("main: using the fallback after an error", exc_info=True)
         print(f"[dream-contradiction-scan] FAILED: {exc}", file=sys.stderr)
         return 1
 

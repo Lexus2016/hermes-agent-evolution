@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 
@@ -143,3 +144,17 @@ class TestCheckReachability:
             _f("tests/test_foo.py", content="def test_something(): assert True"),
         ]
         assert check_reachability(files, source_contents={}) == []
+
+
+def test_repository_scan_flags_only_the_unreferenced_symbol(tmp_path):
+    """The git-grep path (no ``source_contents``), which the CLI and the merge gate use."""
+    lib = "class Used:\n    pass\n\n\nclass Orphan:\n    pass\n"
+    (tmp_path / "lib.py").write_text(lib, encoding="utf-8")
+    (tmp_path / "caller.py").write_text("from lib import Used\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True, timeout=60)
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True, timeout=60)
+
+    violations = check_reachability([_f("lib.py", content=lib)], repo_root=tmp_path)
+
+    assert len(violations) == 1
+    assert "'Orphan'" in violations[0]

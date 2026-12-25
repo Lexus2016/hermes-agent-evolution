@@ -82,9 +82,6 @@ def is_model_unreachable_failure(exc: BaseException, agent: Any = None) -> bool:
     return _is_transient_provider_resolve_error(exc)
 
 
-_is_recurring = is_recurring
-
-
 def is_session_storage_busy_failure(result: Any) -> bool:
     """True for a locked-store turn failure no tool of the turn ran before.
 

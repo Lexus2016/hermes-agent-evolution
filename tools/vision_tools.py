@@ -35,6 +35,7 @@ def _load_auxiliary_client() -> None:
 
 
 from hermes_constants import get_hermes_dir
+from terminal_backends.credential_files import to_agent_visible_cache_path
 from tools.debug_helpers import DebugSession
 from tools.website_policy import check_website_access
 from tools.vision_tools_history_budget import (
@@ -53,6 +54,10 @@ from tools.vision_tools_image_prep import (
     _image_exceeds_dimension,
     _normalize_to_supported_image,
     _validate_raster_image_decodable)
+from tools.vision_tools_video_prep import (
+    analyze_video_via_sampled_media,
+    is_codex_video_unsupported_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -142,35 +147,6 @@ def _is_retryable_download_error(error: Exception) -> bool:
     if isinstance(error, httpx.HTTPStatusError):
         status = error.response.status_code
         return status == 429 or not 400 <= status < 500
-    return True
-
-
-
-def _is_retryable_provider_error(error: Exception) -> bool:
-    """Return True only for transient vision-provider API failures worth retrying.
-
-    Non-retryable (fail-fast):
-      - httpx.HTTPStatusError with a 4xx status other than 429: auth errors,
-        unsupported model, invalid request — retrying can't fix these.
-      - ValueError / TypeError: deterministic client-side issues.
-      - KeyError / AttributeError: missing fields in a malformed response.
-
-    Retryable (transient):
-      - httpx 429 (rate limited) and 5xx (server-side) errors.
-      - httpx.TimeoutException / httpx.TransportError: network blips.
-      - ConnectionError / OSError: low-level network failures.
-      - Any other unclassified exception (may be a transient provider issue).
-    """
-    if isinstance(error, (ValueError, TypeError, KeyError, AttributeError)):
-        return False
-    if isinstance(error, httpx.HTTPStatusError):
-        status = error.response.status_code
-        if 400 <= status < 500 and status != 429:
-            return False
-        return True
-    if isinstance(error, (httpx.TimeoutException, httpx.TransportError,
-                          ConnectionError, OSError)):
-        return True
     return True
 
 
@@ -657,6 +633,10 @@ class _ImagePrepError(ValueError):
     """Raised by :func:`_prepare_image`; the message is user-facing."""
 
 
+class _ImageSourceError(_ImagePrepError):
+    """Resolution failed before decoding or calling the provider."""
+
+
 class _PreparedImage(NamedTuple):
     """Temp image ready to encode; ``path`` is owned by the caller (delete it)."""
     path: Path
@@ -680,7 +660,7 @@ async def _prepare_image(
     try:
         resolved = await resolve_image_source(image_url, ResolveContext(task_id=task_id))
     except ImageResolutionError as exc:
-        raise _ImagePrepError(str(exc)) from exc
+        raise _ImageSourceError(str(exc)) from exc
     temp_dir = _secure_cache_dir("cache/vision", "temp_vision_images")
     path = temp_dir / f"temp_image_{uuid.uuid4()}.img"
     await asyncio.to_thread(_write_private_bytes, path, resolved.data)
@@ -858,10 +838,10 @@ async def _call_vision_llm(call_kwargs: dict, empty_log: str, response=None):
     if response is None:
         response = await async_call_llm(**call_kwargs)
     analysis = extract_content_or_reasoning(response)
-    if not analysis:
+    if not analysis or not analysis.strip():
         logger.warning(empty_log)
         analysis = extract_content_or_reasoning(await async_call_llm(**call_kwargs))
-    return analysis
+    return analysis if analysis and analysis.strip() else ""
 
 
 async def _run_analysis(
@@ -893,7 +873,8 @@ async def _run_analysis(
         analysis, scale_note = await stage(user_prompt, debug_call_data, temp_paths)
         analysis_length = len(analysis) if analysis else 0
         logger.info("%s analysis completed (%s characters)", kind.capitalize(), analysis_length)
-        analysis = analysis or f"There was a problem with the request and the {kind} could not be analyzed."
+        if not analysis:  # nothing was described: a failure, never filler text under ``success: true``
+            raise RuntimeError("the vision model returned an empty response")
         result = {"success": True, "analysis": f"[{scale_note}] {analysis}" if scale_note else analysis}
         if scale_note:
             result["scale_note"] = scale_note
@@ -908,50 +889,12 @@ async def _run_analysis(
             f"There was a problem with the request and the {kind} could not be analyzed. Error: {{e}}")
         analysis = template.format(e=e, model=model)
         debug_call_data["error"] = error_msg
-
-        # #2310 — structured reason + recovery directive
-        reason = "other"
-        recovery = (
-            "An unexpected error occurred during vision analysis. Check "
-            "the error message for details, and retry only if it appears "
-            "transient."
-        )
-        if any(hint in err_str for hint in (
-            "402", "insufficient", "payment required", "credits", "billing",
-        )):
-            reason = "insufficient_credits"
-            recovery = (
-                "The vision provider is out of credits or requires payment. "
-                "Top up the API provider account, then retry — do NOT retry "
-                "until the account is funded."
-            )
-        elif any(hint in err_str for hint in (
-            "does not support", "not support image",
-            "content_policy", "multimodal",
-            "unrecognized request argument", "image input",
-        )):
-            reason = "vision_not_supported"
-            recovery = (
-                "The configured model does not support vision input. Switch "
-                "to a vision-capable model (e.g. via auxiliary.vision.provider "
-                "in config.yaml) or use a different approach — retrying the "
-                "same model will fail identically."
-            )
-        elif "invalid_request" in err_str or "image_url" in err_str:
-            reason = "invalid_image"
-            recovery = (
-                "The image was rejected by the vision API — unsupported "
-                "format, corrupted, or too large. Convert to a smaller "
-                "JPEG/PNG and retry with the corrected image."
-            )
-
-        return finish({
-            "success": False,
-            "error": error_msg,
-            "analysis": analysis,
-            "reason": reason,
-            "recovery": recovery,
-        })
+        failure = {"success": False, "error": error_msg, "analysis": analysis}
+        # A provider failure after a successful read does not invalidate the image path.
+        if (isinstance(e, _ImageSourceError) and os.path.isabs(source)
+                and not to_agent_visible_cache_path(source, host_spill=True)):
+            failure["source_unavailable"] = True
+        return finish(failure)
     finally:
         for path in temp_paths:
             if path and path.exists():
@@ -1016,8 +959,9 @@ def check_video_requirements() -> bool:
     # No blanket except: a resolver crash must reach the registry, which logs it with a
     # traceback; a swallowed exception reads as "no vision backend configured" (#87950).
     with aux_probe_mode():
-        return any(
-            resolve_vision_provider_client(**kw)[1] is not None for kw in ({}, {"provider": "auto"})
+        return (
+            resolve_vision_provider_client()[1] is not None
+            or resolve_vision_provider_client(provider="auto")[1] is not None
         )
 
 
@@ -1225,7 +1169,14 @@ async def video_analyze_tool(
         debug_call_data["video_size_bytes"] = video_size_bytes
         messages = _media_messages(prompt, "video_url", video_data_url)
         call_kwargs = _aux_call_kwargs(messages, model, 180.0, min_timeout=180.0)
-        analysis = await _call_vision_llm(call_kwargs, "Empty video response, retrying once")
+        try:
+            analysis = await _call_vision_llm(call_kwargs, "Empty video response, retrying once")
+        except Exception as exc:
+            if not is_codex_video_unsupported_error(exc):
+                raise
+            return await analyze_video_via_sampled_media(
+                temp_video_path, prompt, model, _call_vision_llm, _aux_call_kwargs,
+            )
         return analysis, None
     return await _run_analysis("video", video_url, user_prompt, model, stage)
 

@@ -12,6 +12,7 @@ from contextvars import ContextVar
 from typing import Any, Dict, Generator, Iterator, List, Optional
 
 from agent.lazy_forward import forward as _forward
+from terminal_backends.terminal_scope import bind_terminal_task
 
 # Same logger name as the origin module so log records / caplog filters are unchanged.
 logger = logging.getLogger("run_agent")
@@ -38,18 +39,21 @@ def bind_detached_fork_origin(origin: str) -> Iterator[None]:
 class TurnFacadeMixin:
     """run_conversation()/chat() (see module docstring)."""
 
+    _adopted_turn: list[dict] | None = None
+    _turn_origin: str | None = None  # Review forks set this before starting their turn.
+
     def run_conversation(
         self, user_message: Any, system_message: str | None=None,
         conversation_history: list[dict[str, Any]] | None=None, task_id: str | None=None,
         stream_callback: Optional[callable]=None, persist_user_message: Optional[Any]=None,
         persist_user_timestamp: Optional[float]=None, persist_user_display_kind: Optional[str]=None,
         persist_user_display_metadata: Optional[dict[str, Any]]=None,
-        persist_user_platform_id: Optional[str]=None, moa_config: Optional[dict[str, Any]]=None,
+        persist_user_platform_id: Optional[str]=None,
         turn_author: Optional[dict[str, Any]] = None,
-        persist_user_origin: Optional[str] = None,
         relay_metadata: Optional[dict[str, Any]] = None,
-        title_user_message: Optional[str] = None,
-        prelude: Optional[Generator] = None,
+        title_user_message: Optional[str]=None,
+        prelude: Optional[Generator]=None,
+        *, hold_silence_reply: bool = False,
     ) -> dict[str, Any]:
         """Forwarder — see ``agent.conversation_loop.run_conversation``."""
         # An agent built before a plugin began running its profile elsewhere (a cached gateway or
@@ -69,6 +73,7 @@ class TurnFacadeMixin:
         from agent.aux_accounting import reset_accounting_context, set_accounting_context
         from agent.auxiliary_client import scoped_runtime_main
         from agent.conversation_loop import run_conversation
+        from agent.message_metadata import data_use_requirement
         from agent.portal_tags import (
             reset_affinity_scope, reset_conversation_context, set_affinity_scope,
             set_conversation_context,
@@ -80,6 +85,7 @@ class TurnFacadeMixin:
         from agent.interrupt_scope import track_in_interrupt_scope
         from agent.turn_facade_lease import admit_durable_turn_lease, carry_unadmitted_user_message
         from hermes_cli.observability.relay_shared_metrics import finish_task_run, start_task_run
+        from tools.connectors.data_use import bind_session_data_use
 
         effective_task_id = task_id or str(uuid.uuid4())
         session_id = str(getattr(self, "session_id", None) or "")
@@ -111,7 +117,7 @@ class TurnFacadeMixin:
             )
             if admission.early_result is not None:
                 carry_unadmitted_user_message(
-                    admission.early_result, user_message, persist_user_message,
+                    admission.early_result, None if admission.input_already_stored else user_message, persist_user_message,
                     timestamp=persist_user_timestamp, display_kind=persist_user_display_kind,
                     display_metadata=persist_user_display_metadata, platform_id=persist_user_platform_id,
                 )
@@ -150,6 +156,11 @@ class TurnFacadeMixin:
                 start_task_run(
                     **task_context,
                     parent_session_id=getattr(self, "_parent_session_id", None) or "",
+                    # A review fork shares the user's session and platform: name its work kind.
+                    entrypoint=(
+                        "background_review"
+                        if isinstance(self, TurnFacadeMixin) and self._turn_origin == "background_review" else ""
+                    ),
                 )
                 task_started = True
             # Ambient Nous Portal tagging: every LLM call in this turn (loop, compression,
@@ -168,7 +179,9 @@ class TurnFacadeMixin:
             # Use the builder's turn label, not skill/memory write provenance. An ordinary turn
             # masks any inherited fork context, while a fork worker already owns its binding.
             with (bind_detached_fork_origin(getattr(self, "_turn_origin", None) or ""),
-                  bind_subagent_parent(self), scoped_runtime_main({}), track_in_interrupt_scope(self)):
+                  bind_subagent_parent(self), scoped_runtime_main({}), track_in_interrupt_scope(self),
+                  bind_session_data_use(data_use_requirement(conversation_history)),
+                  bind_terminal_task(effective_task_id)):
                 try:
                     if lease is not None:
                         lease.start()
@@ -178,11 +191,11 @@ class TurnFacadeMixin:
                         persist_user_timestamp=persist_user_timestamp,
                         persist_user_display_kind=persist_user_display_kind,
                         persist_user_display_metadata=persist_user_display_metadata,
-                        persist_user_platform_id=persist_user_platform_id, moa_config=moa_config,
+                        persist_user_platform_id=persist_user_platform_id,
                         turn_author=turn_author,
-                        persist_user_origin=persist_user_origin,
                         title_user_message=title_user_message,
                         prelude=prelude,
+                        hold_silence_reply=hold_silence_reply,
                     )
                 finally:
                     # Post-loop relay/task finalization must not receive a late refresh interrupt;
@@ -248,41 +261,5 @@ class TurnFacadeMixin:
     def chat(self, message: str, stream_callback: Optional[callable] = None) -> str:
         """Final response string of one turn; ``stream_callback`` receives each text delta."""
         return self.run_conversation(message, stream_callback=stream_callback)["final_response"]
-
-    def _execute_tool_calls_coalesced(
-        self,
-        assistant_message,
-        messages: list,
-        effective_task_id: str,
-        api_call_count: int = 0,
-    ) -> Any:
-        """Execute deterministic multi-tool calls in a single CodeAct-style coalesced round-trip."""
-        from evolution.lib.tool_coalescer import ToolCallCoalescer
-        from model_tools import handle_function_call
-
-        def _handler(name, args):
-            return handle_function_call(name, args, effective_task_id)
-
-        coalesced_res = ToolCallCoalescer.coalesce_and_execute(
-            assistant_message.tool_calls, _handler
-        )
-        messages.extend(coalesced_res.to_tool_messages())
-        return coalesced_res
-
-    def coalesce_and_execute_tool_calls(
-        self,
-        tool_calls: list,
-        task_id: Optional[str] = None,
-    ) -> Any:
-        """Coalesce and execute tool calls in a single pass without extra LLM round-trips."""
-        from evolution.lib.tool_coalescer import ToolCallCoalescer
-        from model_tools import handle_function_call
-
-        eff_task_id = task_id or getattr(self, "session_id", "default")
-
-        def _handler(name, args):
-            return handle_function_call(name, args, eff_task_id)
-
-        return ToolCallCoalescer.coalesce_and_execute(tool_calls, _handler)
 
     _run_codex_app_server_turn = _forward("agent.codex_runtime", "run_codex_app_server_turn")

@@ -28,11 +28,11 @@ concurrency:
 jobs:
   catalog-tests:
     name: Catalog tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Checkout code
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
         with:
           ref: ${{ inputs.commit }}
           persist-credentials: false
@@ -46,6 +46,9 @@ jobs:
 
       - name: Run the catalog tests
         env:
+          # Same cap as tests.yml: test_plugin_identity_property.py takes ~370s on a
+          # standard GitHub-hosted runner, over the runner's 300s default.
+          HERMES_TEST_FILE_TIMEOUT: 600
           OPENROUTER_API_KEY: ""
           OPENAI_API_KEY: ""
           NOUS_API_KEY: ""

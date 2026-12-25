@@ -217,26 +217,6 @@ def drain_transcript_spool(session_id: str, replay, *, db_known_failing: bool = 
     return replayed, remaining
 
 
-def _downgrade_spooled_origin(value: Any) -> Optional[str]:
-    """Never let a spool file assert human provenance.
-
-    The spool is a plain file in a directory the agent itself can write to, so
-    treating its ``origin`` as authoritative would hand a prompt-injected turn
-    a way to mint trusted provenance. Known non-human values are carried
-    through; anything else, "human" included, becomes None.
-    """
-    from agent.message_metadata import (
-        MESSAGE_ORIGIN_API,
-        MESSAGE_ORIGIN_RUNTIME,
-        normalize_message_origin,
-    )
-
-    normalized = normalize_message_origin(value)
-    if normalized in (MESSAGE_ORIGIN_RUNTIME, MESSAGE_ORIGIN_API):
-        return normalized
-    return None
-
-
 def _json_safe(value: Any) -> bool:
     try:
         json.dumps(value)
@@ -250,7 +230,7 @@ def _serialise_value(value: Any) -> Optional[dict]:
     if hasattr(value, "text"):  # MessageEvent-like object
         result: dict[str, Any] = {"text": getattr(value, "text", "")}
         for attr in ("session_id", "platform", "sender_id", "sender_name", "reply_to", "media",
-                     "raw_event", "internal", "origin"):
+                     "raw_event"):
             val = getattr(value, attr, None)
             if val is not None:
                 result[attr] = val if _json_safe(val) else str(val)
@@ -515,15 +495,8 @@ def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
                        "session_key-to-id resolution failed. "
                        "The message text is preserved in %s", session_key, path)
         return False
-    target.messages.append(
-        session_id,
-        NewMessage(
-            role="user",
-            content=text,
-            origin=_downgrade_spooled_origin(data.get("origin")),
-            timestamp=payload.get("ts", int(time.time())),
-        ),
-    )
+    target.messages.append(session_id, NewMessage(role="user", content=text,
+                                                  timestamp=payload.get("ts", int(time.time()))))
     return True
 
 

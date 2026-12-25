@@ -10,9 +10,12 @@ Closes the feedback loop for triggered skills:
 from __future__ import annotations
 
 import json
+import logging
 import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_MIN_USES = 5
 DEFAULT_MIN_SUCCESS_RATE = 0.5
@@ -36,7 +39,7 @@ class _SkillOutcomeStore:
                 self._stats = data.get("stats", {})
                 self._events = data.get("events", [])
         except Exception:
-            pass
+            logger.debug("_load: optional step failed", exc_info=True)
 
     def _save(self) -> None:
         if not self._storage_file:
@@ -48,7 +51,10 @@ class _SkillOutcomeStore:
                 encoding="utf-8",
             )
         except Exception:
-            pass
+            logger.warning(
+                "skill outcome log could not be written; this update is lost",
+                exc_info=True,
+            )
 
     def record_outcome(
         self,

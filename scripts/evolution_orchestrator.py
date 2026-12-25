@@ -56,7 +56,7 @@ import json
 import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Callable, Any, Dict, List, Optional, Tuple
 
 # Wire the parallel draft selector (#798 inc 2) as real call sites.
 # The orchestrator gains a ``draft`` command that builds N identical tasks
@@ -326,7 +326,7 @@ def _read_text(path: Optional[str]) -> tuple[Optional[str], Optional[str]]:
 
 def _load_json(path: Optional[str]) -> tuple[Any, Optional[str]]:
     raw, err = _read_text(path)
-    if err:
+    if err or raw is None:
         return None, err
     try:
         return json.loads(raw), None
@@ -334,72 +334,64 @@ def _load_json(path: Optional[str]) -> tuple[Any, Optional[str]]:
         return None, f"input is not valid JSON: {exc}"
 
 
-def _cmd_build(argv: list[str]) -> int:
-    subtask = ""
-    angles: list[str] = []
-    max_workers = DEFAULT_MAX_WORKERS
-    toolsets: Optional[list[str]] = None
-    complexity: Optional[str] = None
-    memo_path: Optional[str] = None
-    i = 0
-    while i < len(argv):
+def _csv(value: str) -> list[str]:
+    return [t.strip() for t in value.split(",") if t.strip()]
+
+
+#: flag -> (destination, converter, what to say when the converter rejects the value)
+_BUILD_FLAGS: dict[str, tuple[str, Callable[[str], Any], str]] = {
+    "--subtask": ("subtask", str, ""),
+    "--angle": ("angle", str, ""),
+    "--max-workers": ("max_workers", int, "must be an int"),
+    "--toolsets": ("toolsets", _csv, ""),
+    "--complexity": ("complexity", str, ""),
+    "--memo": ("memo", str, ""),
+}
+_DRAFT_FLAGS: dict[str, tuple[str, Callable[[str], Any], str]] = {
+    "--goal": ("goal", str, ""),
+    "--drafters": ("drafters", int, "must be int"),
+    "--context": ("context", str, ""),
+    "--toolsets": ("toolsets", _csv, ""),
+    "--memo": ("memo", str, ""),
+}
+
+
+def _parse_flags(
+    argv: list[str], flags: dict[str, tuple[str, Callable[[str], Any], str]]
+) -> Optional[dict[str, list[Any]]]:
+    """``{destination: values in order}`` of ``--flag value`` pairs, or None after printing why not."""
+    values: dict[str, list[Any]] = {}
+    for i in range(0, len(argv), 2):
         arg = argv[i]
-        if arg == "--subtask":
-            if i + 1 >= len(argv):
-                print(
-                    "[evolution-orchestrator] --subtask needs a value", file=sys.stderr
-                )
-                return 2
-            subtask = argv[i + 1]
-            i += 2
-        elif arg == "--angle":
-            if i + 1 >= len(argv):
-                print("[evolution-orchestrator] --angle needs a value", file=sys.stderr)
-                return 2
-            angles.append(argv[i + 1])
-            i += 2
-        elif arg == "--max-workers":
-            if i + 1 >= len(argv):
-                print(
-                    "[evolution-orchestrator] --max-workers needs a value",
-                    file=sys.stderr,
-                )
-                return 2
-            try:
-                max_workers = int(argv[i + 1])
-            except ValueError:
-                print(
-                    f"[evolution-orchestrator] --max-workers must be an int, got {argv[i + 1]!r}",
-                    file=sys.stderr,
-                )
-                return 2
-            i += 2
-        elif arg == "--toolsets":
-            if i + 1 >= len(argv):
-                print(
-                    "[evolution-orchestrator] --toolsets needs a value", file=sys.stderr
-                )
-                return 2
-            toolsets = [t.strip() for t in argv[i + 1].split(",") if t.strip()]
-            i += 2
-        elif arg == "--complexity":
-            if i + 1 >= len(argv):
-                print(
-                    "[evolution-orchestrator] --complexity needs a value",
-                    file=sys.stderr,
-                )
-                return 2
-            complexity = argv[i + 1]
-            i += 2
-        elif arg == "--memo":
-            if i + 1 >= len(argv):
-                print("[evolution-orchestrator] --memo needs a value", file=sys.stderr)
-                return 2
-            memo_path = argv[i + 1]
-            i += 2
-        else:
+        if arg not in flags:
             print(f"[evolution-orchestrator] unknown flag: {arg}", file=sys.stderr)
-            return 2
+            return None
+        if i + 1 >= len(argv):
+            print(f"[evolution-orchestrator] {arg} needs a value", file=sys.stderr)
+            return None
+        destination, convert, rejection = flags[arg]
+        try:
+            value = convert(argv[i + 1])
+        except ValueError:
+            print(
+                f"[evolution-orchestrator] {arg} {rejection}, got {argv[i + 1]!r}",
+                file=sys.stderr,
+            )
+            return None
+        values.setdefault(destination, []).append(value)
+    return values
+
+
+def _cmd_build(argv: list[str]) -> int:
+    values = _parse_flags(argv, _BUILD_FLAGS)
+    if values is None:
+        return 2
+    subtask = values.get("subtask", [""])[-1]
+    angles: list[str] = values.get("angle", [])
+    max_workers = values.get("max_workers", [DEFAULT_MAX_WORKERS])[-1]
+    toolsets: Optional[list[str]] = values.get("toolsets", [None])[-1]
+    complexity: Optional[str] = values.get("complexity", [None])[-1]
+    memo_path: Optional[str] = values.get("memo", [None])[-1]
     if not _clean_str(subtask):
         print("[evolution-orchestrator] --subtask is required", file=sys.stderr)
         return 2
@@ -488,60 +480,14 @@ def _cmd_draft(argv: list[str]) -> int:
     ``dropped == n_drafters`` and ``memo_skip: true`` — the edit is not
     re-attempted this cycle.
     """
-    goal = ""
-    n_drafters = 3  # DEFAULT_MAX_DRAFTERS from the draft selector
-    context = ""
-    toolsets: Optional[list[str]] = None
-    memo_path: Optional[str] = None
-    i = 0
-    while i < len(argv):
-        arg = argv[i]
-        if arg == "--goal":
-            if i + 1 >= len(argv):
-                print("[evolution-orchestrator] --goal needs a value", file=sys.stderr)
-                return 2
-            goal = argv[i + 1]
-            i += 2
-        elif arg == "--drafters":
-            if i + 1 >= len(argv):
-                print(
-                    "[evolution-orchestrator] --drafters needs a value", file=sys.stderr
-                )
-                return 2
-            try:
-                n_drafters = int(argv[i + 1])
-            except ValueError:
-                print(
-                    f"[evolution-orchestrator] --drafters must be int, got {argv[i + 1]!r}",
-                    file=sys.stderr,
-                )
-                return 2
-            i += 2
-        elif arg == "--context":
-            if i + 1 >= len(argv):
-                print(
-                    "[evolution-orchestrator] --context needs a value", file=sys.stderr
-                )
-                return 2
-            context = argv[i + 1]
-            i += 2
-        elif arg == "--toolsets":
-            if i + 1 >= len(argv):
-                print(
-                    "[evolution-orchestrator] --toolsets needs a value", file=sys.stderr
-                )
-                return 2
-            toolsets = [t.strip() for t in argv[i + 1].split(",") if t.strip()]
-            i += 2
-        elif arg == "--memo":
-            if i + 1 >= len(argv):
-                print("[evolution-orchestrator] --memo needs a value", file=sys.stderr)
-                return 2
-            memo_path = argv[i + 1]
-            i += 2
-        else:
-            print(f"[evolution-orchestrator] unknown flag: {arg}", file=sys.stderr)
-            return 2
+    values = _parse_flags(argv, _DRAFT_FLAGS)
+    if values is None:
+        return 2
+    goal = values.get("goal", [""])[-1]
+    n_drafters = values.get("drafters", [3])[-1]  # DEFAULT_MAX_DRAFTERS from the draft selector
+    context = values.get("context", [""])[-1]
+    toolsets: Optional[list[str]] = values.get("toolsets", [None])[-1]
+    memo_path: Optional[str] = values.get("memo", [None])[-1]
     if not _clean_str(goal):
         print("[evolution-orchestrator] --goal is required", file=sys.stderr)
         return 2

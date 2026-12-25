@@ -52,9 +52,12 @@ NEVER silently makes a network call.
 from __future__ import annotations
 
 import json
+import logging
 import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 # The signature an injected LLM function must satisfy. It receives the regression
 # verdict and returns model-authored human-readable fields (e.g. ``title``,
@@ -303,6 +306,7 @@ def build_regression_issue(
         except Exception as exc:  # pragma: no cover - exercised via stub in tests
             # A failing LLM must degrade to the deterministic envelope, never
             # crash the gate.
+            logger.debug("build_regression_issue: using the fallback after an error", exc_info=True)
             authored = {}
             issue["llm_error"] = _coerce_str(exc)
         if not isinstance(authored, dict):

@@ -1,7 +1,7 @@
 """Outer-iteration bookkeeping for the conversation turn loop, in call order:
 ``begin_iteration`` (pending redirect, interrupt / review-budget / iteration-budget exits),
 ``prepare_iteration`` (``agent:step`` callback, skill-nudge counter, pre-API ``/steer`` drain as a
-standalone user row after the newest tool result, run-budget wrap-up notice, tool_call
+standalone user row appended after a live tool-result tail, run-budget wrap-up notice, tool_call
 argument sanitization, interrupt-placeholder ghost-row neutralisation, role-alternation repair),
 ``announce_api_call`` (verbose summary / quiet spinner) and, after the retry loop,
 ``apply_retry_restarts`` (consumes the ``TurnRetryState`` restart flags). Nothing here
@@ -18,19 +18,19 @@ from typing import Any, Dict, List, Tuple
 
 from agent.display import KawaiiSpinner
 from agent.interrupt_control import interrupt_issuer, interrupted_during_api_call_reason
+from agent.route_verdicts import route_visit
 from agent.turn_context_compaction import _reanchor
 from agent.turn_truncation import boosted_output_cap
 
 logger = logging.getLogger("agent.conversation_loop")
 
-# #3540: below this many audited traces the residual-budget value of a restart
-# is uncertified, so a bad-run signal abstains instead of restarting. Callers
-# that record no sample (trace_sample_size unset) keep the current behaviour.
-_MIN_CERTIFIED_TRACE_SAMPLE = 30
 
-
-def _anchors_current_turn(messages: Any, idx: Any, user_message: Any) -> bool:
-    """True when ``messages[idx]`` is this turn's user row (verbatim, or its user-originated view)."""
+def _anchors_current_turn(messages: Any, idx: Any, user_message: Any, turn_uid: Any = None) -> bool:
+    """True when ``messages[idx]`` is this turn's user row: with a staged ``turn_uid`` the row holding it (-1 once
+    no row does: fails closed), else verbatim, or its user-originated view."""
+    if isinstance(turn_uid, str) and turn_uid:
+        from session_rules.turns import turn_row_index
+        return isinstance(idx, int) and turn_row_index(messages, turn_uid) == idx
     if not isinstance(idx, int) or not 0 <= idx < len(messages):
         return False
     msg = messages[idx]
@@ -60,8 +60,6 @@ def _maybe_inject_iteration_budget_warning(agent: Any, messages: Any) -> bool:
         return False
 
     ratio = getattr(agent, "budget_warning_ratio", None)
-    if not isinstance(ratio, (int, float)):
-        ratio = None
     kanban_worker = (
         bool(os.environ.get("HERMES_KANBAN_TASK"))
         and is_dispatcher_owned_worker_context()
@@ -70,21 +68,17 @@ def _maybe_inject_iteration_budget_warning(agent: Any, messages: Any) -> bool:
     if ratio is None and kanban_worker:
         ratio = 0.9
     budget = getattr(agent, "iteration_budget", None)
-    max_total = getattr(budget, "max_total", None)
-    used = getattr(budget, "used", None)
     if (
         ratio is None
         or budget is None
-        or not isinstance(max_total, (int, float))
-        or not isinstance(used, (int, float))
-        or max_total <= 1
-        or max_total >= sys.maxsize
+        or budget.max_total <= 1
+        or budget.max_total >= sys.maxsize
         or getattr(agent, "_iteration_budget_warning_injected", False)
-        or used < min(ratio * max_total, max_total - 1)
+        or budget.used < min(ratio * budget.max_total, budget.max_total - 1)
     ):
         return False
     notice = ITERATION_BUDGET_WARNING_TEMPLATE.format(
-        used=used, maximum=max_total
+        used=budget.used, maximum=budget.max_total
     )
     if kanban_worker:
         notice += (
@@ -119,6 +113,36 @@ class IterationPrep:
     messages: Any
     request_logger: Any
     current_turn_user_idx: Any
+    active_system_prompt: Any = None
+
+
+def _route_prompt_key(agent: Any) -> tuple[Any, ...]:
+    """Stable identity of the active route for binding ``active_system_prompt``."""
+    return (
+        route_visit(agent),
+        agent.model,
+        agent.provider,
+        agent.base_url,
+        agent.api_mode,
+    )
+
+
+def _sync_active_system_prompt_for_route(agent: Any, active_system_prompt: Any, turn_id: Any) -> Any:
+    """Single owner for rebinding the turn loop's ``active_system_prompt`` after a mid-turn route
+    transition. Same-route local overrides (ASCII sanitization, compaction) stay intact; a mid-turn
+    ``None`` cached prompt (wire switch) never clobbers ``active_system_prompt``; a new ``turn_id``
+    binds its initial route key without overwriting the turn's initial prompt."""
+    if turn_id is None:
+        return active_system_prompt
+    route_key = _route_prompt_key(agent)
+    prev = vars(agent).get("_loop_prompt_route_binding")
+    if isinstance(prev, tuple) and len(prev) == 2 and prev[0] == turn_id and prev[1] != route_key:
+        sp = agent._cached_system_prompt
+        if isinstance(sp, str) and sp:
+            active_system_prompt = sp
+    with suppress(Exception):
+        agent._loop_prompt_route_binding = (turn_id, route_key)
+    return active_system_prompt
 
 
 # Retire hidden interrupt placeholders whose text the model echoes on replay
@@ -154,6 +178,7 @@ def _neutralise_replay_echo_ghosts(seq: list[dict[str, Any]]) -> tuple[list[dict
 
 def prepare_iteration(
     agent: Any, *, messages: Any, api_call_count: Any, user_message: Any = None, current_turn_user_idx: Any = None,
+    active_system_prompt: Any = None, turn_id: Any = None,
 ) -> IterationPrep:
     """Prepare ``messages`` for this iteration in the original order. Every mutation here is
     cache-safe by construction: steer text is appended as a new (not yet persisted) user row, the ghost-row
@@ -165,6 +190,8 @@ def prepare_iteration(
     if getattr(agent, "_nous_wire_pending", None):
         from agent.nous_wire import apply_pending_wire_switch
         apply_pending_wire_switch(agent)
+
+    active_system_prompt = _sync_active_system_prompt_for_route(agent, active_system_prompt, turn_id)
 
     # Fire step_callback for gateway hooks (agent:step event).
     if agent.step_callback is not None:
@@ -183,13 +210,11 @@ def prepare_iteration(
     # 401 was a storm, and the pool benched the sole credential for all of them.
     agent._adopt_nous_key_before_expiry()
 
-    # Drain a /steer sent during the last API call so it lands THIS iteration. Delivered as a
-    # standalone user row after the newest tool result (never smeared onto the tool row: that
-    # row is already persisted append-only, so replay would diverge from the live request and
-    # break the prompt cache — same contract as apply_pending_steer_to_tool_results).
-    _pre_api_steer = agent._drain_pending_steer()
-    if _pre_api_steer:
-        _inject_steer_after_newest_tool_result(agent, messages, _pre_api_steer)
+    # Deliver a /steer sent during the last API call THIS iteration, but only when a tool result
+    # is the live tail: it is appended there as a standalone user row (never smeared onto the
+    # tool row, never inserted mid-list). Otherwise it stays buffered for the post-tool drain or
+    # the turn-end hand-back, so no row already sent or persisted is ever reordered.
+    _deliver_pending_steer_at_tool_tail(agent, messages)
 
     # One-shot run-budget wrap-up notice at 80% of agent.run_budget_seconds, appended to the
     # newest tool result; off with no budget.
@@ -256,7 +281,8 @@ def prepare_iteration(
     # tool rows: prefix canonicalization then drops the assistant tool_call whose result fell past the
     # split, the orphaned result is sanitized away, and the model silently loses tool output that
     # state.db still holds. A valid index always lands on this turn's user row; re-anchor otherwise.
-    if user_message is not None and not _anchors_current_turn(messages, current_turn_user_idx, user_message):
+    if user_message is not None and not _anchors_current_turn(
+            messages, current_turn_user_idx, user_message, agent._current_turn_message_uid):
         _reanchored_idx = _reanchor(agent, messages, user_message)
         request_logger.info(
             "Re-anchored stale current_turn_user_idx %s -> %s (session=%s)",
@@ -266,6 +292,7 @@ def prepare_iteration(
     return IterationPrep(
         action="fallthrough", messages=messages, request_logger=request_logger,
         current_turn_user_idx=current_turn_user_idx,
+        active_system_prompt=active_system_prompt,
     )
 
 
@@ -292,18 +319,25 @@ def _previous_tool_round(messages: Any) -> list:
     return []
 
 
-def _inject_steer_after_newest_tool_result(agent: Any, messages: Any, steer_text: str) -> None:
-    """Append the steer marker as a standalone user row after the newest tool message; with no
-    tool message, put the text back so the post-tool-execution drain delivers it later."""
-    for _si in range(len(messages) - 1, -1, -1):
-        _sm = messages[_si]
-        if isinstance(_sm, dict) and _sm.get("role") == "tool":
-            from agent.prompt_builder import steer_user_row
-            messages.insert(_si + 1, steer_user_row(steer_text))
-            logger.debug("Pre-API-call steer drain: appended user row after tool msg at index %d", _si)
-            return
-    from agent.agent_runtime_helpers import _requeue_pending_steer
-    _requeue_pending_steer(agent, steer_text)
+def _deliver_pending_steer_at_tool_tail(agent: Any, messages: Any) -> bool:
+    """Drain the pending steer and append it as a standalone user row, only when
+    ``messages[-1]`` is a tool result (the live tail). Otherwise drain nothing: the steer stays
+    in its buffer, tickets and order untouched, for ``apply_pending_steer_to_tool_results`` or
+    the turn finalizer's hand-back. Never inserts mid-list: rows before the tail belong to an
+    earlier turn or were already sent and flushed append-only, so an insert would make the
+    live request differ from every replay of state.db and break the prompt cache."""
+    from session_rules.recovery import trailing_tool_run_has_receipt
+    if not trailing_tool_run_has_receipt(messages):
+        return False
+    steer_text = agent._drain_pending_steer()
+    if not steer_text:
+        return False
+    from agent.interrupt_control import notify_steer_drained
+    from agent.voice_turn_route import spoken_steer_row
+    messages.append(spoken_steer_row(agent, steer_text))
+    logger.debug("Pre-API-call steer drain: appended user row after the tool-result tail")
+    notify_steer_drained(agent, steer_text, "before_request")
+    return True
 
 
 @dataclass
@@ -358,15 +392,11 @@ class IterationStart:
     api_call_count: Any
     interrupted: Any
     _turn_exit_reason: Any
-    final_response: Any = None
-    failed: bool = False
-    messages: Any = None
 
 
 def begin_iteration(
     agent: Any, *, messages: Any, conversation_history: Any, original_user_message: Any,
     api_call_count: Any, interrupted: Any, _turn_exit_reason: Any,
-    final_response: Any = None, failed: bool = False,
 ) -> IterationStart:
     """Iteration entry in the original order: apply a pending redirect, reset the checkpoint
     dedup, then the interrupt / review-budget / iteration-budget exits. ``api_call_count`` is
@@ -380,19 +410,27 @@ def begin_iteration(
             action=action, original_user_message=original_user_message,
             api_call_count=api_call_count, interrupted=interrupted,
             _turn_exit_reason=_turn_exit_reason,
-            final_response=final_response,
-            failed=failed,
-            messages=messages,
         )
 
     _redirect_text = agent._drain_pending_redirect()
     if _redirect_text:
+        # A steer accepted while a tool result is still the tail lands there first; once the
+        # correction rows follow, the tail is no longer a tool result and an insert would bury it.
+        _deliver_pending_steer_at_tool_tail(agent, messages)
         _apply_active_turn_redirect(agent, messages, _redirect_text)
         if isinstance(original_user_message, str):
             original_user_message = (
                 f"{original_user_message}\n\n" f"User correction during the turn: {_redirect_text}"
             )
-        agent._persist_session(messages, conversation_history)
+        from agent.interrupt_control import (
+            detach_undispatched_steer_rows,
+            reattach_undispatched_steer_rows,
+        )
+        _detached_steers = detach_undispatched_steer_rows(agent, messages)
+        try:
+            agent._persist_session(messages, conversation_history)
+        finally:
+            reattach_undispatched_steer_rows(messages, _detached_steers)
 
     # Reset per-turn checkpoint dedup so each iteration can take one snapshot.
     agent._checkpoint_mgr.new_turn()
@@ -432,134 +470,6 @@ def begin_iteration(
         if not agent.quiet_mode:
             agent._safe_print(f"\n⚠️  Iteration budget exhausted ({agent.iteration_budget.used}/{agent.iteration_budget.max_total} iterations used)", diagnostic=True)
         return _verdict("break")
-
-    # Loop guard: if the model is stuck repeating one tool (or repeatedly
-    # failing the same tool), inject a ONE-TIME advisory nudge to break the
-    # spiral and re-check the goal (#173/#174/#175/#176/#143). Advisory only:
-    # it appends a user message, never blocks a tool call. Nudges once per
-    # stuck run (tracked by the trailing tool name) to avoid spamming.
-    #
-    # Cron exception (#624): advisory nudges are routinely ignored by the
-    # model (observed: 9 warnings, 65 consecutive terminal calls, zero
-    # course-correction) with no human present to intervene. In unattended
-    # cron sessions specifically, once the SAME stuck run has already been
-    # nudged CRON_LOOP_GUARD_HARD_STOP_THRESHOLD times, stop wasting the
-    # rest of the budget: end the turn as a failure instead of nudging
-    # again. Interactive surfaces (CLI/gateway/messaging) keep the purely
-    # advisory behavior — a human is present to course-correct there.
-    try:
-        from agent import loop_guard as _loop_guard
-
-        _lg_sig = _loop_guard.current_run_signature(messages)
-        _lg_tool = _lg_sig[0] if _lg_sig else None
-        _lg_count = _lg_sig[1] if _lg_sig else 0
-        _lg_prev = getattr(
-            agent, "_loop_guard_nudged", None
-        )  # (tool, count) | None
-        # The cron warning counter tracks a SEPARATE "which tool is the
-        # trailing run currently on" identity from `_loop_guard_nudged`
-        # (which only updates when a nudge actually fires). Without this,
-        # a resolved spiral's warning count silently survives an
-        # intervening run of a DIFFERENT (or no) tool and wrongly carries
-        # over once the same tool name starts a brand-new, unrelated
-        # spiral later in the session — inflating its warning count and
-        # cron-hard-stopping on what should be only its first nudge.
-        # Reset whenever the trailing run's tool identity changes at all,
-        # not just when it goes fully quiet.
-        if _lg_tool != getattr(agent, "_loop_guard_tracked_tool", None):
-            agent._loop_guard_tracked_tool = _lg_tool
-            agent._loop_guard_nudged = None
-            agent._loop_guard_warning_count = 0
-            _lg_prev = None
-        # Re-nudge when the stuck run is NEW (no nudge yet) OR it has
-        # grown by >=3 calls since the last nudge. Without the growth check a
-        # single nudge fired once and then went silent for the next dozen
-        # identical calls — the spiral ran on to 15+ unguided (#231). Escalating
-        # re-nudges keep pressure on a persistent loop.
-        if _lg_tool is not None and (
-            _lg_prev is None or _lg_count - _lg_prev[1] >= 3
-        ):
-            _lg_nudge = _loop_guard.maybe_nudge(messages)
-            if _lg_nudge:
-                # Decide hard-stop eligibility on the trailing run BEFORE the
-                # advisory nudge is appended (appending a user message would
-                # truncate what the guard sees as the trailing single-tool
-                # run and always read "not stuck").
-                _lg_genuine_spiral = _loop_guard.run_warrants_cron_hard_stop(
-                    messages
-                )
-                messages.append({"role": "user", "content": _lg_nudge})
-                _lg_warnings = getattr(agent, "_loop_guard_warning_count", 0) + 1
-                agent._loop_guard_warning_count = _lg_warnings
-                agent._loop_guard_nudged = (_lg_tool, _lg_count)
-                if "ESCALATED INTERRUPT" in _lg_nudge:
-                    logger.warning(
-                        "loop_guard: ESCALATED INTERRUPT for %s (%d calls) — "
-                        "deep mono-tool spiral detected (#432)",
-                        _lg_tool,
-                        _lg_count,
-                    )
-                if (
-                    _loop_guard.should_cron_hard_stop(
-                        getattr(agent, "platform", None), _lg_warnings
-                    )
-                    and _lg_genuine_spiral
-                ):
-                    logger.warning(
-                        "loop_guard: cron hard stop — `%s` stuck run nudged "
-                        "%d times unattended, ending turn as a failure "
-                        "instead of burning the rest of the budget (#624)",
-                        _lg_tool,
-                        _lg_warnings,
-                    )
-                    final_response = (
-                        f"[loop-guard] Unattended cron session stuck on `{_lg_tool}` "
-                        f"— {_lg_warnings} advisory warnings were ignored across "
-                        f"{_lg_count} consecutive calls with no course-correction. "
-                        f"Stopping now rather than exhausting the run's budget."
-                    )
-                    failed = True
-                    _turn_exit_reason = "loop_guard_cron_hard_stop"
-                    messages.append({
-                        "role": "assistant",
-                        "content": final_response,
-                    })
-                    return _verdict("break")
-                elif _loop_guard.should_interactive_hard_stop(
-                    getattr(agent, "platform", None),
-                    _lg_warnings,
-                    _lg_genuine_spiral,
-                ):
-                    logger.warning(
-                        "loop_guard: interactive hard stop — `%s` failing "
-                        "spiral nudged %d times with no course-correction "
-                        "(%d consecutive calls), ending turn as a failure "
-                        "(#1109)",
-                        _lg_tool,
-                        _lg_warnings,
-                        _lg_count,
-                    )
-                    final_response = (
-                        f"[loop-guard] `{_lg_tool}` has been failing "
-                        f"repeatedly — {_lg_warnings} advisory warnings were "
-                        f"ignored across {_lg_count} consecutive calls with no "
-                        f"course-correction. Stopping to preserve context and "
-                        f"budget. Review the errors above and change the "
-                        f"approach, or report the blocker if it can't be "
-                        f"resolved."
-                    )
-                    failed = True
-                    _turn_exit_reason = "loop_guard_interactive_hard_stop"
-                    messages.append({
-                        "role": "assistant",
-                        "content": final_response,
-                    })
-                    return _verdict("break")
-                if not agent.quiet_mode:
-                    agent._safe_print("\n🌀 loop-guard: nudging a strategy change")
-    except Exception as _lg_err:  # never let the guard break the loop
-        logger.debug("loop_guard error (iteration %s): %s", api_call_count, _lg_err)
-
     return _verdict("fallthrough")
 
 
@@ -624,9 +534,11 @@ def apply_retry_restarts(
             )
             # The correction that tripped the cap was never applied; hand it back as the
             # next user turn (result["pending_steer"]) instead of losing it to clear_interrupt().
-            _unapplied = agent._drain_pending_redirect()
+            _unapplied = agent._drain_pending_redirect(unapplied=True)
             if _unapplied:
-                agent.steer(_unapplied)
+                from agent.voice_turn_route import spoken_mode
+                _voice = spoken_mode(vars(agent).get("_redirect_last_drain_voices") or [None])
+                agent.steer(_unapplied, **({"voice": _voice} if _voice else {}))
             return _verdict("break")
         # Cancelled request produced no valid assistant item: reuse the same logical
         # iteration after the outer loop appends partial context + correction.
@@ -669,19 +581,6 @@ def apply_retry_restarts(
         return _verdict("continue")
 
     if _retry.restart_with_rebuilt_messages:
-        # #3540: a bad-run signal restarts the stalled attempt only when the
-        # trace sample certifies the replacement's residual-budget value.
-        # Below the threshold, log the residual budget and abstain.
-        _sample = getattr(agent, "trace_sample_size", None)
-        if _sample is not None and _sample < _MIN_CERTIFIED_TRACE_SAMPLE:
-            _residual = getattr(agent.iteration_budget, "remaining", None)
-            logger.info(
-                "Residual budget %s; restart refused, trace sample %s is below "
-                "the certification threshold %s (arXiv:2610.36544)",
-                _residual, _sample, _MIN_CERTIFIED_TRACE_SAMPLE,
-            )
-            _turn_exit_reason = "residual_budget_uncertified"
-            return _verdict("break")
         restart_count += 1
         if restart_count > max_retries:
             # A stall/failure keeps re-escalating to the fallback chain: stop refunding the

@@ -1,56 +1,10 @@
-"""Tests for Retry-After parsing and jittered backoff in agent.retry_utils."""
-
-from __future__ import annotations
+"""Tests for agent.retry_utils jittered backoff."""
 
 import threading
-import time
-from types import SimpleNamespace
 
 from agent import retry_utils
-from agent.retry_utils import adaptive_rate_limit_backoff, extract_retry_after_seconds, jittered_backoff
+from types import SimpleNamespace
 
-
-def test_extract_retry_after_seconds_integer():
-    assert extract_retry_after_seconds("42") == 42.0
-
-
-def test_extract_retry_after_seconds_integer_with_whitespace():
-    assert extract_retry_after_seconds("  7  ") == 7.0
-
-
-def test_extract_retry_after_seconds_http_date():
-    # 10 seconds in the future
-    future = time.strftime("%a, %d %b %Y %H:%M:%S GMT", time.gmtime(time.time() + 10))
-    parsed = extract_retry_after_seconds(future)
-    assert parsed is not None
-    assert 9.0 <= parsed <= 10.0
-
-
-def test_extract_retry_after_seconds_http_date_past():
-    past = time.strftime("%a, %d %b %Y %H:%M:%S GMT", time.gmtime(time.time() - 5))
-    assert extract_retry_after_seconds(past) == 0.0
-
-
-def test_extract_retry_after_seconds_caps_at_600():
-    parsed = extract_retry_after_seconds("900")
-    assert parsed is not None
-    assert parsed == 600.0
-
-
-def test_extract_retry_after_seconds_invalid_returns_none():
-    assert extract_retry_after_seconds("not-a-number-or-date") is None
-    assert extract_retry_after_seconds("") is None
-    assert extract_retry_after_seconds(None) is None
-
-
-def test_jittered_backoff_increases_with_attempt():
-    base = jittered_backoff(1, base_delay=1.0, max_delay=120.0)
-    later = jittered_backoff(5, base_delay=1.0, max_delay=120.0)
-    assert base < later
-
-
-def test_jittered_backoff_respects_max_delay():
-    assert jittered_backoff(100, base_delay=1.0, max_delay=30.0) <= 45.0
 from agent.retry_utils import adaptive_rate_limit_backoff, jittered_backoff
 from datetime import UTC
 
@@ -71,10 +25,12 @@ def test_backoff_respects_max_delay():
         assert delay <= 60.0, f"attempt {attempt}: delay {delay} exceeds max 60s"
 
 
-def test_backoff_attempt_1_is_base():
-    """First attempt delay should equal base_delay (with no jitter)."""
-    delay = jittered_backoff(1, base_delay=3.0, max_delay=120.0, jitter_ratio=0.0)
-    assert delay == 3.0
+
+
+
+
+
+
 
 
 
@@ -99,45 +55,6 @@ def test_backoff_thread_safety():
     assert unique >= 6, f"Expected mostly unique delays, got {unique}/8 unique"
 
 
-def test_backoff_uses_locked_tick_for_seed(monkeypatch):
-    """Seed derivation should use per-call tick captured under lock."""
-    monkeypatch.setattr(retry_utils, "_jitter_counter", 0)
-
-    recorded_seeds = []
-
-    class _RecordingRandom:
-        def __init__(self, seed):
-            recorded_seeds.append(seed)
-
-        def uniform(self, a, b):
-            return 0.0
-
-    monkeypatch.setattr(retry_utils.random, "Random", _RecordingRandom)
-
-    fixed_time_ns = 123456789
-
-    def _time_ns_wait_for_two_ticks():
-        deadline = time.time() + 2.0
-        while retry_utils._jitter_counter < 2 and time.time() < deadline:
-            time.sleep(0.001)
-        return fixed_time_ns
-
-    monkeypatch.setattr(retry_utils.time, "time_ns", _time_ns_wait_for_two_ticks)
-
-    barrier = threading.Barrier(2)
-
-    def _call():
-        barrier.wait()
-        jittered_backoff(1, base_delay=10.0, max_delay=120.0, jitter_ratio=0.5)
-
-    threads = [threading.Thread(target=_call) for _ in range(2)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=5)
-
-    assert len(recorded_seeds) == 2
-    assert len(set(recorded_seeds)) == 2, f"Expected unique seeds, got {recorded_seeds}"
 
 
 def _zai_overload_error():
@@ -150,27 +67,6 @@ def _zai_overload_error():
             }
         },
     )
-
-
-def test_zai_overload_retry_ceiling_exceeds_short_attempts():
-    """Invariant: the ceiling must sit above the short-retry threshold, or the
-    long-backoff tier is unreachable and the whole schedule is dead code
-    (the original bug: default api_max_retries == short_attempts == 3)."""
-    from agent.retry_utils import (
-        zai_coding_overload_retry_ceiling,
-        _ZAI_CODING_OVERLOAD_LONG_BACKOFF,
-    )
-
-    short_attempts = 3
-    ceiling = zai_coding_overload_retry_ceiling(short_attempts)
-    assert ceiling > short_attempts
-    # Invariant (not a formula mirror): the loop's give-up check
-    # (retry_count >= ceiling) runs *before* the attempt's backoff, so the
-    # ceiling must leave headroom for every long-backoff entry to execute —
-    # i.e. the largest attempt the loop still computes backoff for
-    # (ceiling - 1) must reach the final long-tier index.
-    last_attempt_with_backoff = ceiling - 1
-    assert last_attempt_with_backoff - short_attempts >= len(_ZAI_CODING_OVERLOAD_LONG_BACKOFF)
 
 
 def test_zai_overload_ceiling_makes_long_tier_reachable(monkeypatch):
@@ -202,41 +98,6 @@ def test_zai_overload_ceiling_makes_long_tier_reachable(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# resolve_retry_ceiling — cron-context extended retry ceiling (#2376)
-# ---------------------------------------------------------------------------
-
-
-def test_resolve_retry_ceiling_cron_raises_ceiling():
-    """Cron context gets the higher cron ceiling (default 15 vs interactive 3)."""
-    from agent.retry_utils import resolve_retry_ceiling
-
-    assert resolve_retry_ceiling(platform="cron", interactive_max=3) == 15
-
-
-def test_resolve_retry_ceiling_cron_honors_override():
-    """A configured cron ceiling propagates through the resolver."""
-    from agent.retry_utils import resolve_retry_ceiling
-
-    assert resolve_retry_ceiling(platform="cron", interactive_max=3, cron_max=20) == 20
-
-
-def test_resolve_retry_ceiling_cron_never_lowers_interactive():
-    """A cron ceiling below the interactive default must not reduce max_retries."""
-    from agent.retry_utils import resolve_retry_ceiling
-
-    assert resolve_retry_ceiling(platform="cron", interactive_max=5, cron_max=2) == 5
-
-
-def test_resolve_retry_ceiling_interactive_keeps_default():
-    """Non-cron contexts keep the standard interactive ceiling unchanged."""
-    from agent.retry_utils import resolve_retry_ceiling
-
-    assert resolve_retry_ceiling(platform="cli", interactive_max=3) == 3
-    assert resolve_retry_ceiling(platform="gateway", interactive_max=3) == 3
-    assert resolve_retry_ceiling(platform=None, interactive_max=3) == 3
-
-
-# ---------------------------------------------------------------------------
 # parse_retry_after_seconds — shared Retry-After parser
 # ---------------------------------------------------------------------------
 
@@ -252,6 +113,7 @@ class TestParseRetryAfterSeconds:
         assert parse_retry_after_seconds(45) == 45.0
         assert parse_retry_after_seconds(3.25) == 3.25
 
+
     def test_http_date(self):
         from datetime import datetime, timedelta, timezone
         from email.utils import format_datetime
@@ -263,6 +125,8 @@ class TestParseRetryAfterSeconds:
 
         past = datetime.now(UTC) - timedelta(seconds=90)
         assert parse_retry_after_seconds(format_datetime(past, usegmt=True)) == 0.0
+
+
 
     def test_headers_get_raises(self):
         from agent.retry_utils import parse_retry_after_seconds

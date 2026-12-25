@@ -528,24 +528,6 @@ def _unlink_quiet(path: Path) -> None:
         pass
 
 
-def _unreadable_dirs(working_dir: Path) -> list[str]:
-    """Return top-relative paths of directories under *working_dir* that cannot be read (#127)."""
-    unreadable: list[str] = []
-    for root, dirs, _files in os.walk(working_dir):
-        kept: list[str] = []
-        for name in dirs:
-            path = Path(root) / name
-            if os.access(path, os.R_OK | os.X_OK):
-                kept.append(name)
-            else:
-                try:
-                    unreadable.append(str(path.relative_to(working_dir)))
-                except ValueError:
-                    unreadable.append(str(path))
-        dirs[:] = kept
-    return unreadable
-
-
 # ---------------------------------------------------------------------------
 # Store initialisation + legacy migration
 # ---------------------------------------------------------------------------
@@ -1621,24 +1603,8 @@ class CheckpointManager:
             return False
         ok, err = self._stage_with_oversize_preflight(store, working_dir, index_file)
         if not ok:
-            # #127: `git add -A` fails rc=128 when the working tree contains unreadable directories.
-            work_path = _normalize_path(working_dir)
-            unreadable = _unreadable_dirs(work_path) if work_path.is_dir() else []
-            if unreadable:
-                pathspecs = [f":(exclude,top){rel}" for rel in unreadable]
-                logger.warning(
-                    "Checkpoint git-add failed — excluding %d unreadable "
-                    "path(s) from staging and retrying: %s",
-                    len(unreadable), ", ".join(pathspecs),
-                )
-                ok, _, err = _run_git(
-                    ["add", "-A", "--ignore-errors", "--", *pathspecs],
-                    store, working_dir,
-                    timeout=_GIT_TIMEOUT * 2, index_file=index_file,
-                )
-            if not ok:
-                logger.debug("Checkpoint git-add failed: %s", err)
-                return False
+            logger.debug("Checkpoint git-add failed: %s", err)
+            return False
 
         if self.max_file_size_mb > 0:
             if not self._drop_oversize_from_index(store, working_dir, index_file):

@@ -5,10 +5,13 @@ parse the subagent's report to gate completion. CLI call sites — no dead code.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 _FAIL = {
     "verdict": "fail",
@@ -225,7 +228,10 @@ def record_critic_verdict(
             agreement_reason=_s(critic_report.get("agreement_reason")),
         )
     except Exception:
-        pass
+        logger.warning(
+            "qc-review: the critic verdict was not recorded in the ledger",
+            exc_info=True,
+        )
 
 
 def _load_text(path: Optional[str]) -> tuple[str, Optional[str]]:

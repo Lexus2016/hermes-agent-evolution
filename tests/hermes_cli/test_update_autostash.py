@@ -6,101 +6,9 @@ from unittest.mock import patch
 
 import pytest
 
-from hermes_cli import config as hermes_config, main as hermes_main, update_cmd
+from hermes_cli import main as hermes_main, update_cmd
 from tests.hermes_cli.test_update_target_identity import git, update_tree
 from datetime import UTC
-
-
-# ---------------------------------------------------------------------------
-# Managed-uv compatibility for tests that patch shutil.which
-# ---------------------------------------------------------------------------
-# The production code now uses ``ensure_uv()`` / ``update_managed_uv()``
-# instead of ``shutil.which("uv")``.  Many tests in this file patch
-# ``shutil.which`` to control whether uv is "available" — these autouse
-# fixtures make the managed_uv functions delegate to the patched
-# ``shutil.which`` so the existing test setup keeps working without
-# per-test changes.
-@pytest.fixture(autouse=True)
-def _patch_managed_uv(request):
-    """Make managed_uv helpers follow shutil.which mocking in tests."""
-    import shutil
-
-    # resolve_uv delegates to shutil.which("uv") so that test patches
-    # on shutil.which flow through naturally.
-    def _fake_resolve_uv(**kwargs):
-        return shutil.which("uv")
-
-    def _fake_ensure_uv(**kwargs):
-        return shutil.which("uv")
-
-    def _fake_update_managed_uv(**kwargs):
-        return None  # never actually self-update in tests
-
-    with patch("hermes_cli.managed_uv.resolve_uv", side_effect=_fake_resolve_uv), \
-         patch("hermes_cli.managed_uv.ensure_uv", side_effect=_fake_ensure_uv), \
-         patch("hermes_cli.managed_uv.update_managed_uv", side_effect=_fake_update_managed_uv):
-        yield
-
-
-@pytest.fixture(autouse=True)
-def _patch_gateway_discovery():
-    """Keep cmd_update's gateway auto-restart phase off this machine's gateways.
-
-    Tests in this file that reach the full success path (e.g. the #87694
-    orphan-history rescue-ref tests) would otherwise hit real gateway
-    discovery: an unmocked ``find_gateway_pids`` on a box with a live gateway
-    reaches the conftest live-system guard and turns into a spurious
-    ``sys.exit(1)`` (#78574). Discovery returning nothing makes the phase a
-    clean no-op — none of the tests here assert on gateway restarts.
-
-    The launchd scope is neutralised too: on a macOS host the restart phase
-    derives labels from the profile layout, so a default profile alone hands
-    it ``ai.hermes.gateway`` and the verify step exits 1 (#111866, #110701).
-    """
-    with patch("hermes_cli.gateway.find_gateway_pids", return_value=[]), \
-         patch("hermes_cli.gateway.supports_systemd_services", return_value=False), \
-         patch("hermes_cli.update_cmd_fleet._restart_macos_launchd_gateways", lambda *a, **k: None), \
-         patch("hermes_cli.gateway.find_profile_gateway_processes", return_value=[]), \
-         patch("hermes_cli.update_inventory.collect_runtime_inventory", return_value=None), \
-         patch("hermes_cli.update_inventory.report_unaccounted_runtimes", return_value=False), \
-         patch("hermes_cli.update_cmd._restart_macos_launchd_gateways", lambda *a, **kw: None), \
-         patch("hermes_cli.update_cmd_fleet._restart_macos_launchd_gateways", lambda *a, **kw: None), \
-         patch("hermes_cli.update_cmd_fleet._restart_launchd_gateway_after_update", lambda *a, **kw: ([], [])), \
-         patch.object(hermes_main, "_fleet_probe_expected_runtimes", lambda *a, **kw: False), \
-         patch("hermes_cli.update_receipt.collect_fleet_versions", return_value=[]):
-        yield
-
-
-
-
-
-
-
-
-
-
-
-
-
-# ---------------------------------------------------------------------------
-# Update uses .[all] with fallback to .
-# ---------------------------------------------------------------------------
-
-def _setup_update_mocks(monkeypatch, tmp_path):
-    """Common setup for cmd_update tests."""
-    (tmp_path / ".git").mkdir()
-    monkeypatch.setattr(hermes_main, "PROJECT_ROOT", tmp_path)
-    monkeypatch.setattr("hermes_cli.update_owning_install.retarget_to_owning_install", lambda *_: None)
-    monkeypatch.setattr(hermes_main, "_stash_local_changes_if_needed", lambda *a, **kw: None)
-    monkeypatch.setattr(hermes_main, "_restore_stashed_changes", lambda *a, **kw: True)
-    monkeypatch.setattr(hermes_config, "get_missing_env_vars", lambda required_only=True: [])
-    monkeypatch.setattr(hermes_config, "get_missing_config_fields", list)
-    monkeypatch.setattr(hermes_config, "check_config_version", lambda **_kwargs: (5, 5))
-    monkeypatch.setattr(hermes_config, "migrate_config", lambda **kw: {"env_added": [], "config_added": []})
-    monkeypatch.setattr(hermes_main, "_upgrade_pip_before_lazy_refresh", lambda *a, **kw: None)
-    monkeypatch.setattr(hermes_main, "_refresh_active_lazy_features", lambda *a, **kw: True)
-
-
 
 
 @pytest.mark.parametrize('history,failure,keep', [
@@ -519,57 +427,6 @@ def test_gateway_restore_prompt_defaults_to_keep_stash(tmp_path, capsys):
     assert prompts == [("Restore local changes now? [y/N]", "n")]
     assert "still preserved in git stash" in capsys.readouterr().out
 
-
-
-def test_prune_orphan_rescue_refs_with_real_git_unpins_objects(tmp_path):
-    """End-to-end with real git: an orphan rescue ref pins a snapshot's
-    objects against gc; pruning the ref (age-expired) makes them collectable.
-    This is the sabotage/size test for the #87745 bounded-growth mitigation."""
-    import shutil
-    import subprocess
-
-    if shutil.which("git") is None:
-        pytest.skip("git not available")
-
-    def git(*args, check=True):
-        return subprocess.run(
-            ["git", *args], cwd=tmp_path, capture_output=True, text=True, check=check
-        )
-
-    git("init", "-q", "-b", "main")
-    git("config", "user.email", "t@example.com")
-    git("config", "user.name", "t")
-    git("config", "gc.auto", "0")
-    (tmp_path / "f.txt").write_text("base\n")
-    git("add", "-A")
-    git("commit", "-qm", "init")
-
-    # Snapshot commit carrying a "large" payload (scaled down for CI).
-    import os
-
-    (tmp_path / "big.bin").write_bytes(os.urandom(512 * 1024))
-    git("add", "-A")
-    git("commit", "-qm", "snapshot")
-    snap_sha = git("rev-parse", "HEAD").stdout.strip()
-
-    # Rewind, park the snapshot behind an AGE-EXPIRED rescue ref.
-    git("reset", "-q", "--hard", "HEAD~1")
-    old_ref = "refs/hermes-update-backups/orphan-main-20200101-000000-" + snap_sha[:12]
-    git("update-ref", old_ref, snap_sha)
-
-    # With the ref present, gc cannot drop the snapshot objects.
-    git("reflog", "expire", "--expire=now", "--all")
-    git("gc", "-q", "--prune=now")
-    assert git("cat-file", "-e", snap_sha, check=False).returncode == 0
-
-    # Prune (the ref's 2020 timestamp is way past the age window) → ref gone.
-    update_cmd._prune_orphan_rescue_refs(["git"], tmp_path, "main")
-    remaining = git("for-each-ref", "refs/hermes-update-backups/").stdout
-    assert old_ref not in remaining
-
-    # And gc can now reclaim the snapshot's objects.
-    git("gc", "-q", "--prune=now")
-    assert git("cat-file", "-e", snap_sha, check=False).returncode != 0
 
 
 def test_autostash_survives_intent_to_add_entries(tmp_path):

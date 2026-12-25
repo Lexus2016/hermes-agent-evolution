@@ -18,12 +18,15 @@ Design goals (matching the rest of the ``evolution/lib`` corpus):
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Iterable, Optional
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "DirectoryExistenceCheck",
@@ -560,6 +563,7 @@ class FeasibilityGate:
             try:
                 results.append(chk.check(step))
             except Exception as exc:
+                logger.debug("evaluate_step: using the fallback after an error", exc_info=True)
                 results.append(
                     FeasibilityResult(
                         status=FeasibilityStatus.UNCERTAIN,

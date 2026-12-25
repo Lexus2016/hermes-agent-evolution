@@ -26,7 +26,9 @@ def finish_update(*, root, assume_yes, gateway_mode, pre_update_snapshot_id,
     from hermes_cli import update_receipt
     from hermes_cli.update_receipt import TAIL_FOLLOWUPS, record_build_stage, record_followup
     from hermes_cli.update_launch_files import refresh_launch_files
+    from hermes_cli.evolution_layer_update import take_pre_layer_copy
 
+    take_pre_layer_copy(Path(root))  # ahead of the maintenance, which migrates state
     owed = followups if followups is not None else []
     runtime_safe = False
     try:

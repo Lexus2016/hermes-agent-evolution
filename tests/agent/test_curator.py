@@ -73,12 +73,6 @@ def _write_skill(skills_dir: Path, name: str):
 
 
 
-def test_curator_defaults(curator_env):
-    c = curator_env["curator"]
-    assert c.get_interval_hours() == 24 * 7  # 7 days
-    assert c.get_min_idle_hours() == 2
-    assert c.get_stale_after_days() == 30
-    assert c.get_archive_after_days() == 90
 
 def test_bundled_skills_are_off_limits_unless_opted_in(curator_env, monkeypatch):
     """Shipped skills vanishing after 30 idle days is opt-in: with no config the reader says off, and
@@ -293,27 +287,6 @@ def test_cron_referenced_skill_by_name_survives_inactivity(curator_env, monkeypa
 
     assert counts["archived"] == 0
     assert u.load_usage()["quarterly-report"]["state"] == u.STATE_ACTIVE
-
-
-def test_cron_referenced_skill_by_absolute_path_survives_inactivity(curator_env, monkeypatch):
-    """A job may store an absolute skill path — the scheduler resolves it
-    before ``skill_view``. The protection set has to resolve it the same way,
-    or the skill is archived out from under a live job and the next run
-    silently proceeds without its instructions.
-    """
-    c = curator_env["curator"]
-    u = curator_env["usage"]
-    skills_dir = curator_env["home"] / "skills"
-    _write_skill(skills_dir, "quarterly-report")
-    _backdate(u, "quarterly-report", 200)
-    _write_cron_job(curator_env["home"], str(skills_dir / "quarterly-report"), monkeypatch)
-
-    counts = c.apply_automatic_transitions()
-
-    assert counts["archived"] == 0
-    assert u.load_usage()["quarterly-report"]["state"] == u.STATE_ACTIVE
-
-
 
 
 def test_unresolvable_reference_is_kept_verbatim(curator_env, tmp_path, monkeypatch):
@@ -540,9 +513,8 @@ def test_preseeded_never_used_builtin_is_reanchored_not_staled(curator_env, monk
     assert rec["state"] == "active" and rec["first_seen_at"] is not None
     assert datetime.fromisoformat(rec["created_at"]) > datetime.fromisoformat(super_old)
 
-    # One-shot: one day past the configured stale window → stale, not deferred forever.
-    counts = c.apply_automatic_transitions(
-        now=t0 + timedelta(days=c.get_stale_after_days() + 1))
+    # One-shot: 15 days of continued non-use (past stale_after_days=14) → stale, not deferred forever.
+    counts = c.apply_automatic_transitions(now=t0 + timedelta(days=15))
     assert counts["marked_stale"] == 1 and u.get_record("bundled-helper")["state"] == "stale"
 
 
@@ -640,40 +612,6 @@ def test_run_review_synchronous_invokes_llm_stub(curator_env, monkeypatch):
     assert len(calls) == 1
     assert captured  # on_summary was called
     assert any("stubbed-summary" in s for s in captured)
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-# ---------------------------------------------------------------------------
-# Persistence
-# ---------------------------------------------------------------------------
-
-
-
-def test_state_atomic_write_no_tmp_leftovers(curator_env):
-    c = curator_env["curator"]
-    c.save_state({"paused": True})
-    parent = c._state_file().parent
-    tmp_files = [p.name for p in parent.iterdir() if p.name.endswith(".tmp")]
-    assert tmp_files == []
 
 
 

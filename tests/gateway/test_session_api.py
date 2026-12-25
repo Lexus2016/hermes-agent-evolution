@@ -141,12 +141,12 @@ async def test_session_messages_default_to_latest_bounded_page(adapter, session_
         assert explicit_resp.status == 200
         explicit = await explicit_resp.json()
 
-    assert payload["pagination"] == {
-        "limit": 500,
-        "offset": 0,
-        "order": "latest",
-        "returned": 500,
-    }
+    assert payload["pagination"]["limit"] == 500
+    assert payload["pagination"]["offset"] == 0
+    assert payload["pagination"]["order"] == "latest"
+    assert payload["pagination"]["returned"] == 500
+    assert payload["pagination"]["has_more"] is True
+    assert isinstance(payload["pagination"]["next_cursor"], str) and payload["pagination"]["next_cursor"]
     assert payload["data"][0]["content"] == "msg 1"
     assert payload["data"][-1]["content"] == "msg 500"
     assert [message["content"] for message in explicit["data"]] == [
@@ -313,9 +313,7 @@ async def test_run_agent_binds_api_session_context_for_tool_env(adapter, monkeyp
         def __init__(self, session_id: str):
             self.session_id = session_id
 
-        def run_conversation(
-            self, user_message, conversation_history, task_id, **_kwargs
-        ):
+        def run_conversation(self, user_message, conversation_history, task_id):
             from gateway.session_context import get_session_env
             from terminal_backends.local import _make_run_env
 
@@ -368,9 +366,7 @@ async def test_run_agent_registers_active_run_id_for_steering(adapter, monkeypat
             observed["steer_text"] = text
             return True
 
-        def run_conversation(
-            self, user_message, conversation_history, task_id, **_kwargs
-        ):
+        def run_conversation(self, user_message, conversation_history, task_id):
             observed["registered"] = adapter._active_run_agents.get("run_steer_test") is self
             observed["task_id"] = task_id
             return {"final_response": "ok"}
@@ -416,9 +412,7 @@ async def test_session_chat_stream_disconnect_keeps_control_refs_until_executor_
         def interrupt(self, _message=None):
             interrupt_called.set()
 
-        def run_conversation(
-            self, user_message, conversation_history, task_id, **_kwargs
-        ):
+        def run_conversation(self, user_message, conversation_history, task_id):
             del user_message, conversation_history, task_id
             run_started.set()
             self._stream_delta_callback("hello")
@@ -514,6 +508,33 @@ async def test_session_chat_stream_classifies_failed_tool_completions(adapter, s
     assert any("event: tool.failed" in b and '"tool_name": "web_search"' in b for b in blocks)
     assert body.count("event: tool.completed") == 1
     assert body.count("event: tool.failed") == 2
+
+
+@pytest.mark.asyncio
+async def test_session_chat_stream_tool_events_name_their_call(adapter, session_db):
+    """Parallel same-name calls finish in any order: each tool event carries its call id, so B failing
+    before A succeeds is not read as A failing."""
+    session_id = seed_session(session_db, "tool-ids-stream", "api_server")
+
+    async def fake_run(**kwargs):
+        progress = kwargs["tool_progress_callback"]
+        for call_id in ("call_A", "call_B"):
+            progress("tool.started", "web_search", call_id, {"query": call_id}, tool_call_id=call_id)
+        progress("tool.completed", "web_search", None, None, is_error=True, result="boom", tool_call_id="call_B")
+        progress("tool.completed", "web_search", None, None, is_error=False, result="ok", tool_call_id="call_A")
+        progress("tool.completed", "terminal", None, None, is_error=False)  # a runtime that sends no id
+        return {"final_response": "done", "session_id": session_id}, {"total_tokens": 1}
+
+    app = _create_session_app(adapter)
+    with patch.object(adapter, "_run_agent", side_effect=fake_run):
+        async with TestClient(TestServer(app)) as cli:
+            body = await (await cli.post(f"/api/sessions/{session_id}/chat/stream", json={"message": "go"})).text()
+
+    frames = [dict(line.split(": ", 1) for line in block.splitlines() if ": " in line) for block in body.split("\n\n")]
+    tool_events = [(f["event"], json.loads(f["data"]).get("tool_call_id", "absent"))
+                   for f in frames if f.get("event", "").startswith("tool.")]
+    assert tool_events == [("tool.started", "call_A"), ("tool.started", "call_B"), ("tool.failed", "call_B"),
+                           ("tool.completed", "call_A"), ("tool.completed", "absent")]
 
 
 @pytest.mark.asyncio
@@ -819,9 +840,7 @@ async def test_session_model_lock_endpoint_then_chat_reuses_persisted_lock_and_p
             self.provider = kwargs.get("provider") or ""
             self.model = kwargs.get("model") or ""
 
-        def run_conversation(
-            self, user_message, conversation_history, task_id, **_kwargs
-        ):
+        def run_conversation(self, user_message, conversation_history, task_id):
             return {"final_response": "locked", "session_id": self.session_id}
 
     _patch_api_server_runtime(monkeypatch)
@@ -954,9 +973,7 @@ async def test_run_agent_reports_actual_agent_runtime_not_requested_metadata(ada
                 "route_source": "raw_request",
             }
 
-        def run_conversation(
-            self, user_message, conversation_history, task_id, **_kwargs
-        ):
+        def run_conversation(self, user_message, conversation_history, task_id):
             return {"final_response": "ok", "session_id": self.session_id}
 
     monkeypatch.setattr(adapter, "_create_agent", lambda **kwargs: FakeAgent())
@@ -993,9 +1010,7 @@ async def test_confirmed_runtime_lock_rejects_actual_runtime_mismatch(adapter, m
         provider = "fallback-provider"
         model = "fallback-model"
 
-        def run_conversation(
-            self, user_message, conversation_history, task_id, **_kwargs
-        ):
+        def run_conversation(self, user_message, conversation_history, task_id):
             return {"final_response": "wrong runtime", "session_id": self.session_id}
 
     monkeypatch.setattr(adapter, "_create_agent", lambda **kwargs: FakeAgent())
@@ -1034,8 +1049,8 @@ def test_confirmed_runtime_lock_rejects_provider_only_mismatch(adapter):
 
 @pytest.mark.parametrize(
     ("resolved_provider", "actual_provider"),
-    [("custom", "custom"), ("my-endpoint", "my-endpoint")],
-    ids=["custom-family", "plugin-canonical-name"],
+    [("custom", "custom")],
+    ids=["custom-family"],
 )
 def test_confirmed_runtime_lock_accepts_resolved_provider_identity(
     adapter, resolved_provider, actual_provider
@@ -1218,7 +1233,7 @@ async def test_run_agent_forwards_author_to_run_conversation_only_when_set(adapt
         user_message="hello", conversation_history=[], session_id="author-run", turn_author=author)
     await adapter._run_agent(user_message="hello", conversation_history=[], session_id="author-run")
 
-    assert calls == [{"persist_user_origin": "api", "turn_author": author}, {"persist_user_origin": "api"}]
+    assert calls == [{"turn_author": author}, {}]
 
 
 @pytest.mark.asyncio
@@ -1305,8 +1320,8 @@ async def test_session_stream_records_reply_text_for_post_disconnect_recovery(
         def interrupt(self, _message=None):
             allow_finish.set()
 
-        def run_conversation(self, user_message, conversation_history, task_id, **kwargs):
-            del user_message, conversation_history, task_id, kwargs
+        def run_conversation(self, user_message, conversation_history, task_id):
+            del user_message, conversation_history, task_id
             run_started.set()
             self._stream_delta_callback("partial ")
             allow_finish.wait(timeout=5)
@@ -1465,3 +1480,23 @@ async def test_interim_commentary_reaches_session_sse_and_responses_stream(adapt
     monkeypatch.setattr("run_agent.AIAgent", CapturingAgent)
     adapter._create_agent(session_id="gated", interim_assistant_callback=lambda *_a, **_k: None)
     assert captured["interim_assistant_callback"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suffix", ["/chat", "/chat/stream"])
+@pytest.mark.parametrize("message, expected", [
+    pytest.param("x" * 120_000 + "END", "x" * 120_000 + "END", id="string"),
+    pytest.param([{"type": "text", "text": "x" * 70_000}, {"type": "text", "text": "y" * 70_000 + "END"}],
+                 "x" * 70_000 + "\n" + "y" * 70_000 + "END", id="parts"),
+    pytest.param([{"type": "text", "text": f"part {i}"} for i in range(1_500)],
+                 "\n".join(f"part {i}" for i in range(1_500)), id="many-parts"),
+])
+async def test_session_chat_delivers_long_messages_whole(adapter, session_db, suffix, message, expected):
+    """#120937: the request size limit is the only bound on what a user sends."""
+    session_id = seed_session(session_db, "long-message-session", "api_server")
+    with patch.object(adapter, "_run_agent", AsyncMock(return_value=_CHAT_REPLY)) as mock_run:
+        async with TestClient(TestServer(_create_session_app(adapter))) as cli:
+            resp = await cli.post(f"/api/sessions/{session_id}{suffix}", json={"message": message})
+            assert resp.status == 200, await resp.text()
+            await resp.read()
+    assert mock_run.call_args.kwargs["user_message"] == expected

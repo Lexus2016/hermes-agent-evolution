@@ -62,12 +62,15 @@ review).
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
 
 # A script invocation the stage is told to RUN — `python/python3/bash/sh scripts/X`
 # or `./scripts/X`. Bare inline mentions (no runner, no `./`) are NOT commands.
@@ -235,7 +238,7 @@ def _cap_checker():
             spec.loader.exec_module(mod)
             return mod.check_input_caps, mod.load_caps
     except Exception:
-        pass
+        logger.debug("_cap_checker: optional step failed", exc_info=True)
     return None, None
 
 
@@ -260,6 +263,7 @@ def extract_declared_inputs(skill_text: str) -> list[dict[str, Any]]:
     try:
         import hermes_yaml as yaml
     except Exception:
+        logger.debug("extract_declared_inputs: using the fallback after an error", exc_info=True)
         return []
     text = skill_text or ""
     if "---" not in text:
@@ -271,6 +275,7 @@ def extract_declared_inputs(skill_text: str) -> list[dict[str, Any]]:
     try:
         fm = yaml.safe_load(parts[1]) or {}
     except Exception:
+        logger.debug("extract_declared_inputs: using the fallback after an error", exc_info=True)
         return []
     raw = fm.get("declared_inputs")
     out: list[dict[str, Any]] = []
@@ -343,6 +348,7 @@ def _load_stages(cron_dir: Path) -> list[dict[str, Any]]:
         try:
             d = yaml.safe_load(y.read_text(encoding="utf-8-sig")) or {}
         except Exception:
+            logger.debug("_load_stages: skipping one entry after an error", exc_info=True)
             continue
         if d.get("no_agent"):  # script-only stages own no skills
             continue
@@ -404,8 +410,9 @@ def _git_show_line_count(repo_root: Path, ref: str, path: str) -> int:
             capture_output=True,
             text=True,
             check=False,
+            timeout=60,
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return 0
     if proc.returncode != 0:
         return 0
@@ -421,8 +428,9 @@ def _git_merge_base(repo_root: Path, base_ref: str) -> Optional[str]:
             capture_output=True,
             text=True,
             check=False,
+            timeout=60,
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return None
     if proc.returncode != 0:
         return None
@@ -445,8 +453,9 @@ def _git_skill_md_diffs(repo_root: Path, base_ref: str) -> list[dict[str, Any]]:
             capture_output=True,
             text=True,
             check=False,
+            timeout=60,
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return []
     if proc.returncode != 0:
         return []

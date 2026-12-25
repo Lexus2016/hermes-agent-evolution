@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
-import importlib.util
 import json
 import re
 import sys
@@ -292,61 +291,6 @@ def _render_json(findings: list[Finding], total_components: int) -> str:
     return json.dumps(payload, indent=2)
 
 
-def _load_mcp_secret_audit_module():
-    """Load ``scripts/mcp_secret_audit.py`` as a module (issue #91).
-
-    The script lives outside the package (``scripts/`` is not a package), so
-    we load it by file location — the same idiom used for other standalone
-    scripts in this codebase (see ``hermes_cli/claw.py``). Returns ``None``
-    when the script is missing, so the audit degrades gracefully.
-    """
-    from hermes_cli._startup_fast import project_root_str
-
-    script_path = Path(project_root_str()) / "scripts" / "mcp_secret_audit.py"
-    if not script_path.is_file():
-        return None
-    spec = importlib.util.spec_from_file_location("mcp_secret_audit", script_path)
-    if spec is None or spec.loader is None:
-        return None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def _run_mcp_secret_audit(hermes_home: Path) -> tuple[list[dict], int]:
-    """Run the MCP plaintext-secret / injection audit against ``hermes_home``.
-
-    Returns ``(findings, servers_scanned)``. Findings are redacted hints only
-    (never the secret material). A missing script or config yields no findings
-    rather than an error — the OSV supply-chain audit is the primary surface.
-    """
-    mod = _load_mcp_secret_audit_module()
-    if mod is None:
-        return [], 0
-    servers, _source = mod._load_mcp_servers(str(hermes_home / "config.yaml"))
-    return mod.audit_mcp_servers(servers), len(servers)
-
-
-def _render_mcp_secret_human(findings: list[dict], servers_scanned: int) -> str:
-    """Render the MCP secret-audit block for the human report."""
-    if not findings:
-        return f"MCP secret audit: {servers_scanned} server(s) scanned, no findings"
-    lines = [
-        f"MCP secret audit: {servers_scanned} server(s) scanned, "
-        f"{len(findings)} finding(s):"
-    ]
-    for finding in findings:
-        lines.append(
-            f"  [{finding['kind']}] {finding['server']}.{finding['field']} "
-            f"-> {finding['hint']}"
-        )
-    lines.append(
-        "  Remediation: replace plaintext values with ${ENV_VAR} references; "
-        "review injection-shaped descriptions."
-    )
-    return "\n".join(lines)
-
-
 def cmd_security_audit(args: argparse.Namespace) -> int:
     """Implementation of `hermes security audit`."""
     home = Path(get_hermes_home())
@@ -356,28 +300,13 @@ def cmd_security_audit(args: argparse.Namespace) -> int:
         print(f"unknown --fail-on value: {fail_on.lower()} (choose from: low, moderate, high, critical)", file=sys.stderr)
         return 2
 
-    # MCP plaintext-secret / injection audit (issue #91)
-    mcp_findings, mcp_scanned = _run_mcp_secret_audit(home)
-
     skips = {k: bool(getattr(args, k, False)) for k in ("skip_venv", "skip_plugins", "skip_mcp")}
     components = _discover_components(hermes_home=home, **skips)
     total = len(components)
     if total == 0:
-        if output_json:
-            payload = {
-                "total_components_scanned": 0,
-                "finding_count": 0,
-                "findings": [],
-                "mcp_secret_servers_scanned": mcp_scanned,
-                "mcp_secret_findings": mcp_findings,
-            }
-            print(json.dumps(payload, indent=2))
-        else:
-            print("No components discovered (everything skipped, or empty environment).")
-            if mcp_scanned or mcp_findings:
-                print()
-                print(_render_mcp_secret_human(mcp_findings, mcp_scanned))
-        return 1 if mcp_findings else 0
+        print(json.dumps({"total_components_scanned": 0, "finding_count": 0, "findings": []}) if output_json
+              else "No components discovered (everything skipped, or empty environment).")
+        return 0
 
     try:
         findings = run_audit(hermes_home=home, components=components)
@@ -385,22 +314,7 @@ def cmd_security_audit(args: argparse.Namespace) -> int:
         print(f"audit failed: {exc}", file=sys.stderr)
         return 2
 
-    if output_json:
-        payload = json.loads(_render_json(findings, total))
-        payload["mcp_secret_servers_scanned"] = mcp_scanned
-        payload["mcp_secret_findings"] = mcp_findings
-        print(json.dumps(payload, indent=2))
-    else:
-        print(_render_human(findings, total))
-        if mcp_scanned or mcp_findings:
-            print()
-            print(_render_mcp_secret_human(mcp_findings, mcp_scanned))
-
-    # Exit code: 1 iff any finding meets or exceeds the --fail-on threshold,
-    # or the MCP secret audit surfaced a plaintext credential / injection.
+    print((_render_json if output_json else _render_human)(findings, total))
+    # Exit code: 1 iff any finding meets or exceeds the --fail-on threshold.
     threshold = SEVERITY_ORDER[fail_on]
-    if any(SEVERITY_ORDER.get(f.vuln.severity, 0) >= threshold for f in findings):
-        return 1
-    if mcp_findings:
-        return 1
-    return 0
+    return int(any(SEVERITY_ORDER.get(f.vuln.severity, 0) >= threshold for f in findings))

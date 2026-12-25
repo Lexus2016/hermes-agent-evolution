@@ -26,9 +26,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sys
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Sequence
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "GeneratedTest",
@@ -151,6 +154,7 @@ def generate_tests(spec: ValidationSpec, solution: str, llm_call: LLMCall) -> li
         try:
             source = llm_call(_build_prompt(spec, solution, recipe)) or ""
         except Exception:
+            logger.debug("generate_tests: using the fallback after an error", exc_info=True)
             source = ""
         if source.strip():
             tests.append(GeneratedTest(recipe=recipe, source=source))
@@ -166,6 +170,7 @@ def apply_safeguards(tests: Sequence[GeneratedTest], runner: Runner) -> Validati
             try:
                 return bool(runner(t.source, state))
             except Exception:
+                logger.debug("_run: using the fallback after an error", exc_info=True)
                 return False
 
         results.append(

@@ -22,15 +22,17 @@ import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Set as AbstractSet
 from typing import Any, Dict, List, Optional, Tuple
 
+from terminal_backends.credential_files import to_agent_visible_cache_path
 from tools.context import propagate_context_to_thread
 from tools.registry import registry, tool_error
 
 from hermes_time import get_timezone_name
-from tools.code_execution_env import _resolve_child_cwd, _resolve_child_python
+from tools.code_execution_env import _child_cwd_ladder, _resolve_child_cwd, _resolve_child_python
 from tools.code_execution_rpc import (
-    _execute_checked, _private_dirs_cmd, _remote_write, _rpc_poll_loop, tool_errors_since,
+    RpcLog, _execute_checked, _private_dirs_cmd, _remote_write, _rpc_poll_loop, tool_errors_since,
 )
 from tools.results import head_tail_split, truncation_notice
 
@@ -48,190 +50,6 @@ MAX_STDOUT_BYTES = 50_000    # 50 KB
 MAX_STDERR_BYTES = 10_000    # 10 KB
 # Hard ceiling on the spilled file (as web_tools' MAX_STORED_TEXT_CHARS): a runaway print loop must not fill the disk.
 MAX_SPILLED_STDOUT_BYTES = 5_000_000
-
-# ---------------------------------------------------------------------------
-# Failure classification helper (evolution #215)
-# ---------------------------------------------------------------------------
-
-_MISSING_PKG_RE = re.compile(
-    r"(?:ModuleNotFoundError|ImportError|No module named|cannot import name)"
-    r"(?:.*?'([^']+)'|.*?\"([^\"]+)\")?",
-    re.IGNORECASE,
-)
-_SYNTAX_RE = re.compile(r"(?:SyntaxError|IndentationError|TabError)", re.IGNORECASE)
-
-_EXCEPTION_RE = re.compile(
-    r"^(?:[A-Za-z0-9_.]+\.)?([A-Za-z_][A-Za-z0-9_]*(?:Error|Exception|Exit|Interrupt|Warning)): (.*)$",
-    re.MULTILINE,
-)
-
-_EXCEPTION_SUGGESTIONS: dict[str, str] = {
-    "NameError": (
-        "A variable, function, or module is not defined. Ensure it is imported "
-        "or assigned before use."
-    ),
-    "TypeError": (
-        "Type mismatch or incorrect arguments. Check function signatures and "
-        "argument types."
-    ),
-    "ValueError": (
-        "Invalid value passed to function. Check argument values and format."
-    ),
-    "KeyError": (
-        "Dictionary key not found. Use `.get(key, default)` or verify keys with `in`."
-    ),
-    "IndexError": (
-        "List/sequence index out of range. Check sequence length before indexing."
-    ),
-    "AttributeError": (
-        "Object has no attribute. Check object type and available attributes with `dir()`."
-    ),
-    "ZeroDivisionError": (
-        "Division by zero occurred. Add a guard check before division."
-    ),
-    "AssertionError": (
-        "Assertion failed. Inspect asserted condition and intermediate variables."
-    ),
-    "FileNotFoundError": (
-        "File not found. Verify the file path with `search_files` or `read_file` first."
-    ),
-    "PermissionError": (
-        "Permission denied accessing file/resource. Check path permissions or use a user-accessible directory."
-    ),
-    "RecursionError": (
-        "Maximum recursion depth exceeded. Use an iterative approach or check recursion base cases."
-    ),
-    "MemoryError": (
-        "Out of memory. Stream or chunk data instead of holding the entire payload in RAM."
-    ),
-    "JSONDecodeError": (
-        "Failed to parse JSON string. Validate JSON formatting and escaping before parsing."
-    ),
-    "TimeoutError": (
-        "Operation timed out. Optimize network/IO calls or use smaller chunks."
-    ),
-    "ConnectionError": (
-        "Network connection failed. Verify host reachability and URL schema."
-    ),
-}
-
-
-def _classify_execution_failure(
-    exit_code: int,
-    stderr_text: str,
-    status: str,
-    timeout_value: int,
-) -> dict[str, Any]:
-    """Return structured diagnostic for a failed execute_code run."""
-    stderr_text = (stderr_text or "").strip()
-    diag: dict[str, Any] = {
-        "exit_code": exit_code,
-        "stderr": stderr_text,
-    }
-
-    if status == "timeout":
-        diag["status"] = "timeout"
-        diag["classification"] = "timeout"
-        diag["error"] = f"Script timed out after {timeout_value}s and was killed."
-        diag["suggestion"] = (
-            f"Script exceeded the {timeout_value}s timeout. To recover:\n"
-            "1. Break loops or heavy processing into smaller chunked steps.\n"
-            "2. Add limits or pagination to data queries instead of processing full datasets at once.\n"
-            "3. If long execution is required, increase timeout in config.yaml (`code_execution.timeout`)."
-        )
-        return diag
-
-    # Signal & crash code classification
-    if exit_code in (137, -9):
-        diag["status"] = "error"
-        diag["classification"] = "killed_oom"
-        diag["error"] = (
-            "Script was terminated by SIGKILL (exit code 137 / -9, likely out-of-memory or external kill)."
-        )
-        diag["suggestion"] = (
-            "The process was killed due to excessive memory usage or resource limits. "
-            "Stream or chunk data in smaller batches instead of loading large datasets into memory."
-        )
-        return diag
-
-    if exit_code in (139, -11):
-        diag["status"] = "error"
-        diag["classification"] = "segmentation_fault"
-        diag["error"] = (
-            "Script crashed with a Segmentation Fault (SIGSEGV, exit code 139 / -11)."
-        )
-        diag["suggestion"] = (
-            "A native library or C-extension crashed. Avoid the faulty native call or isolate operations."
-        )
-        return diag
-
-    if exit_code in (134, -6):
-        diag["status"] = "error"
-        diag["classification"] = "aborted"
-        diag["error"] = (
-            "Script was aborted by runtime (SIGABRT, exit code 134 / -6)."
-        )
-        diag["suggestion"] = (
-            "An unhandled assertion or runtime abort occurred. Inspect the stderr trace."
-        )
-        return diag
-
-    # Missing package detection
-    match = _MISSING_PKG_RE.search(stderr_text)
-    if match:
-        pkg = match.group(1) or match.group(2) or "unknown package"
-        diag["status"] = "error"
-        diag["classification"] = "missing_package"
-        diag["error"] = f"Missing Python package: {pkg}"
-        diag["missing_package"] = pkg
-        diag["suggestion"] = (
-            f"Install the missing package, e.g. `uv pip install --python=<venv> {pkg}` "
-            "or add it to the project dependencies, then rerun the script."
-        )
-        return diag
-
-    # Syntax / indentation error
-    if _SYNTAX_RE.search(stderr_text):
-        diag["status"] = "error"
-        diag["classification"] = "syntax_error"
-        diag["error"] = "Script has a syntax or indentation error"
-        diag["suggestion"] = (
-            "Review the stderr traceback, fix the syntax/indentation issue, "
-            "and rerun the script."
-        )
-        return diag
-
-    # Specific exception extraction from stderr traceback
-    exc_matches = list(_EXCEPTION_RE.finditer(stderr_text))
-    if exc_matches:
-        last_exc = exc_matches[-1]
-        exc_name = last_exc.group(1)
-        exc_msg = last_exc.group(2)
-        diag["status"] = "error"
-        diag["classification"] = exc_name.lower()
-        diag["exception_type"] = exc_name
-        diag["error"] = f"{exc_name}: {exc_msg}"
-        diag["suggestion"] = _EXCEPTION_SUGGESTIONS.get(
-            exc_name,
-            f"Inspect the {exc_name} traceback above, fix the root cause in the code, and rerun.",
-        )
-        return diag
-
-    if exit_code == 0:
-        diag["status"] = "error"
-        diag["classification"] = "unknown"
-        diag["error"] = "Execution finished with unexpected status"
-        diag["suggestion"] = "Check the output and retry."
-        return diag
-
-    diag["status"] = "error"
-    diag["classification"] = "nonzero_exit"
-    diag["error"] = stderr_text or f"Script exited with code {exit_code}"
-    diag["suggestion"] = (
-        "Inspect the exit code and stderr above. If the command is external, "
-        "run it in terminal() to debug interactively."
-    )
-    return diag
 
 
 def _truncate_stdout_text(stdout_text: str, env: Any = None) -> tuple[str, dict[str, Any]]:
@@ -286,7 +104,7 @@ def _spill_full_stdout(stdout_text: str, env: Any = None) -> Optional[str]:
         cache_dir = ensure_spill_dir(get_hermes_dir("cache/exec", "exec_spill"), keep_group=True)
         path = cache_dir / f"stdout-{digest}.txt"
         write_text_exclusive(path, stdout_text, overwrite=True)
-        return str(path)
+        return to_agent_visible_cache_path(str(path), host_spill=True)
     except Exception as exc:
         logger.debug("Failed to spill execute_code stdout: %s", exc)
         return None
@@ -595,31 +413,33 @@ def _get_or_create_env(task_id: str):
     """``(env, env_type)`` — the environment the terminal/file tools share for *task_id*, created on
     first use (same double-checked per-task lock pattern as file_tools._get_file_ops)."""
     from terminal_backends.backends import (_container_config_from_config, _create_environment,
-                                              _local_config_from_config, _ssh_config_from_config)
+                                              _local_config_from_config, _ssh_config_from_config,
+                                              task_env_type)
     from tools.terminal_tool import (
-        _active_environments, _env_lock, _get_env_config, _last_activity,
+        _active_environments, _env_lock, _get_env_config, _last_activity, _lookup_active_env,
         _start_cleanup_thread, _creation_locks, _creation_locks_lock, _task_env_overrides,
         _resolve_container_task_id, _resolve_task_host_cwd, _is_container_backend, _select_image,
+        _task_backends, resolve_task_overrides,
     )
     effective_task_id = _resolve_container_task_id(task_id)
-    from terminal_backends.hosted_scope import admit_env
+    # The backend the terminal and file tools plan for this task: a cached env on another one is
+    # never reused, and a bound backend (``device``) is created as such, not as the configured one.
+    config = _get_env_config()
+    task_overrides = resolve_task_overrides(task_id)
+    env_type = task_env_type(config, task_overrides)
+    backends = _task_backends(env_type, task_overrides)
     def _cached():
         with _env_lock:
-            env = admit_env(_active_environments.get(effective_task_id))
-            if env is not None:
-                _last_activity[effective_task_id] = time.time()
-        return env
+            return _lookup_active_env(effective_task_id, None, backends)
     env = _cached()
     if env is not None:
-        return env, _get_env_config()["env_type"]
+        return env, env_type
     with _creation_locks_lock:
         task_lock = _creation_locks.setdefault(effective_task_id, threading.Lock())
     with task_lock:
         env = _cached()
         if env is not None:
-            return env, _get_env_config()["env_type"]
-        config = _get_env_config()
-        env_type = config["env_type"]
+            return env, env_type
         overrides = _task_env_overrides.get(effective_task_id, {})
         container_config = None
         if _is_container_backend(env_type):
@@ -727,7 +547,7 @@ def _error_result(error: str, *, tool_calls_made: int = 0, duration: float = 0,
 def _remote_failure(exc: BaseException, exec_start: float, tool_calls_made: int) -> str:
     duration = round(time.monotonic() - exec_start, 2)
     logger.error("execute_code remote failed after %ss with %d tool calls: %s: %s",
-                 duration, tool_calls_made, type(exc).__name__, exc, exc_info=True)
+                 duration, tool_calls_made, type(exc).__name__, exc, exc_info=exc)
     return _error_result(str(exc), tool_calls_made=tool_calls_made, duration=duration)
 
 
@@ -795,7 +615,7 @@ def _run_remote_per_call(env, env_type: str, code: str, effective_task_id: str,
     serve file-RPC from a polling thread, run, clean up."""
     sandbox_dir = f"{_env_temp_dir(env)}/hermes_exec_{uuid.uuid4().hex[:12]}"
     quoted_sandbox_dir = shlex.quote(sandbox_dir)
-    tool_call_counter, tool_call_log, stop_event, rpc_thread = [0], [], threading.Event(), None
+    tool_call_counter, tool_call_log, stop_event, rpc_thread = [0], RpcLog(), threading.Event(), None
     try:
         # Private dirs: the sandbox lives under a shared temp dir and carries the
         # RPC token (in req files) and tool results. Fail closed on setup
@@ -929,41 +749,6 @@ def execute_code(
     if not code or not code.strip():
         return tool_error("No code provided. execute_code requires a non-empty 'code' "
                           "parameter containing Python source. To run shell commands, use terminal(command=...) instead.")
-    # Pre-execute parse validation (#3107)
-    import ast
-    try:
-        ast.parse(code)
-    except SyntaxError as exc:
-        line_snippet = exc.text.strip() if exc.text else ""
-        err_msg = (
-            f"SyntaxError: {exc.msg} (line {exc.lineno}, column {exc.offset})"
-            if exc.lineno
-            else f"SyntaxError: {exc.msg}"
-        )
-        suggestion_lines = [f"Fix the syntax error on line {exc.lineno} before running execute_code."]
-        if line_snippet:
-            suggestion_lines.append(f"  {line_snippet}")
-            if exc.offset is not None:
-                suggestion_lines.append(f"  {' ' * max(0, exc.offset - 1)}^")
-        suggestion_lines.append(
-            "Ensure valid Python syntax, matching brackets, quotes, and proper indentation."
-        )
-        return json.dumps(
-            {
-                "status": "error",
-                "classification": "parse-error",
-                "error": err_msg,
-                "syntax_error": {
-                    "message": exc.msg,
-                    "lineno": exc.lineno,
-                    "offset": exc.offset,
-                    "text": exc.text,
-                },
-                "suggestion": "\n".join(suggestion_lines),
-                "tool_calls_made": 0,
-            },
-            ensure_ascii=False,
-        )
     # Gated on PID-file ownership, not the inherited env marker.
     # Hard-block gateway-lifecycle commands, mirroring the terminal_tool guard (#68289): without this,
     # execute_code is a straight bypass — the terminal() path refuses `launchctl bootout ai.hermes.gateway`,
@@ -1017,30 +802,16 @@ def execute_code(
     from tools.code_kernel import execute_in_session_kernel
     _cfg = _load_config()
     _mode = _get_execution_mode()
-    res_str = execute_in_session_kernel(
-        code, task_id=task_id or "", mode=_mode, child_python=_resolve_child_python(_mode),
-        child_cwd=_resolve_child_cwd(_mode, "", task_id=task_id or ""),
+    _child_cwd, _missing_cwd = _child_cwd_ladder(_mode, "", task_id=task_id or "")
+    return record_execution_backend("code", "local", execute_in_session_kernel(
+        code, task_id=task_id or "", mode=_mode, child_python=_resolve_child_python(_mode, _child_cwd),
+        child_cwd=_child_cwd, missing_cwd=_missing_cwd,
         sandbox_tools=frozenset(_sandbox_tools_for(enabled_tools)),
         timeout=_cfg.get("timeout", DEFAULT_TIMEOUT),
         max_tool_calls=_cfg.get("max_tool_calls", DEFAULT_MAX_TOOL_CALLS),
         reset=bool(reset), is_interrupted=_is_interrupted,
         session_id=session_id, turn_id=turn_id, conversation_id=conversation_id,
-    )
-    try:
-        res_data = json.loads(res_str)
-        if isinstance(res_data, dict) and (res_data.get("status") in ("error", "timeout") or res_data.get("exit_code", 0) != 0):
-            if "classification" not in res_data:
-                diag = _classify_execution_failure(
-                    exit_code=res_data.get("exit_code", -1),
-                    stderr_text=res_data.get("stderr", "") or res_data.get("error", ""),
-                    status=res_data.get("status", "error"),
-                    timeout_value=_cfg.get("timeout", DEFAULT_TIMEOUT),
-                )
-                res_data.update({k: v for k, v in diag.items() if k not in res_data})
-                res_str = json.dumps(res_data, ensure_ascii=False)
-    except Exception:
-        pass
-    return record_execution_backend("code", "local", res_str)
+    ))
 
 
 def _load_config() -> dict:
@@ -1095,7 +866,19 @@ _TOOL_DOC_LINES = [
 ]
 
 
-def build_execute_code_schema(enabled_sandbox_tools: set | None = None,
+def _schema_limits() -> str:
+    # Match the execution defaults without interpolating arbitrary config text into prompts.
+    cfg = _load_config()
+    timeout = cfg.get("timeout", DEFAULT_TIMEOUT)
+    calls = cfg.get("max_tool_calls", DEFAULT_MAX_TOOL_CALLS)
+    duration = f"{timeout}-second" if type(timeout) is int and timeout > 0 else "configured"
+    if type(timeout) is int and timeout == DEFAULT_TIMEOUT:
+        duration = "5-minute"
+    maximum = f"max {calls} tool calls" if type(calls) is int and calls > 0 else "configured tool limit"
+    return f"Limits: {duration} timeout, {maximum} per call. "
+
+
+def build_execute_code_schema(enabled_sandbox_tools: AbstractSet[str] | None = None,
                               mode: str | None = None) -> dict:
     """execute_code schema listing only *enabled_sandbox_tools* — a disabled tool (e.g. web off)
     must not appear or the model keeps trying it. ``mode`` (None → config) picks the cwd sentence."""
@@ -1133,7 +916,7 @@ def build_execute_code_schema(enabled_sandbox_tools: set | None = None,
         "work instead of re-loading it. A timed-out or interrupted call loses that state.\n\n"
         "Available via `from hermes_tools import ...` (each returns a dict):\n\n"
         f"{tool_lines}\n\n"
-        "Limits: 5-minute timeout, max 50 tool calls per call. Stdout over "
+        f"{_schema_limits()}Stdout over "
         "50KB shows head/tail inline; the FULL text is auto-saved to a file whose path rides in the result.\n\n"
         f"{cwd_note}\n\n"
         "Helpers require imports: `from hermes_tools import json_parse, shell_quote, retry`. "

@@ -20,7 +20,7 @@ from contextvars import ContextVar
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone, UTC
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Generator, List, Optional
 from urllib.parse import urljoin
 
 import httpx
@@ -29,7 +29,7 @@ from hermes_constants import get_hermes_home
 from utils.url_safety import is_safe_url
 from utils.url_safety import create_ssrf_safe_client
 from tools.website_policy import check_website_access
-from tools.skills_hub_models import SkillMeta, _normalize_lock_install_path, _validate_skill_name
+from tools.skills_hub_models import _normalize_lock_install_path, _validate_skill_name
 from utils import atomic_write_text
 
 logger = logging.getLogger(__name__)
@@ -66,10 +66,9 @@ _quarantine_dir = _path_resolver("QUARANTINE_DIR", "HUB_DIR", "quarantine")
 _audit_log = _path_resolver("AUDIT_LOG", "HUB_DIR", "audit.log")
 _taps_file = _path_resolver("TAPS_FILE", "HUB_DIR", "taps.json")
 _index_cache_dir = _path_resolver("INDEX_CACHE_DIR", "HUB_DIR", "index-cache")
-_retrieval_events_file = _path_resolver("RETRIEVAL_EVENTS_FILE", "SKILLS_DIR", "retrieval_events.jsonl")
 _DYNAMIC_PATH_RESOLVERS = {"HERMES_HOME": _hermes_home, **{
     r.__name__[1:].upper(): r
-    for r in (_skills_dir, _hub_dir, _lock_file, _quarantine_dir, _audit_log, _taps_file, _index_cache_dir, _retrieval_events_file)
+    for r in (_skills_dir, _hub_dir, _lock_file, _quarantine_dir, _audit_log, _taps_file, _index_cache_dir)
 }}
 
 
@@ -100,7 +99,7 @@ _skills_hub_http_client: ContextVar[Optional[Any]] = ContextVar(
 
 
 @contextmanager
-def skills_hub_http_session() -> Iterator[None]:
+def skills_hub_http_session() -> Generator[None, None, None]:
     """Reuse one SSRF-safe HTTP client for a single skills-hub resolution."""
     if _skills_hub_http_client.get() is not None:
         yield
@@ -208,7 +207,9 @@ def _ssrf_safe_http_get(url: str, *, timeout: float = _DEFAULT_HTTP_TIMEOUT,
                         params: Optional[dict[str, Any]] = None) -> httpx.Response:
     """Fetch one URL with connect-time SSRF validation and no automatic redirects."""
     with skills_hub_http_session():
-        return _skills_hub_http_client.get().get(url, timeout=timeout, headers=headers, params=params)
+        client = _skills_hub_http_client.get()
+        assert client is not None
+        return client.get(url, timeout=timeout, headers=headers, params=params)
 
 
 def _guarded_http_get(url: str, *, timeout: float = _DEFAULT_HTTP_TIMEOUT,
@@ -227,7 +228,7 @@ def _guarded_http_stream(
     *,
     params: Optional[dict[str, str]] = None,
     timeout: int = _DEFAULT_HTTP_TIMEOUT,
-) -> Iterator[Optional[httpx.Response]]:
+) -> Generator[Optional[httpx.Response], None, None]:
     """Stream one response with bounded, policy-checked redirects."""
     from utils.url_safety import SSRFConnectionBlocked, create_ssrf_safe_client
 
@@ -267,7 +268,7 @@ def _guarded_http_stream(
                 response = None
                 break
 
-            if response.status_code not in _REDIRECT_STATUS_CODES:
+            if response is None or response.status_code not in _REDIRECT_STATUS_CODES:
                 break
 
             location = response.headers.get("location")
@@ -453,8 +454,8 @@ class HubLockFile(_JsonStateFile):
 
 def installed_entry(installed: dict[str, dict], identifier: str,
                     source: Optional[str] = None) -> Optional[dict]:
-    """The ``HubLockFile.by_identifier`` entry a hub result names. Search and the index list a
-    ClawHub skill by its bare slug, so a ``source="clawhub"`` result also matches through its
+    """The ``HubLockFile.by_identifier`` entry a hub result names. A ClawHub hit can
+    carry its bare slug, so a ``source="clawhub"`` result also matches through its
     ``clawhub/<slug>`` card id. Any other source matches its exact id only."""
     if identifier in installed:
         return installed[identifier]
@@ -533,107 +534,3 @@ def ensure_hub_dirs() -> None:
     ):
         if not path.exists():
             path.write_text(initial, encoding="utf-8")
-
-
-
-
-def _record_retrieval(query: str, results: list[SkillMeta]) -> None:
-    """Append one retrieval event to the sidecar for future precision math.
-
-    Issue #2918 (slice 1 of #2897): actual-use gating exists (#2286), but
-    actual-use *precision* (used-when-retrieved rate) needs a log of which
-    skills were returned to the caller for which query — none exists. This writes one JSONL
-    line per retrieval (recording the post-limit returned skills) so a later slice can compute
-    retrieved∩used over pool growth. Records the retrieved identifiers, not full descriptions,
-    to keep the sidecar small. Best-effort: a retrieval must never fail because
-    logging did — IO/encode errors are swallowed.
-    """
-    if not query:
-        return
-    try:
-        path = _retrieval_events_file()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        event = {
-            "ts": datetime.now(UTC).isoformat(),
-            "query": query,
-            "retrieved": [r.identifier for r in results if r.identifier],
-        }
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(event, ensure_ascii=False) + "\n")
-    except (OSError, ValueError, TypeError):
-        return
-
-
-# ---- BEGIN PLUGIN-COMPAT (revert-scheduled; see COMPAT_MANIFEST.md) ----
-# Names external plugins imported from this module before the Sep 2026 decomposition.
-# Internal code MUST NOT use these (scripts/check_compat_pointers.py fails CI if it does).
-# The whole block is removed by reverting the commit that added it.
-from abc import ABC
-from pathlib import PurePosixPath
-from typing import Tuple
-from typing import Union
-from abc import abstractmethod
-from dataclasses import dataclass
-from dataclasses import field
-import hashlib
-import os
-from urllib.parse import quote
-import re
-import shutil
-import subprocess
-from urllib.parse import unquote
-from urllib.parse import urlparse
-from urllib.parse import urlsplit
-from urllib.parse import urlunparse
-
-
-_PLUGIN_COMPAT_LAZY = {
-    'BrowseShSource': ('tools.skills_hub_sources', 'BrowseShSource'),
-    'ClawHubSource': ('tools.skills_hub_clawhub', 'ClawHubSource'),
-    'GITHUB_TAP_PROVIDERS': ('tools.skills_hub_github', 'GITHUB_TAP_PROVIDERS'),
-    'GitHubAuth': ('tools.skills_hub_github', 'GitHubAuth'),
-    'GitHubSource': ('tools.skills_hub_github', 'GitHubSource'),
-    'HERMES_INDEX_TTL': ('tools.skills_hub_search', 'HERMES_INDEX_TTL'),
-    'HERMES_INDEX_URL': ('tools.skills_hub_search', 'HERMES_INDEX_URL'),
-    'HermesIndexSource': ('tools.skills_hub_official', 'HermesIndexSource'),
-    'LobeHubSource': ('tools.skills_hub_sources', 'LobeHubSource'),
-    'OptionalSkillSource': ('tools.skills_hub_official', 'OptionalSkillSource'),
-    'ScanResult': ('tools.skills_guard', 'ScanResult'),
-    'SkillBundle': ('tools.skills_hub_models', 'SkillBundle'),
-    'SkillMeta': ('tools.skills_hub_models', 'SkillMeta'),
-    'SkillSource': ('tools.skills_hub_models', 'SkillSource'),
-    'SkillsShSource': ('tools.skills_hub_skillssh', 'SkillsShSource'),
-    'TRUSTED_REPOS': ('tools.skills_guard', 'TRUSTED_REPOS'),
-    'UrlSource': ('tools.skills_hub_sources', 'UrlSource'),
-    'WellKnownSkillSource': ('tools.skills_hub_sources', 'WellKnownSkillSource'),
-    'bundle_content_hash': ('tools.skills_hub_install', 'bundle_content_hash'),
-    'check_for_skill_updates': ('tools.skills_hub_install', 'check_for_skill_updates'),
-    'content_hash': ('tools.skills_guard', 'content_hash'),
-    'create_source_router': ('tools.skills_hub_search', 'create_source_router'),
-    'github_provider_for': ('tools.skills_hub_github', 'github_provider_for'),
-    'install_from_quarantine': ('tools.skills_hub_install', 'install_from_quarantine'),
-    'is_excluded_skill_path': ('agent.skill_utils', 'is_excluded_skill_path'),
-    'parallel_search_sources': ('tools.skills_hub_search', 'parallel_search_sources'),
-    'quarantine_bundle': ('tools.skills_hub_install', 'quarantine_bundle'),
-    'source_url_for_bundle': ('tools.skills_hub_models', 'source_url_for_bundle'),
-    'unified_search': ('tools.skills_hub_search', 'unified_search'),
-    'uninstall_skill': ('tools.skills_hub_install', 'uninstall_skill'),
-    'windows_hide_flags': ('hermes_cli._subprocess_compat', 'windows_hide_flags'),
-    # Legacy `yaml` re-export. PyYAML is NOT a dependency (hermes_yaml/ruamel is the
-    # repo's YAML policy), so an eager import here made this module unimportable on
-    # every clean install. Resolve lazily to the policy module instead.
-    'yaml': ('hermes_yaml', None),
-}
-
-_plugin_compat_prev_getattr = __getattr__
-
-
-def __getattr__(name):  # PEP 562 — chained onto the module's own __getattr__
-    target = _PLUGIN_COMPAT_LAZY.get(name)
-    if target is None:
-        return _plugin_compat_prev_getattr(name)
-    import importlib
-    module = importlib.import_module(target[0])
-    # A None attribute means the legacy name IS the module (e.g. `yaml`).
-    return module if target[1] is None else getattr(module, target[1])
-# ---- END PLUGIN-COMPAT ----

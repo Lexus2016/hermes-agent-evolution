@@ -7,6 +7,8 @@ out of auto transitions, orthogonal to state."""
 
 from __future__ import annotations
 
+from hermes_cli.skill_catalog import provenance as catalog_provenance
+
 import json
 import logging
 import os
@@ -59,8 +61,12 @@ def _archive_dir() -> Path:
 def _flock(fd, lock: bool) -> None:
     if fcntl:
         return fcntl.flock(fd, fcntl.LOCK_EX if lock else fcntl.LOCK_UN)
-    fd.seek(0)
-    msvcrt.locking(fd.fileno(), msvcrt.LK_LOCK if lock else msvcrt.LK_UNLCK, 1)
+    if msvcrt is not None:
+        fd.seek(0)
+        locking = getattr(msvcrt, "locking", None)
+        if callable(locking):
+            mode = getattr(msvcrt, "LK_LOCK" if lock else "LK_UNLCK", 0)
+            locking(fd.fileno(), mode, 1)
 
 
 _held_locks = threading.local()  # per thread: flock is NOT re-entrant across separate fds
@@ -346,40 +352,11 @@ def adopt_skill(skill_name: str) -> tuple[bool, str]:
 
 # --- Sidecar I/O ---
 def _empty_record() -> dict[str, Any]:
-    return {
-        "created_by": None,
-        "use_count": 0,
-        "view_count": 0,
-        "last_used_at": None,
-        "last_viewed_at": None,
-        "patch_count": 0,
-        "patch_generation": 0,
-        "last_reused_patch_generation": 0,
-        "last_patched_at": None,
-        "created_at": _now_iso(),
-        "state": STATE_ACTIVE,
-        "pinned": False,
-        "archived_at": None,
-        # When the curator first anchored this skill's inactivity clock (seed or re-anchor); None = never seen.
-        "first_seen_at": None,
-        # Temporal validity window (#2700, Zep-style temporal KG)
-        "valid_from": None,
-        "valid_to": None,
-        "invalid_at": None,
-        "invalidation_reason": None,
-        "validity_history": [],
-        # Provenance record fields (#2190)
-        "source_run_id": None,
-        "recent_failure_rate": 0.0,
-        # Source-chain provenance (#2192)
-        "source_chain": [],
-        # Provisional→trusted lifecycle (#2256)
-        "trust_state": "provisional",
-        "consecutive_successes": 0,
-        # Instruction provenance — structured rationale (#2629)
-        "rationale": None,
-        "rationale_generation": 0,
-    }
+    return {"created_by": None, "use_count": 0, "view_count": 0, "last_used_at": None, "last_viewed_at": None,
+            "patch_count": 0, "patch_generation": 0, "last_reused_patch_generation": 0, "last_patched_at": None,
+            "created_at": _now_iso(), "state": STATE_ACTIVE, "pinned": False, "archived_at": None,
+            # When the curator first anchored this skill's inactivity clock (seed or re-anchor); None = never seen.
+            "first_seen_at": None}
 
 
 def _backfilled(rec: Any) -> dict[str, Any]:
@@ -568,7 +545,6 @@ def record_created(skill_name: str, *, agent_created: bool, task_id: Optional[st
     def _apply(rec: dict[str, Any]) -> dict[str, Any]:
         rec.clear()
         rec.update(_empty_record(), created_by="agent" if agent_created else "learn")
-        rec["valid_from"] = rec["created_at"]  # open the validity window (#2700)
         return {"created_by": rec["created_by"]}
     _mutate_and_emit(skill_name, "created", _apply, task_id=task_id, session_id=session_id)
 
@@ -586,13 +562,8 @@ def mark_agent_created(skill_name: str) -> None:
     _set_field(skill_name, "created_by", "agent")
 
 
-def set_state(skill_name: str, state: str, *, reason: str = "") -> None:
-    """Set lifecycle state (no-op if invalid / unmanageable). Emits archived/stale/restored; active<-stale is silent.
-
-    ``reason`` (optional) records why the validity window closed — e.g.
-    ``consolidated into <skill>`` or ``contradicted by <evidence>`` — so
-    demotion decisions can be audited (#2700).
-    """
+def set_state(skill_name: str, state: str) -> None:
+    """Set lifecycle state (no-op if invalid / unmanageable). Emits archived/stale/restored; active<-stale is silent."""
     if state not in _VALID_STATES:
         logger.debug("set_state: invalid state %r for %s", state, skill_name)
         return
@@ -600,7 +571,6 @@ def set_state(skill_name: str, state: str, *, reason: str = "") -> None:
     def _apply(rec: dict[str, Any]) -> dict[str, Any]:
         previous = rec.get("state")
         if previous != state:
-            _apply_validity_transition(rec, state, reason)
             rec["state"] = state
             if state != STATE_STALE:
                 rec["archived_at"] = _now_iso() if state == STATE_ARCHIVED else None
@@ -660,13 +630,20 @@ def _relocate(src: Path, dest: Path, skill_name: str, action: str, **capture_kwa
     except Exception:
         _ledger = _ledger_before = None  # type: ignore[assignment]
     try:
-        src.rename(dest)
-    except OSError:
-        import shutil
-        try:
-            shutil.move(str(src), str(dest))
-        except Exception as e:
-            return False, f"failed to {action}: {e}"
+        with skill_file_lock(catalog_provenance.lock_path()):
+            catalog_provenance.refuse(src, dest)
+            if dest.exists():
+                return False, f"destination already exists: {dest}"
+            try:
+                src.rename(dest)
+            except OSError:
+                import shutil
+                try:
+                    shutil.move(str(src), str(dest))
+                except Exception as e:
+                    return False, f"failed to {action}: {e}"
+    except catalog_provenance.CatalogError as exc:
+        return False, str(exc)
     archiving = action == "archive"
     if archiving:
         # `curator purge` ages archives by mtime; a move keeps the skill's last-edit mtime, so an
@@ -821,270 +798,3 @@ def usage_report() -> list[dict[str, Any]]:
     rows += [_report_row(n, data.get(n), provenance="plugin", _persisted=n in data)
              for n in (meta["name"] for meta in get_plugin_manager().list_plugin_skill_metadata()) if n not in names]
     return sorted(rows, key=lambda r: r["name"])
-
-
-# --- Instruction provenance — structured rationale (#2629) ---
-def set_rationale(
-    skill_name: str,
-    rationale: str,
-    *,
-    failure: str = "",
-    hypothesis: str = "",
-    outcome: str = "",
-) -> None:
-    """Persist a structured rationale block for a skill (#2629)."""
-    narrative = (rationale or "").strip()[:1000]
-    block = {
-        "failure": (failure or "").strip()[:1000],
-        "hypothesis": (hypothesis or "").strip()[:1000],
-        "outcome": (outcome or "").strip()[:1000],
-        "why": narrative,
-    }
-
-    def _apply(rec: dict[str, Any]) -> None:
-        rec["rationale"] = block
-        rec["rationale_generation"] = _non_negative_int(rec.get("patch_generation"))
-
-    _mutate(skill_name, _apply)
-
-
-def rationale_decayed(record: dict[str, Any], *, generations_gap: int = 1) -> bool:
-    """Whether a skill's rationale is missing or has decayed (#2629)."""
-    if not isinstance(record, dict):
-        return True
-    if not record.get("rationale"):
-        return True
-    patch_gen = _non_negative_int(record.get("patch_generation"))
-    rationale_gen = _non_negative_int(record.get("rationale_generation"))
-    return (patch_gen - rationale_gen) >= generations_gap
-
-
-# --- Provenance & Trust Lifecycle (#2190, #2192, #2256) ---
-def set_source_run_id(skill_name: str, run_id: str) -> None:
-    """Record the source run that produced this skill (#2190)."""
-    if not run_id:
-        return
-    def _apply(rec: dict[str, Any]) -> None:
-        rec["source_run_id"] = run_id[:200]
-    _mutate(skill_name, _apply)
-
-
-_FAILURE_WINDOW = 10
-DEFAULT_TRUST_PROMOTION_THRESHOLD = 3
-DEFAULT_TRUST_DEMOTION_FAILURE_RATE = 0.5
-
-
-def record_skill_outcome(skill_name: str, success: bool) -> None:
-    """Update invocation_count and recent_failure_rate from an execution outcome (#2190, #2256)."""
-    def _apply(rec: dict[str, Any]) -> None:
-        rec["use_count"] = int(rec.get("use_count") or 0) + 1
-        rec["last_used_at"] = _now_iso()
-        outcomes = rec.get("_recent_outcomes") or []
-        outcomes.append(0 if success else 1)
-        outcomes = outcomes[-_FAILURE_WINDOW:]
-        rec["_recent_outcomes"] = outcomes
-        rec["recent_failure_rate"] = (
-            sum(outcomes) / len(outcomes) if outcomes else 0.0
-        )
-        _apply_trust_transition(rec, success)
-
-    _mutate(skill_name, _apply)
-
-
-def _apply_trust_transition(rec: dict[str, Any], success: bool) -> None:
-    """Mutate *rec* for provisional→trusted lifecycle (#2256)."""
-    state = rec.get("trust_state", "trusted")
-    if success:
-        rec["consecutive_successes"] = int(rec.get("consecutive_successes") or 0) + 1
-        if state == "provisional":
-            threshold = _get_promotion_threshold()
-            if rec["consecutive_successes"] >= threshold:
-                rec["trust_state"] = "trusted"
-    else:
-        rec["consecutive_successes"] = 0
-        if state == "trusted":
-            rate = rec.get("recent_failure_rate", 0.0)
-            demotion_rate = _get_demotion_failure_rate()
-            if rate >= demotion_rate:
-                rec["trust_state"] = "provisional"
-
-
-def get_trust_state(skill_name: str) -> str:
-    """Return the trust state of a skill: ``provisional`` or ``trusted``."""
-    try:
-        data = load_usage()
-        rec = data.get(skill_name)
-        if not isinstance(rec, dict):
-            return "trusted"
-        state = rec.get("trust_state", "trusted")
-        return state if state in ("provisional", "trusted", "demoted") else "trusted"
-    except Exception:
-        return "trusted"
-
-
-def _get_promotion_threshold() -> int:
-    """Read ``curator.trust_promotion_threshold`` from config (#2256)."""
-    try:
-        from agent.curator import get_trust_promotion_threshold
-        return get_trust_promotion_threshold()
-    except Exception:
-        return DEFAULT_TRUST_PROMOTION_THRESHOLD
-
-
-def _get_demotion_failure_rate() -> float:
-    """Read ``curator.trust_demotion_failure_rate`` from config (#2256)."""
-    try:
-        from agent.curator import get_trust_demotion_failure_rate
-        return get_trust_demotion_failure_rate()
-    except Exception:
-        return DEFAULT_TRUST_DEMOTION_FAILURE_RATE
-
-
-# --- Temporal validity window (#2700, Zep-style temporal KG) ---
-def _default_invalidation_reason(state: str) -> str:
-    return {
-        STATE_STALE: "demoted:stale",
-        STATE_ARCHIVED: "demoted:archived",
-    }.get(state, f"transition:{state}")
-
-
-def _apply_validity_transition(rec: dict[str, Any], new_state: str, reason: str) -> None:
-    """Close/reopen the record's validity window (#2700)."""
-    now = _now_iso()
-    if new_state in (STATE_STALE, STATE_ARCHIVED):
-        if rec.get("valid_to") is None:
-            if not rec.get("valid_from"):
-                rec["valid_from"] = rec.get("created_at") or now
-            rec["valid_to"] = now
-            rec["invalid_at"] = now
-            rec["invalidation_reason"] = (
-                reason or _default_invalidation_reason(new_state)
-            )[:200]
-    elif new_state == STATE_ACTIVE:
-        if rec.get("valid_to") is not None:
-            history = rec.get("validity_history")
-            if not isinstance(history, list):
-                history = []
-            history.append(
-                {
-                    "valid_from": rec.get("valid_from"),
-                    "valid_to": rec.get("valid_to"),
-                    "invalid_at": rec.get("invalid_at"),
-                    "reason": rec.get("invalidation_reason"),
-                }
-            )
-            rec["validity_history"] = history[-50:]
-        rec["valid_from"] = now
-        rec["valid_to"] = None
-        rec["invalid_at"] = None
-        rec["invalidation_reason"] = None
-
-
-def _stored_record(skill_name: str) -> Optional[dict[str, Any]]:
-    """The persisted sidecar record, or None when the skill has none."""
-    rec = load_usage().get(skill_name)
-    return rec if isinstance(rec, dict) else None
-
-
-def skill_validity(skill_name: str) -> dict[str, Any]:
-    """Current validity window for a skill (#2700)."""
-    rec = _stored_record(skill_name)
-    if rec is None:
-        return {}
-    return {
-        "valid_from": rec.get("valid_from") or rec.get("created_at"),
-        "valid_to": rec.get("valid_to"),
-        "invalid_at": rec.get("invalid_at"),
-        "invalidation_reason": rec.get("invalidation_reason"),
-        "state": rec.get("state"),
-    }
-
-
-def skill_validity_history(skill_name: str) -> list[dict[str, Any]]:
-    """Prior (closed) validity windows for a skill, oldest first (#2700)."""
-    rec = _stored_record(skill_name)
-    if rec is None:
-        return []
-    history = rec.get("validity_history")
-    if not isinstance(history, list):
-        return []
-    return [w for w in history if isinstance(w, dict)]
-
-
-def skill_state_at(skill_name: str, at_iso: str) -> str:
-    """Point-in-time validity query (#2700)."""
-    rec = _stored_record(skill_name)
-    if rec is None:
-        return "unknown"
-    at = _parse_iso_timestamp(at_iso)
-    if at is None:
-        return "unknown"
-    windows: list[dict[str, Any]] = []
-    history = rec.get("validity_history")
-    if isinstance(history, list):
-        windows.extend(w for w in history if isinstance(w, dict))
-    windows.append(
-        {
-            "valid_from": rec.get("valid_from") or rec.get("created_at"),
-            "valid_to": rec.get("valid_to"),
-        }
-    )
-    for w in windows:
-        start = _parse_iso_timestamp(w.get("valid_from"))
-        end = _parse_iso_timestamp(w.get("valid_to"))
-        if start is not None and start <= at and (end is None or at <= end):
-            return "valid"
-    return "invalid"
-
-
-# ---- BEGIN PLUGIN-COMPAT (revert-scheduled; see COMPAT_MANIFEST.md) ----
-import os
-import tempfile
-
-def _suppressed_file() -> Path:
-    return _skills_dir() / ".curator_suppressed"
-
-def _write_suppressed_names(names: set[str]) -> None:
-    path = _suppressed_file()
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        data = "\n".join(sorted(names)) + ("\n" if names else "")
-        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".curator_suppressed_", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(data)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, path)
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
-    except Exception as e:
-        logger.debug("Failed to write curator suppression list: %s", e, exc_info=True)
-
-def add_suppressed_name(skill_name: str) -> None:
-    """Record that a built-in skill was pruned, so sync won't restore it."""
-    if not skill_name:
-        return
-    names = read_suppressed_names()
-    if skill_name not in names:
-        names.add(skill_name)
-        _write_suppressed_names(names)
-
-
-def agent_created_report() -> list[dict[str, Any]]:
-    """DEPRECATED — use :func:`curated_report` instead."""
-    return curated_report()
-
-def remove_suppressed_name(skill_name: str) -> None:
-    """Clear a built-in's suppression entry (e.g. on restore)."""
-    if not skill_name:
-        return
-    names = read_suppressed_names()
-    if skill_name in names:
-        names.discard(skill_name)
-        _write_suppressed_names(names)
-# ---- END PLUGIN-COMPAT ----

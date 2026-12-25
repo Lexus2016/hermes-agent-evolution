@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-from evolution_admission import CLASS_GATES, VALIDATION_STEPS, record_admission, verify_receipt
+from evolution_admission import CLASS_GATES, GATE, record_admission, verify_receipt
 import evolution_merge_gate as gate
 
 NOW = datetime(2026, 10, 15, tzinfo=UTC)
@@ -22,14 +22,13 @@ def receipts():
                event="pull_request", repository={"full_name": SLUG}, status="completed",
                conclusion="success", updated_at=NOW.isoformat(),
                pull_requests=[{"base": {"sha": "base"}, "head": {"sha": HEAD}}])
-    jobs = [dict(name=n, run_id=10, head_sha=HEAD, status="completed", conclusion="success")
-            for n in set().union(*CLASS_GATES.values())]
-    for job in jobs:
-        job["steps"] = [{"name": VALIDATION_STEPS.get(job["name"], "aggregate"),
-                         "status": "completed", "conclusion": "success"}]
-    jobs.append(dict(name="Python tests / Run tests slice 1/1", run_id=10, head_sha=HEAD,
-                     status="completed", conclusion="success", steps=[{
-                         "name": "Run tests (slice 1/1)", "status": "completed", "conclusion": "success"}]))
+    required = {GATE: ["aggregate"]}
+    for name, step in (pair for pairs in CLASS_GATES.values() for pair in pairs):
+        required.setdefault(name, []).append(step)
+    required["Python tests / Run tests (1/1)"] = ["Run tests"]  # stays last: tests below pop it
+    jobs = [dict(name=name, run_id=10, head_sha=HEAD, status="completed", conclusion="success",
+                 steps=[{"name": s, "status": "completed", "conclusion": "success"} for s in dict.fromkeys(steps)])
+            for name, steps in required.items()]
     return run, jobs
 
 

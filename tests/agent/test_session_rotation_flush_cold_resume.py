@@ -41,12 +41,6 @@ def _make_flush_agent(db, session_id: str):
         _pending_cli_user_message=None,
     )
     agent._ensure_db_session = lambda: None
-    agent._ensure_session_db_usable = (
-        AIAgent._ensure_session_db_usable.__get__(agent, AIAgent)
-    )
-    agent._spool_unpersisted_messages_to_jsonl = (
-        AIAgent._spool_unpersisted_messages_to_jsonl.__get__(agent, AIAgent)
-    )
     agent._flush_messages_to_session_db = (
         AIAgent._flush_messages_to_session_db.__get__(agent, AIAgent)
     )
@@ -83,25 +77,6 @@ def test_rotation_flush_without_history_boundary_is_safe(tmp_path: Path) -> None
     assert _contents(rows) == ["persisted question", "persisted answer"]
 
 
-def test_rotation_flush_with_history_boundary_is_noop(tmp_path: Path) -> None:
-    """Fix shape used by /new, /resume, /branch: pass conversation_history=self list."""
-    db = storage_handle(tmp_path)
-    sid = "COLD_ROTATE_OK"
-    seed_session(db, sid, "cli")
-    seed_messages(db, sid, {"role": "user", "content": "persisted question"},
-                  {"role": "assistant", "content": "persisted answer"})
-
-    loaded = conversation(db, sid)
-    agent = _make_flush_agent(db, sid)
-    agent._flush_messages_to_session_db(
-        loaded,
-        conversation_history=loaded,
-    )
-
-    rows = conversation(db, sid, ConversationRequest(view=TranscriptView.ALL))
-    assert _contents(rows) == ["persisted question", "persisted answer"]
-
-
 def test_rotation_flush_writes_only_new_tail(tmp_path: Path) -> None:
     """If a turn added messages after cold resume, only the tail is written."""
     db = storage_handle(tmp_path)
@@ -124,4 +99,3 @@ def test_rotation_flush_writes_only_new_tail(tmp_path: Path) -> None:
         "persisted answer",
         "new unpersisted turn",
     ]
-

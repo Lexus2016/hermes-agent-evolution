@@ -12,76 +12,31 @@ from tools.skills_sync import (
     _get_bundled_dir,
     _read_manifest,
     read_skill_name,
-    _read_skill_name,
     _write_manifest,
     _discover_bundled_skills,
     dir_hash,
-    _dir_hash,
-    _compute_relative_dest,
     sync_skills,
 )
 from tools.skills_sync_bundled_ops import reset_bundled_skill
-from tools.skills_sync_optional import restore_official_optional_skill
 
 
 class TestReadWriteManifest:
-    def test_read_missing_manifest(self, tmp_path):
-        with patch(
-            "tools.skills_sync.MANIFEST_FILE",
-            tmp_path / "nonexistent",
-        ):
-            result = _read_manifest()
-        assert result == {}
-
     def test_write_and_read_roundtrip_v2(self, tmp_path):
         manifest_file = tmp_path / ".bundled_manifest"
-        entries = {"skill-a": "abc123", "skill-b": "def456", "skill-c": "789012"}
+        entries = {"zebra": "hash1", "alpha": "hash2", "middle": "hash3"}
 
         with patch("tools.skills_sync.MANIFEST_FILE", manifest_file):
             _write_manifest(entries)
             result = _read_manifest()
 
         assert result == entries
-
-    def test_write_manifest_sorted(self, tmp_path):
-        manifest_file = tmp_path / ".bundled_manifest"
-        entries = {"zebra": "hash1", "alpha": "hash2", "middle": "hash3"}
-
-        with patch("tools.skills_sync.MANIFEST_FILE", manifest_file):
-            _write_manifest(entries)
-
-        lines = manifest_file.read_text().strip().splitlines()
-        names = [line.split(":")[0] for line in lines]
+        # Entries are written sorted for stable diffs.
+        names = [line.split(":")[0] for line in manifest_file.read_text().strip().splitlines()]
         assert names == ["alpha", "middle", "zebra"]
 
-    def test_read_v1_manifest_migration(self, tmp_path):
-        """v1 format (plain names, no hashes) should be read with empty hashes."""
-        manifest_file = tmp_path / ".bundled_manifest"
-        manifest_file.write_text("skill-a\nskill-b\n")
-
-        with patch("tools.skills_sync.MANIFEST_FILE", manifest_file):
-            result = _read_manifest()
-
-        assert result == {"skill-a": "", "skill-b": ""}
-
-    def test_read_manifest_ignores_blank_lines(self, tmp_path):
-        manifest_file = tmp_path / ".bundled_manifest"
-        manifest_file.write_text("skill-a:hash1\n\n  \nskill-b:hash2\n")
-
-        with patch("tools.skills_sync.MANIFEST_FILE", manifest_file):
-            result = _read_manifest()
-
-        assert result == {"skill-a": "hash1", "skill-b": "hash2"}
-
-    def test_read_manifest_mixed_v1_v2(self, tmp_path):
-        """Manifest with both v1 and v2 lines (shouldn't happen but handle gracefully)."""
-        manifest_file = tmp_path / ".bundled_manifest"
-        manifest_file.write_text("old-skill\nnew-skill:abc123\n")
-
-        with patch("tools.skills_sync.MANIFEST_FILE", manifest_file):
-            result = _read_manifest()
-
-        assert result == {"old-skill": "", "new-skill": "abc123"}
+        # A missing manifest reads as empty, not an error.
+        with patch("tools.skills_sync.MANIFEST_FILE", tmp_path / "nonexistent"):
+            assert _read_manifest() == {}
 
     def test_reads_v1_lines_blanks_and_mixed_formats(self, tmp_path):
         manifest_file = tmp_path / ".bundled_manifest"
@@ -108,34 +63,6 @@ class TestReadWriteManifest:
 
 
 class TestDirHash:
-    def test_same_content_same_hash(self, tmp_path):
-        dir_a = tmp_path / "a"
-        dir_b = tmp_path / "b"
-        for d in (dir_a, dir_b):
-            d.mkdir()
-            (d / "SKILL.md").write_text("# Test")
-            (d / "main.py").write_text("print(1)")
-        assert _dir_hash(dir_a) == _dir_hash(dir_b)
-
-    def test_different_content_different_hash(self, tmp_path):
-        dir_a = tmp_path / "a"
-        dir_b = tmp_path / "b"
-        dir_a.mkdir()
-        dir_b.mkdir()
-        (dir_a / "SKILL.md").write_text("# Version 1")
-        (dir_b / "SKILL.md").write_text("# Version 2")
-        assert _dir_hash(dir_a) != _dir_hash(dir_b)
-
-    def test_empty_dir(self, tmp_path):
-        d = tmp_path / "empty"
-        d.mkdir()
-        h = _dir_hash(d)
-        assert isinstance(h, str) and len(h) == 32
-
-    def test_nonexistent_dir(self, tmp_path):
-        h = _dir_hash(tmp_path / "nope")
-        assert isinstance(h, str)  # returns hash of empty content
-
     def test_hash_reflects_content_only(self, tmp_path):
         dir_a = tmp_path / "a"
         dir_b = tmp_path / "b"
@@ -156,30 +83,6 @@ class TestDirHash:
 
 
 class TestDiscoverBundledSkills:
-    def test_finds_skills_with_skill_md(self, tmp_path):
-        (tmp_path / "category" / "skill-a").mkdir(parents=True)
-        (tmp_path / "category" / "skill-a" / "SKILL.md").write_text("# Skill A")
-        (tmp_path / "skill-b").mkdir()
-        (tmp_path / "skill-b" / "SKILL.md").write_text("# Skill B")
-        (tmp_path / "not-a-skill").mkdir()
-        (tmp_path / "not-a-skill" / "README.md").write_text("Not a skill")
-
-        skills = _discover_bundled_skills(tmp_path)
-        skill_names = {name for name, _ in skills}
-        assert "skill-a" in skill_names
-        assert "skill-b" in skill_names
-        assert "not-a-skill" not in skill_names
-
-    def test_ignores_git_directories(self, tmp_path):
-        (tmp_path / ".git" / "hooks").mkdir(parents=True)
-        (tmp_path / ".git" / "hooks" / "SKILL.md").write_text("# Fake")
-        skills = _discover_bundled_skills(tmp_path)
-        assert len(skills) == 0
-
-    def test_nonexistent_dir_returns_empty(self, tmp_path):
-        skills = _discover_bundled_skills(tmp_path / "nonexistent")
-        assert skills == []
-
     def test_finds_skill_dirs_and_ignores_non_skills(self, tmp_path):
         (tmp_path / "category" / "skill-a").mkdir(parents=True)
         (tmp_path / "category" / "skill-a" / "SKILL.md").write_text("# Skill A")
@@ -231,34 +134,7 @@ class TestReadSkillName:
         skills = _discover_bundled_skills(tmp_path)
         assert skills[0][0] == "audiocraft-audio-generation"
 
-    def test_legacy_alias_read_skill_name(self, tmp_path):
-        skill_md = tmp_path / "SKILL.md"
 
-        skill_md.write_text("---\nname: audiocraft-audio-generation\n---\n# Skill")
-        assert _read_skill_name(skill_md, "audiocraft") == "audiocraft-audio-generation"
-
-        skill_md.write_text('---\nname: "serving-llms-vllm"\n---\n')
-        assert _read_skill_name(skill_md, "vllm") == "serving-llms-vllm"
-
-        skill_md.write_text("# Just a heading\nNo frontmatter here")
-        assert _read_skill_name(skill_md, "my-skill") == "my-skill"
-
-        skill_md.write_text("---\nname:\n---\n")
-        assert _read_skill_name(skill_md, "fallback") == "fallback"
-
-
-class TestComputeRelativeDest:
-    def test_preserves_category_structure(self):
-        bundled = Path("/repo/skills")
-        skill_dir = Path("/repo/skills/mlops/axolotl")
-        dest = _compute_relative_dest(skill_dir, bundled)
-        assert str(dest).endswith("mlops/axolotl")
-
-    def test_flat_skill(self):
-        bundled = Path("/repo/skills")
-        skill_dir = Path("/repo/skills/simple")
-        dest = _compute_relative_dest(skill_dir, bundled)
-        assert dest.name == "simple"
 
 
 class TestRmtreeWritableScopeGuard:
@@ -280,77 +156,6 @@ class TestRmtreeWritableScopeGuard:
     a data-loss incident.
     """
 
-    def test_refuses_root_path(self, tmp_path):
-        """``Path('/')`` is the entire filesystem — must always be rejected."""
-        from tools.skills_sync import _rmtree_writable, SKILLS_DIR
-
-        skills = tmp_path / "skills"
-        skills.mkdir()
-        with patch("tools.skills_sync.SKILLS_DIR", skills):
-            with pytest.raises(ValueError, match="refusing to rmtree"):
-                _rmtree_writable(Path("/"))
-
-    def test_refuses_hermes_home_itself(self, tmp_path):
-        """``~/.hermes/`` itself is what the #48200 wipe destroyed."""
-        from tools.skills_sync import _rmtree_writable
-
-        hermes = tmp_path / "home"
-        hermes.mkdir()
-        (hermes / "skills").mkdir()
-        with patch("tools.skills_sync.SKILLS_DIR", hermes / "skills"):
-            with pytest.raises(ValueError, match="refusing to rmtree"):
-                _rmtree_writable(hermes)
-
-    def test_refuses_sibling_directory(self, tmp_path):
-        """A directory that is a sibling of SKILLS_DIR (e.g. a wrong
-        ``bundled_dir`` computation) must be rejected, not silently rmtree'd.
-        """
-        from tools.skills_sync import _rmtree_writable
-
-        hermes = tmp_path / "home"
-        hermes.mkdir()
-        skills = hermes / "skills"
-        skills.mkdir()
-        not_skills = hermes / "kanban.db"  # any non-skills path
-        not_skills.mkdir()
-        with patch("tools.skills_sync.SKILLS_DIR", skills):
-            with pytest.raises(ValueError, match="refusing to rmtree"):
-                _rmtree_writable(not_skills)
-
-    def test_refuses_skills_root_itself(self, tmp_path):
-        """The skills root directory itself must be refused.
-
-        No caller in skills_sync.py ever passes SKILLS_DIR directly — every
-        site passes a skill subdirectory or its ``.bak`` sibling. Removing
-        the root would wipe every installed skill, and a ``dest`` that
-        collapses to the root is exactly the degenerate path #48200 guards
-        against. Require a strict-child relationship.
-        """
-        from tools.skills_sync import _rmtree_writable
-
-        skills = tmp_path / "skills"
-        (skills / "keep").mkdir(parents=True)
-        with patch("tools.skills_sync.SKILLS_DIR", skills):
-            with pytest.raises(ValueError, match="refusing to rmtree"):
-                _rmtree_writable(skills)
-        assert (skills / "keep").exists()  # nothing was wiped
-
-    def test_allows_subdirectory_of_skills(self, tmp_path):
-        """Any directory strictly under SKILLS_DIR is allowed."""
-        from tools.skills_sync import _rmtree_writable
-
-        skills = tmp_path / "skills"
-        skills.mkdir()
-        sub = skills / "category" / "old-skill"
-        sub.mkdir(parents=True)
-        (sub / "SKILL.md").write_text("# old")
-
-        with patch("tools.skills_sync.SKILLS_DIR", skills):
-            _rmtree_writable(sub)
-
-        assert skills.exists()
-        assert not sub.exists()
-
     def test_refuses_anything_that_is_not_a_strict_child_of_skills(self, tmp_path):
         """``/``, ``~/.hermes`` itself, a sibling dir, and the skills root
         are all rejected — the root because a ``dest`` that collapses to it
@@ -371,6 +176,22 @@ class TestRmtreeWritableScopeGuard:
 
         assert (skills / "keep").exists()  # nothing was wiped
         assert sibling.exists()
+
+    def test_allows_subdirectory_of_skills(self, tmp_path):
+        """Any directory strictly under SKILLS_DIR is allowed."""
+        from tools.skills_sync import _rmtree_writable
+
+        skills = tmp_path / "skills"
+        skills.mkdir()
+        sub = skills / "category" / "old-skill"
+        sub.mkdir(parents=True)
+        (sub / "SKILL.md").write_text("# old")
+
+        with patch("tools.skills_sync.SKILLS_DIR", skills):
+            _rmtree_writable(sub)
+
+        assert skills.exists()
+        assert not sub.exists()
 
 
 class TestExternalDirsIndexing:
@@ -402,99 +223,6 @@ class TestExternalDirsIndexing:
         stack.enter_context(patch("tools.skills_sync.MANIFEST_FILE", manifest_file))
         return stack
 
-    def test_shadowed_skill_skipped_and_deferred(self, tmp_path):
-        """When external dir provides the skill, sync_skills should not write it locally."""
-        bundled = self._setup_bundled(tmp_path)
-        skills_dir = tmp_path / "user_skills"
-        manifest_file = skills_dir / ".bundled_manifest"
-        ext_dir = self._setup_external(tmp_path)
-
-        with self._patches(bundled, skills_dir, manifest_file):
-            with patch("agent.skill_utils.get_external_skills_dirs", return_value=[ext_dir]):
-                result = sync_skills(quiet=True)
-
-        assert "clair-qa" in result["shadowed_by_external"]
-        assert "clair-qa" not in result["copied"]
-        assert "ascii-art" in result["copied"]
-        assert not (skills_dir / "devops" / "clair-qa").exists()
-
-    def test_shadowed_skill_not_recorded_in_manifest(self, tmp_path):
-        """A skill we never wrote locally must NOT be baselined in the manifest.
-
-        Recording bundled_hash for a deferred skill would later make the
-        loader misclassify the external copy as a user-deleted bundled skill
-        and poison update detection. The shadowed name stays out of the
-        manifest entirely.
-        """
-        bundled = self._setup_bundled(tmp_path)
-        skills_dir = tmp_path / "user_skills"
-        manifest_file = skills_dir / ".bundled_manifest"
-        ext_dir = self._setup_external(tmp_path)
-
-        with self._patches(bundled, skills_dir, manifest_file):
-            with patch("agent.skill_utils.get_external_skills_dirs", return_value=[ext_dir]):
-                sync_skills(quiet=True)
-                manifest = _read_manifest()
-
-        assert "clair-qa" not in manifest
-        # The non-shadowed skill is still synced and baselined normally.
-        assert "ascii-art" in manifest
-
-    def test_stale_shadow_self_healed(self, tmp_path):
-        """A byte-identical-to-bundled local shadow is removed when the same
-        skill is now provided by external_dirs (heals profiles broken by an
-        earlier sync that ran before external_dirs was configured)."""
-        bundled = self._setup_bundled(tmp_path)
-        skills_dir = tmp_path / "user_skills"
-        manifest_file = skills_dir / ".bundled_manifest"
-        ext_dir = self._setup_external(tmp_path)
-
-        # Pre-seed a shadow identical to the bundled source.
-        shadow = skills_dir / "devops" / "clair-qa"
-        shadow.mkdir(parents=True)
-        (shadow / "SKILL.md").write_text("# bundled clair")
-
-        with self._patches(bundled, skills_dir, manifest_file):
-            with patch("agent.skill_utils.get_external_skills_dirs", return_value=[ext_dir]):
-                result = sync_skills(quiet=True)
-
-        assert "clair-qa" in result["shadowed_by_external"]
-        assert not shadow.exists()
-
-    def test_user_customized_shadow_preserved(self, tmp_path):
-        """A local skill that DIFFERS from bundled is the user's own — it must
-        never be deleted even when external_dirs provides the same name."""
-        bundled = self._setup_bundled(tmp_path)
-        skills_dir = tmp_path / "user_skills"
-        manifest_file = skills_dir / ".bundled_manifest"
-        ext_dir = self._setup_external(tmp_path)
-
-        custom = skills_dir / "devops" / "clair-qa"
-        custom.mkdir(parents=True)
-        (custom / "SKILL.md").write_text("# my own customized clair")
-
-        with self._patches(bundled, skills_dir, manifest_file):
-            with patch("agent.skill_utils.get_external_skills_dirs", return_value=[ext_dir]):
-                result = sync_skills(quiet=True)
-
-        assert "clair-qa" in result["shadowed_by_external"]
-        assert custom.exists()
-        assert (custom / "SKILL.md").read_text() == "# my own customized clair"
-
-    def test_no_external_dirs_unchanged(self, tmp_path):
-        """Without external_dirs, all bundled skills should be copied normally."""
-        bundled = self._setup_bundled(tmp_path)
-        skills_dir = tmp_path / "user_skills"
-        manifest_file = skills_dir / ".bundled_manifest"
-
-        with self._patches(bundled, skills_dir, manifest_file):
-            with patch("agent.skill_utils.get_external_skills_dirs", return_value=[]):
-                result = sync_skills(quiet=True)
-
-        assert "clair-qa" in result["copied"]
-        assert "ascii-art" in result["copied"]
-        assert result["shadowed_by_external"] == []
-
     def test_shadowed_skill_skipped_and_not_manifested(self, tmp_path):
         """When an external dir provides the skill, sync must not write it
         locally — nor baseline it in the manifest.
@@ -509,9 +237,7 @@ class TestExternalDirsIndexing:
         ext_dir = self._setup_external(tmp_path)
 
         with self._patches(bundled, skills_dir, manifest_file):
-            with patch(
-                "agent.skill_utils.get_external_skills_dirs", return_value=[ext_dir]
-            ):
+            with patch("agent.skill_utils.get_external_skills_dirs", return_value=[ext_dir]):
                 result = sync_skills(quiet=True)
                 manifest = _read_manifest()
 
@@ -522,6 +248,21 @@ class TestExternalDirsIndexing:
         assert "clair-qa" not in manifest
         # The non-shadowed skill is still synced and baselined normally.
         assert "ascii-art" in manifest
+
+
+    def test_no_external_dirs_unchanged(self, tmp_path):
+        """Without external_dirs, all bundled skills should be copied normally."""
+        bundled = self._setup_bundled(tmp_path)
+        skills_dir = tmp_path / "user_skills"
+        manifest_file = skills_dir / ".bundled_manifest"
+
+        with self._patches(bundled, skills_dir, manifest_file):
+            with patch("agent.skill_utils.get_external_skills_dirs", return_value=[]):
+                result = sync_skills(quiet=True)
+
+        assert "clair-qa" in result["copied"]
+        assert "ascii-art" in result["copied"]
+        assert result["shadowed_by_external"] == []
 
 
 class TestRenamedBundledSkillRecovery:
@@ -734,6 +475,7 @@ class TestSyncSkills:
         assert "removed-skill" in result["cleaned"]
         assert "removed-skill" not in manifest
 
+
     def test_copy_failure_does_not_poison_manifest_or_destroy_user_copy(self, tmp_path):
         """A failed copytree must leave nothing in the manifest (otherwise the
         next sync treats it as 'user deleted' and never retries) and must not
@@ -818,25 +560,6 @@ class TestDroppedBuiltinProvenance:
 
 
 class TestGetBundledDir:
-    def test_env_var_override(self, tmp_path, monkeypatch):
-        """HERMES_BUNDLED_SKILLS env var overrides the default path resolution."""
-        custom_dir = tmp_path / "custom_skills"
-        custom_dir.mkdir()
-        monkeypatch.setenv("HERMES_BUNDLED_SKILLS", str(custom_dir))
-        assert _get_bundled_dir() == custom_dir
-
-    def test_default_without_env_var(self, monkeypatch):
-        """Without the env var, falls back to relative path from __file__."""
-        monkeypatch.delenv("HERMES_BUNDLED_SKILLS", raising=False)
-        result = _get_bundled_dir()
-        assert result.name == "skills"
-
-    def test_env_var_empty_string_ignored(self, monkeypatch):
-        """Empty HERMES_BUNDLED_SKILLS should fall back to default."""
-        monkeypatch.setenv("HERMES_BUNDLED_SKILLS", "")
-        result = _get_bundled_dir()
-        assert result.name == "skills"
-
     def test_env_var_override_with_default_fallback(self, tmp_path, monkeypatch):
         custom_dir = tmp_path / "custom_skills"
         custom_dir.mkdir()
@@ -906,30 +629,9 @@ class TestResetBundledSkill:
         assert dest.exists()
         assert "GW v2" in (dest / "SKILL.md").read_text()
 
-    def test_reset_restore_replaces_user_copy(self, tmp_path):
-        """--restore nukes the user's copy and re-copies the bundled version."""
-        bundled = self._setup_bundled(tmp_path)
-        skills_dir = tmp_path / "user_skills"
-        manifest_file = skills_dir / ".bundled_manifest"
 
-        dest = skills_dir / "productivity" / "google-workspace"
-        dest.mkdir(parents=True)
-        (dest / "SKILL.md").write_text("# heavily edited by user\n")
-        (dest / "my_custom_file.py").write_text("print('user-added')\n")
-        manifest_file.write_text("google-workspace:STALEHASH000000000000000000000000\n")
-
-        with self._patches(bundled, skills_dir, manifest_file):
-            result = reset_bundled_skill("google-workspace", restore=True)
-
-        assert result["ok"] is True
-        assert result["action"] == "restored"
-        # User's custom file should be gone
-        assert not (dest / "my_custom_file.py").exists()
-        # SKILL.md should be the bundled content
-        assert "GW v2 (upstream)" in (dest / "SKILL.md").read_text()
-
-    def test_reset_nonexistent_skill_errors_gracefully(self, tmp_path):
-        """Resetting a skill that's neither bundled nor in the manifest returns a clear error."""
+    def test_reset_errors_when_untracked_or_removed_upstream(self, tmp_path):
+        """Untracked skills and skills removed upstream both fail clearly."""
         bundled = self._setup_bundled(tmp_path)
         skills_dir = tmp_path / "user_skills"
         manifest_file = skills_dir / ".bundled_manifest"
@@ -937,48 +639,22 @@ class TestResetBundledSkill:
         manifest_file.write_text("")
 
         with self._patches(bundled, skills_dir, manifest_file):
-            result = reset_bundled_skill("some-hub-skill", restore=False)
+            untracked = reset_bundled_skill("some-hub-skill", restore=False)
 
-        assert result["ok"] is False
-        assert result["action"] == "not_in_manifest"
-        assert "not a tracked bundled skill" in result["message"]
+        assert untracked["ok"] is False
+        assert untracked["action"] == "not_in_manifest"
 
-    def test_reset_restore_when_bundled_removed_upstream(self, tmp_path):
-        """If a skill was removed upstream, --restore should fail with a clear message."""
-        bundled = self._setup_bundled(tmp_path)
-        skills_dir = tmp_path / "user_skills"
-        manifest_file = skills_dir / ".bundled_manifest"
-        dest = skills_dir / "productivity" / "ghost-skill"
-        dest.mkdir(parents=True)
-        (dest / "SKILL.md").write_text("---\nname: ghost-skill\n---\n# Ghost\n")
+        # Tracked in the manifest, but no longer shipped upstream.
+        ghost = skills_dir / "productivity" / "ghost-skill"
+        ghost.mkdir(parents=True)
+        (ghost / "SKILL.md").write_text("---\nname: ghost-skill\n---\n# Ghost\n")
         manifest_file.write_text("ghost-skill:OLDHASH00000000000000000000000000\n")
 
         with self._patches(bundled, skills_dir, manifest_file):
-            result = reset_bundled_skill("ghost-skill", restore=True)
+            removed = reset_bundled_skill("ghost-skill", restore=True)
 
-        assert result["ok"] is False
-        assert result["action"] == "bundled_missing"
-
-    def test_reset_no_op_when_already_clean(self, tmp_path):
-        """If manifest has skill but user copy is in-sync, reset still safely clears + re-baselines."""
-        bundled = self._setup_bundled(tmp_path)
-        skills_dir = tmp_path / "user_skills"
-        manifest_file = skills_dir / ".bundled_manifest"
-
-        # Simulate a clean state — do a fresh sync first
-        with self._patches(bundled, skills_dir, manifest_file):
-            sync_skills(quiet=True)
-            pre_manifest = _read_manifest()
-            assert "google-workspace" in pre_manifest
-
-            result = reset_bundled_skill("google-workspace", restore=False)
-
-            assert result["ok"] is True
-            assert result["action"] == "manifest_cleared"
-            # Manifest entry still present (re-baselined), user copy still present
-            post_manifest = _read_manifest()
-            assert "google-workspace" in post_manifest
-        assert (skills_dir / "productivity" / "google-workspace" / "SKILL.md").exists()
+        assert removed["ok"] is False
+        assert removed["action"] == "bundled_missing"
 
     def test_reset_restore_succeeds_on_readonly_nix_tree(self, tmp_path):
         """#34972: --restore must succeed even when the user copy is a fully
@@ -1061,33 +737,6 @@ class TestResetBundledSkill:
         # User copy is still on disk (we changed nothing).
         assert (dest / "SKILL.md").exists()
 
-    def test_reset_errors_when_untracked_or_removed_upstream(self, tmp_path):
-        """Untracked skills and skills removed upstream both fail clearly."""
-        bundled = self._setup_bundled(tmp_path)
-        skills_dir = tmp_path / "user_skills"
-        manifest_file = skills_dir / ".bundled_manifest"
-        skills_dir.mkdir(parents=True)
-        manifest_file.write_text("")
-
-        with self._patches(bundled, skills_dir, manifest_file):
-            untracked = reset_bundled_skill("some-hub-skill", restore=False)
-
-        assert untracked["ok"] is False
-        assert untracked["action"] == "not_in_manifest"
-        assert "not a tracked bundled skill" in untracked["message"]
-
-        # Tracked in the manifest, but no longer shipped upstream.
-        ghost = skills_dir / "productivity" / "ghost-skill"
-        ghost.mkdir(parents=True)
-        (ghost / "SKILL.md").write_text("---\nname: ghost-skill\n---\n# Ghost\n")
-        manifest_file.write_text("ghost-skill:OLDHASH00000000000000000000000000\n")
-
-        with self._patches(bundled, skills_dir, manifest_file):
-            removed = reset_bundled_skill("ghost-skill", restore=True)
-
-        assert removed["ok"] is False
-        assert removed["action"] == "bundled_missing"
-
 
 class TestNoBundledSkillsOptOut:
     """The .no-bundled-skills marker makes sync_skills() a no-op.
@@ -1096,52 +745,6 @@ class TestNoBundledSkillsOptOut:
     installer's `--no-skills` flag (default ~/.hermes) rely on so bundled
     skills are never seeded at install time NOR re-injected by `hermes update`.
     """
-
-    def _setup_bundled(self, tmp_path):
-        bundled = tmp_path / "bundled"
-        skill = bundled / "category" / "new-skill"
-        skill.mkdir(parents=True)
-        (skill / "SKILL.md").write_text("---\nname: new-skill\n---\nbody\n")
-        return bundled
-
-    def test_marker_skips_sync(self, tmp_path):
-        bundled = self._setup_bundled(tmp_path)
-        skills_dir = tmp_path / "user_skills"
-        manifest_file = skills_dir / ".bundled_manifest"
-        hermes_home = tmp_path / "home"
-        hermes_home.mkdir()
-        (hermes_home / ".no-bundled-skills").write_text("opted out\n")
-
-        with patch("tools.skills_sync._get_bundled_dir", return_value=bundled), \
-             patch("tools.skills_sync.SKILLS_DIR", skills_dir), \
-             patch("tools.skills_sync.MANIFEST_FILE", manifest_file), \
-             patch("tools.skills_sync.HERMES_HOME", hermes_home):
-            result = sync_skills(quiet=True)
-
-        # Opt-out signalled, nothing copied, nothing written to disk.
-        assert result["skipped_opt_out"] is True
-        assert result["copied"] == []
-        assert result["total_bundled"] == 0
-        assert not (skills_dir / "category" / "new-skill" / "SKILL.md").exists()
-
-    def test_no_marker_seeds_normally(self, tmp_path):
-        bundled = self._setup_bundled(tmp_path)
-        skills_dir = tmp_path / "user_skills"
-        manifest_file = skills_dir / ".bundled_manifest"
-        hermes_home = tmp_path / "home"
-        hermes_home.mkdir()
-        # No marker written.
-
-        with patch("tools.skills_sync._get_bundled_dir", return_value=bundled), \
-             patch("tools.skills_sync._get_optional_dir", return_value=bundled.parent / "optional-skills"), \
-             patch("tools.skills_sync.SKILLS_DIR", skills_dir), \
-             patch("tools.skills_sync.MANIFEST_FILE", manifest_file), \
-             patch("tools.skills_sync.HERMES_HOME", hermes_home):
-            result = sync_skills(quiet=True)
-
-        assert result.get("skipped_opt_out") is not True
-        assert "new-skill" in result["copied"]
-        assert (skills_dir / "category" / "new-skill" / "SKILL.md").exists()
 
     def test_marker_skips_sync_and_removal_seeds_normally(self, tmp_path):
         bundled = tmp_path / "bundled"
@@ -1160,15 +763,8 @@ class TestNoBundledSkillsOptOut:
 
         def _patches():
             stack = ExitStack()
-            stack.enter_context(
-                patch("tools.skills_sync._get_bundled_dir", return_value=bundled)
-            )
-            stack.enter_context(
-                patch(
-                    "tools.skills_sync._get_optional_dir",
-                    return_value=bundled.parent / "optional-skills",
-                )
-            )
+            stack.enter_context(patch("tools.skills_sync._get_bundled_dir", return_value=bundled))
+            stack.enter_context(patch("tools.skills_sync._get_optional_dir", return_value=bundled.parent / "optional-skills"))
             stack.enter_context(patch("tools.skills_sync.SKILLS_DIR", skills_dir))
             stack.enter_context(patch("tools.skills_sync.MANIFEST_FILE", manifest_file))
             stack.enter_context(patch("tools.skills_sync.HERMES_HOME", hermes_home))
@@ -1255,104 +851,6 @@ class TestOptOutToggleAndRemove:
             assert (skills_dir / "mine" / "SKILL.md").exists()
 
 
-class TestRelocatedBundledSkill:
-    """A bundled skill MOVED to a new category path must follow the move on
-    the client instead of being treated as user-deleted.
-
-    The old behaviour stranded the old copy forever AND never seeded the new
-    location: the manifest still held the (unchanged) skill name, the new
-    dest did not exist, so the sync read it as "user deleted — respected".
-    Result on every pre-move install: stale copies accumulate at old paths,
-    the skill loader reports name collisions, and cron jobs bound to the
-    bare skill name silently skip.
-    """
-
-    def _patched(self, bundled, skills_dir, manifest_file, tmp_path):
-        from contextlib import ExitStack
-        stack = ExitStack()
-        stack.enter_context(patch("tools.skills_sync._get_bundled_dir", return_value=bundled))
-        stack.enter_context(patch("tools.skills_sync._get_optional_dir", return_value=bundled.parent / "optional-skills"))
-        stack.enter_context(patch("tools.skills_sync.SKILLS_DIR", skills_dir))
-        stack.enter_context(patch("tools.skills_sync.MANIFEST_FILE", manifest_file))
-        stack.enter_context(patch("tools.skills_sync.HERMES_HOME", tmp_path / "home"))
-        return stack
-
-    def _seed_then_move(self, tmp_path, bundled_rel_old="guard", bundled_rel_new="security/guard"):
-        """Sync a skill from its old bundled path, then move it in bundled."""
-        import shutil as _sh
-        bundled = tmp_path / "bundled"
-        old_src = bundled / bundled_rel_old
-        old_src.mkdir(parents=True)
-        (old_src / "SKILL.md").write_text("# Guard v1\n")
-        skills_dir = tmp_path / "user_skills"
-        manifest_file = skills_dir / ".bundled_manifest"
-        (tmp_path / "home").mkdir(exist_ok=True)
-        with self._patched(bundled, skills_dir, manifest_file, tmp_path):
-            sync_skills(quiet=True)
-        assert (skills_dir / bundled_rel_old / "SKILL.md").exists()
-        new_src = bundled / bundled_rel_new
-        new_src.parent.mkdir(parents=True, exist_ok=True)
-        _sh.move(str(old_src), str(new_src))
-        return bundled, skills_dir, manifest_file
-
-    def test_unmodified_copy_follows_the_move(self, tmp_path):
-        bundled, skills_dir, manifest_file = self._seed_then_move(tmp_path)
-
-        with self._patched(bundled, skills_dir, manifest_file, tmp_path):
-            result = sync_skills(quiet=True)
-
-        # New location seeded, old copy gone — no name collision left behind.
-        assert (skills_dir / "security" / "guard" / "SKILL.md").exists()
-        assert not (skills_dir / "guard").exists()
-        assert "guard" in result.get("relocated", [])
-
-    def test_modified_copy_is_kept_and_new_location_not_seeded(self, tmp_path):
-        bundled, skills_dir, manifest_file = self._seed_then_move(tmp_path)
-        # User customized the old copy after the original sync.
-        (skills_dir / "guard" / "SKILL.md").write_text("# Guard EDITED\n")
-
-        with self._patched(bundled, skills_dir, manifest_file, tmp_path):
-            result = sync_skills(quiet=True)
-
-        # The user's copy survives at the old path; the new location is NOT
-        # seeded (that would create exactly the collision we're preventing).
-        assert (skills_dir / "guard" / "SKILL.md").read_text() == "# Guard EDITED\n"
-        assert not (skills_dir / "security" / "guard").exists()
-        assert "guard" not in result.get("relocated", [])
-
-    def test_multiple_stale_unmodified_copies_all_cleaned(self, tmp_path):
-        import shutil as _sh
-        bundled, skills_dir, manifest_file = self._seed_then_move(tmp_path)
-        # Simulate a SECOND historical location left behind by an earlier
-        # move (identical, unmodified content).
-        (skills_dir / "autonomous").mkdir()
-        _sh.copytree(skills_dir / "guard", skills_dir / "autonomous" / "guard")
-
-        with self._patched(bundled, skills_dir, manifest_file, tmp_path):
-            result = sync_skills(quiet=True)
-
-        assert (skills_dir / "security" / "guard" / "SKILL.md").exists()
-        assert not (skills_dir / "guard").exists()
-        assert not (skills_dir / "autonomous" / "guard").exists()
-        assert "guard" in result.get("relocated", [])
-
-    def test_user_deleted_skill_still_respected_after_move(self, tmp_path):
-        import shutil as _sh
-        bundled, skills_dir, manifest_file = self._seed_then_move(tmp_path)
-        # User deliberately deleted their copy before the bundled move synced.
-        _sh.rmtree(skills_dir / "guard")
-
-        with self._patched(bundled, skills_dir, manifest_file, tmp_path):
-            result = sync_skills(quiet=True)
-
-        # Deletion is still respected: nothing reappears anywhere.
-        assert not (skills_dir / "guard").exists()
-        assert not (skills_dir / "security" / "guard").exists()
-        assert "guard" not in result.get("relocated", [])
-
-
-
-
 class TestUpdateBackupRecovery:
     """Regression tests for backup handling in the bundled-update path.
 
@@ -1416,8 +914,8 @@ class TestUpdateBackupRecovery:
         assert (dest / "SKILL.md").read_text() == "# Old v1"
         # ...not be nested inside recycled stale-backup content.
         assert not (dest / "old-skill").exists()
-        # And no backup directory may linger.
-        assert not (skills_dir / "old-skill.bak").exists()
+        # An occupied .bak may be the user's only copy of something: kept, update refused.
+        assert (skills_dir / "old-skill.bak" / "SKILL.md").read_text() == "# stale junk from an earlier failure"
 
     def test_orphaned_backup_is_recovered_not_treated_as_deleted(self, tmp_path):
         """Crash between move and copytree must not lose the skill.

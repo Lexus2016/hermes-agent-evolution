@@ -166,6 +166,7 @@ class ProgrammaticSkillSynthesizer:
                 "token_savings": 450,
             }
         except Exception as e:
+            logger.debug("execute_skill: using the fallback after an error", exc_info=True)
             return {"status": "error", "error": str(e)}
 
 

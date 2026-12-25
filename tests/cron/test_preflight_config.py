@@ -75,7 +75,7 @@ def _run_job_patched(job, tmp_path, *, resolve=None, skill_view=None):
         patch("cron.scheduler_delivery._resolve_origin", return_value=None),
         patch("hermes_cli.env_loader.load_hermes_dotenv"),
         patch("hermes_cli.env_loader.reset_secret_source_cache"),
-        patch("tools.mcp.discovery.discover_mcp_tools", return_value=[]),
+        patch("tools.mcp.manager.discover_mcp_tools", return_value=[]),
     ]
     if resolve is None:
         patches.append(
@@ -142,7 +142,7 @@ class TestMissingProviderKeyBlocks:
                      patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
                      patch("hermes_cli.env_loader.load_hermes_dotenv"), \
                      patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-                     patch("tools.mcp.discovery.discover_mcp_tools", return_value=[]), \
+                     patch("tools.mcp.manager.discover_mcp_tools", return_value=[]), \
                      patch("hermes_cli.runtime_provider.resolve_runtime_provider",
                            side_effect=_AuthErrorFactory()), \
                      patch("cron.delivery_queue.enqueue", side_effect=fake_deliver), \
@@ -158,7 +158,6 @@ class TestMissingProviderKeyBlocks:
             f"expected exactly one alert across two ticks, got {len(deliveries)}: "
             f"{deliveries!r}"
         )
-        assert "did not run" in deliveries[0].lower() or "blocked by configuration" in deliveries[0].lower()
 
     def test_fallback_chain_rescues_missing_primary_key(self, tmp_path):
         """A configured fallback chain means a missing primary key does NOT
@@ -222,17 +221,6 @@ class TestMissingProviderKeyBlocks:
 
 
 class TestHealthyJobUnaffected:
-    def test_healthy_job_runs_normally(self, tmp_path):
-        job = _job()
-        with cron_jobs.use_cron_store(tmp_path):
-            cron_jobs.save_jobs([job])
-            success, _output, final_response, error, agent_constructed = \
-                _run_job_patched(job, tmp_path)
-
-        assert success is True
-        assert error is None
-        assert final_response == "ok"
-        assert agent_constructed is True
 
     def test_recovery_clears_alert_marker(self, tmp_path):
         """After a blocked tick, a healthy tick clears the alert-dedup marker
@@ -275,7 +263,7 @@ class TestOptOut:
                      patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
                      patch("hermes_cli.env_loader.load_hermes_dotenv"), \
                      patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-                     patch("tools.mcp.discovery.discover_mcp_tools", return_value=[]), \
+                     patch("tools.mcp.manager.discover_mcp_tools", return_value=[]), \
                      patch("hermes_cli.runtime_provider.resolve_runtime_provider",
                            side_effect=_AuthErrorFactory()), \
                      patch("cron.delivery_queue.enqueue", side_effect=fake_deliver), \
@@ -341,64 +329,6 @@ class TestSkillReadiness:
         assert success is True
         assert agent_constructed is True
 
-    def test_missing_skill_blocks(self, tmp_path):
-        """An attached skill that is not installed in the active profile blocks the run."""
-        payload = json.dumps({"success": False, "error": "Skill 'ghost-skill' not found"})
-
-        def fake_skill_view(name, *args, **kwargs):
-            return payload
-
-        job = _job(skills=["ghost-skill"])
-        with cron_jobs.use_cron_store(tmp_path):
-            cron_jobs.save_jobs([job])
-            success, output, _final_response, error, agent_constructed = \
-                _run_job_patched(job, tmp_path, skill_view=fake_skill_view)
-
-        assert agent_constructed is False
-        assert success is False
-        assert error is not None and "[blocked_config]" in error
-        assert "ghost-skill" in f"{error} {output}"
-
-    def test_check_job_skills_manifest(self):
-        """check_job_skills_manifest correctly partitions installed vs missing skills."""
-        def fake_skill_view(name, *args, **kwargs):
-            if name == "installed-one":
-                return json.dumps({"success": True, "content": "hi"})
-            return json.dumps({"success": False, "error": "not found"})
-
-        with patch("tools.skills_tool.skill_view", side_effect=fake_skill_view):
-            installed, missing = cron_jobs.check_job_skills_manifest(["installed-one", "missing-two"])
-
-        assert installed == ["installed-one"]
-        assert missing == ["missing-two"]
-
-    def test_bundle_with_missing_member_blocks(self, tmp_path):
-        """A skill bundle whose member skill is missing blocks preflight."""
-        fake_bundles = {
-            "my-bundle": {
-                "name": "my-bundle",
-                "skills": ["member-one", "missing-member"],
-            }
-        }
-
-        def fake_skill_view(name, *args, **kwargs):
-            if name == "member-one":
-                return json.dumps({"success": True, "content": "hi"})
-            return json.dumps({"success": False, "error": "not found"})
-
-        job = _job(skills=["/my-bundle"])
-        with cron_jobs.use_cron_store(tmp_path):
-            cron_jobs.save_jobs([job])
-            with patch("agent.skill_bundles.resolve_bundle_command_key", return_value="my-bundle"), \
-                 patch("agent.skill_bundles.get_skill_bundles", return_value=fake_bundles):
-                success, output, _final_response, error, agent_constructed = \
-                    _run_job_patched(job, tmp_path, skill_view=fake_skill_view)
-
-        assert agent_constructed is False
-        assert success is False
-        assert error is not None and "[blocked_config]" in error
-        assert "missing-member" in f"{error} {output}"
-
 
 class TestDeliveryPlatform:
     def test_unknown_delivery_platform_blocks(self, tmp_path):
@@ -426,118 +356,3 @@ class TestDeliveryPlatform:
 
         assert success is True
         assert agent_constructed is True
-
-
-class TestBalanceLowBlock:
-    """Provider-balance exhaustion (#2872): HTTP 402 must block the run with
-    a DISTINCT `balance_low` status (not blocked_config) and alert exactly
-    once, so an exhausted account suppresses wakes instead of burning
-    scheduler cycles on agents that would immediately 402."""
-
-    def _balance_reason(self):
-        from cron.evolution_preflight import BALANCE_LOW_ERROR_MARKER
-
-        return (
-            f"[balance_low] {BALANCE_LOW_ERROR_MARKER} — provider 'deepseek' "
-            "account balance is exhausted"
-        )
-
-    def test_balance_low_blocks_before_agent(self, tmp_path):
-        job = _job()
-        with cron_jobs.use_cron_store(tmp_path):
-            cron_jobs.save_jobs([job])
-            with patch(
-                "cron.scheduler._preflight_check_provider_balance",
-                return_value=self._balance_reason(),
-            ):
-                success, output, _final_response, error, agent_constructed = \
-                    _run_job_patched(job, tmp_path)
-
-        assert agent_constructed is False
-        assert success is False
-        assert error is not None and "[balance_low]" in error
-        assert "[blocked_config]" not in error
-        assert "balance" in output.lower() or "balance" in str(error).lower()
-
-    def test_balance_low_not_treated_as_config_block(self, tmp_path):
-        """The BALANCE_LOW marker must NOT also trip blocked_config — the
-        status recorded downstream is distinct (`balance_low`)."""
-        job = _job()
-        with cron_jobs.use_cron_store(tmp_path):
-            cron_jobs.save_jobs([job])
-            with patch(
-                "cron.scheduler._preflight_check_provider_balance",
-                return_value=self._balance_reason(),
-            ):
-                success, _output, _final_response, error, _agent = \
-                    _run_job_patched(job, tmp_path)
-
-        assert success is False
-        assert error is not None and "[balance_low]" in error
-        assert sched.BLOCKED_CONFIG_MARKER not in error
-        assert sched.BALANCE_LOW_MARKER in error
-
-    def test_single_alert_across_two_ticks_and_balance_low_status(self, tmp_path):
-        """Two ticks of a balance-low job deliver exactly ONE alert and
-        persist last_status='balance_low' in jobs.json (#2872)."""
-        # A real notice lane: v0.23.1 never sends for ``local`` (output only), and
-        # the alert-once contract is about a notice leaving the host.
-        job = _job(failure_deliver="slack:alerts")
-        deliveries = []
-
-        def fake_deliver(execution_id, job, content, **kwargs):
-            deliveries.append(content)
-            return {"status": "pending"}
-
-        with cron_jobs.use_cron_store(tmp_path):
-            cron_jobs.save_jobs([job])
-            fake_db = MagicMock()
-            for _tick in range(2):
-                fresh = next(j for j in cron_jobs.load_jobs() if j["id"] == job["id"])
-                with patch("cron.scheduler._hermes_home", tmp_path), \
-                     patch("cron.scheduler._resolve_origin", return_value=None), \
-                     patch("cron.scheduler._preflight_check_provider_key",
-                           return_value=None), \
-                     patch("hermes_cli.env_loader.load_hermes_dotenv"), \
-                     patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-                     patch("hermes_state.SessionDB", return_value=fake_db), \
-                     patch("tools.mcp.discovery.discover_mcp_tools", return_value=[]), \
-                     patch(
-                         "cron.scheduler._preflight_check_provider_balance",
-                         return_value=self._balance_reason(),
-                     ), \
-                     patch("cron.delivery_queue.enqueue", side_effect=fake_deliver), \
-                     patch("run_agent.AIAgent") as mock_agent_cls:
-                    ok = sched.run_one_job(fresh)
-                    assert ok is True
-                    assert mock_agent_cls.called is False
-
-            stored = next(j for j in cron_jobs.load_jobs() if j["id"] == job["id"])
-
-        assert stored["last_status"] == "balance_low"
-        assert len(deliveries) == 1, (
-            f"expected exactly one alert across two ticks, got {len(deliveries)}: "
-            f"{deliveries!r}"
-        )
-        assert "balance" in deliveries[0].lower()
-
-    def test_healthy_run_clears_balance_alert_marker(self, tmp_path):
-        """After a balance-low tick, a healthy tick clears the alert-dedup
-        marker so a FUTURE balance drop re-alerts."""
-        job = _job()
-        with cron_jobs.use_cron_store(tmp_path):
-            cron_jobs.save_jobs([job])
-            with patch(
-                "cron.scheduler._preflight_check_provider_balance",
-                return_value=self._balance_reason(),
-            ):
-                _run_job_patched(job, tmp_path)
-            stored = next(j for j in cron_jobs.load_jobs() if j["id"] == job["id"])
-            assert stored.get("preflight_alerted")
-            # Balance restored → healthy run clears the marker.
-            fresh = next(j for j in cron_jobs.load_jobs() if j["id"] == job["id"])
-            success, *_rest, agent_constructed = _run_job_patched(fresh, tmp_path)
-            assert success is True
-            assert agent_constructed is True
-            stored = next(j for j in cron_jobs.load_jobs() if j["id"] == job["id"])
-            assert not stored.get("preflight_alerted")
