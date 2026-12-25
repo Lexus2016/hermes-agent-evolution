@@ -22,6 +22,8 @@ from gateway.config import PlatformConfig
 from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
 from plugins.platforms.telegram.adapter import TelegramAdapter
 from telegram.error import BadRequest, NetworkError, TimedOut
+from plugins.platforms.telegram.rich_markdown import rich_normalize_linebreaks
+from tests.fixtures.linear_time import assert_linear
 
 
 # Content exercising rich-only constructs: a heading, a real Markdown table,
@@ -159,27 +161,26 @@ def test_literal_hash_fences_close_like_commonmark(content, expected):
 
 
 def test_rich_payload_is_linear_in_unclosed_backtick_runs():
-    """A full rich-cap reply of unclosed backtick runs of distinct lengths (`a``a```a...) builds its
-    payload well inside one second; a per-run rescan blocked the event loop for seconds."""
+    """A full rich-cap reply of unclosed backtick runs of distinct lengths (`a``a```a...) must not
+    rescan the rest of the reply per run; that blocked the event loop for seconds."""
     adapter = _make_adapter()
-    runs, k = [], 1
-    while sum(map(len, runs)) < adapter.RICH_MESSAGE_MAX_CHARS:
-        runs.append("`" * k + "a")
-        k += 1
-    content = "#89\n" + "".join(runs)[: adapter.RICH_MESSAGE_MAX_CHARS - 4]
 
-    started = time.perf_counter()
-    payload = adapter._rich_message_payload(content)
+    def backtick_runs(n):
+        runs, total, k = [], 0, 1
+        while total < n:
+            runs.append("`" * k + "a")
+            total += k + 1
+            k += 1
+        return "#89\n" + "".join(runs)[: n - 4]
 
-    assert time.perf_counter() - started < 1.0
+    # Growth rate, not a wall-clock budget: see tests/fixtures/linear_time.py.
+    payload = assert_linear(adapter._rich_message_payload, backtick_runs, adapter.RICH_MESSAGE_MAX_CHARS)
     assert payload["markdown"].startswith("\\#89")
 
     # Fence-like lines that never close, and backtick runs split by paragraphs.
     unit = "```py\ntext ``` trailing\n#89\n> ```\n`open\n\n"
-    content = (unit * (adapter.RICH_MESSAGE_MAX_CHARS // len(unit)))[: adapter.RICH_MESSAGE_MAX_CHARS]
-    started = time.perf_counter()
-    adapter._rich_message_payload(content)
-    assert time.perf_counter() - started < 1.0
+    assert_linear(adapter._rich_message_payload,
+                  lambda n: (unit * (n // len(unit) + 1))[:n], adapter.RICH_MESSAGE_MAX_CHARS)
 
 
 @pytest.mark.asyncio
@@ -971,3 +972,13 @@ async def test_rich_send_degrades_unopenable_link_targets_but_keeps_urls_and_cod
     assert result.success is True
     assert _rich_api_kwargs(adapter)["rich_message"]["markdown"] == (
         RICH_CONTENT + "\n\nIn Fix Research via S; [Docs](https://x.y) `[k](v w)`")
+
+
+def test_mid_line_backticks_do_not_open_a_protected_fence():
+    """Only a fence that opens a line protects its newlines; ``` inside a sentence is inline text."""
+    lines = "first\nsecond\nthird"
+    plain = rich_normalize_linebreaks(lines)
+    after_backticks = rich_normalize_linebreaks("say ``` here\n" + lines + "\n```")
+    assert plain in after_backticks
+    fenced = "```\n" + lines + "\n```"
+    assert rich_normalize_linebreaks(fenced) == fenced
