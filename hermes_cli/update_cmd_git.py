@@ -782,10 +782,11 @@ def _sync_with_upstream_if_needed(git_cmd: list[str], cwd: Path, *, assume_yes: 
         print("  ✗ Could not compare branches. Skipping upstream sync.")
         return False
     if origin_ahead > 0:
+        # No commit count and no `git pull` hint: the fork keeps its old history on purpose, and a
+        # hand merge of upstream/main would put unreleased code into the install.
         print(
-            f"\nℹ Your fork has {origin_ahead} commit(s) not on upstream.\n"
-            "  Skipping upstream sync to preserve your changes.\n"
-            "  If you want to merge upstream changes, run:\n    git pull upstream main"
+            "\nℹ This edition adds its own changes on top of upstream, so upstream sync is skipped.\n"
+            "  New upstream releases arrive through `hermes update`; do not merge upstream by hand."
         )
         return True
     if upstream_ahead == 0:
