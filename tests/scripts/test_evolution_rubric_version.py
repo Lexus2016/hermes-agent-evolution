@@ -8,9 +8,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from evolution_rubric_judge import format_summary, rubric_version, summarize_scorecards
 
 
-def _cards(versions, pcts):
+def _cards(versions, pcts, checked=3):
+    """Strict cards; ``checked`` is how many quantitative claims the card graded (0 = idle)."""
     return [
-        {"grader": "strict", "cycle_date": f"2026-12-{10 + i:02d}", "rubric_version": v, "overall_percentage": p}
+        {
+            "grader": "strict",
+            "cycle_date": f"2026-12-{10 + i:02d}",
+            "rubric_version": v,
+            "overall_percentage": p,
+            "stat_validity": {"checked": checked, "suspect": 0},
+        }
         for i, (v, p) in enumerate(zip(versions, pcts))
     ]
 
@@ -55,3 +62,31 @@ def test_trend_guards_on_cards_that_carry_a_percentage():
     cards = _cards(["abc"] * 4, [50, None, None, None])
     s = summarize_scorecards(cards)
     assert s["trend"] == "n/a" and s["cycles"] == 4 and s["avg_overall_pct"] == 50.0
+
+
+def test_trend_withholds_a_verdict_inside_the_noise_band():
+    """A half-split delta the score's own spread can produce is not a trend (#3653)."""
+    s = summarize_scorecards(_cards(["abc"] * 6, [60, 62, 61, 63, 60, 62]))
+    assert s["trend"] == "within-noise"
+    assert s["noise_pct"] == 2.0 and s["spread_pct"] == 3.0
+    assert "trend=within-noise" in format_summary(s)
+
+
+def test_idle_and_graded_cycles_together_do_not_read_as_improvement():
+    """The live window of 2026-12-23: one graded cycle at 5.8 among idle 100.0 cards."""
+    s = summarize_scorecards(_cards(["abc"] * 7, [5.8, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0]))
+    assert s["trend"] == "within-noise" and s["spread_pct"] == 94.2
+    assert s["graded"] == 7 and s["graded_total"] == 7
+
+
+def test_a_window_that_graded_nothing_is_n_a_with_its_coverage():
+    s = summarize_scorecards(_cards(["abc"] * 6, [100.0] * 6, checked=0))
+    assert s["trend"] == "n/a" and s["graded"] == 0 and s["graded_total"] == 6
+    assert "graded=0/6" in format_summary(s)
+
+
+def test_the_summary_line_carries_the_noise_floor():
+    s = summarize_scorecards(_cards(["abc"] * 6, [50, 52, 54, 70, 72, 74]))
+    line = format_summary(s)
+    assert s["trend"] == "improving" and s["noise_pct"] == 4.8 and s["spread_pct"] == 24.0
+    assert "noise=4.8%" in line and "spread=24.0%" in line and "graded=6/6" in line
