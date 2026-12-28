@@ -342,7 +342,7 @@ jobs:
             "$SOURCE_DIR"
 
       - id: upload
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: preview-image-${{ matrix.variant }}
           path: ${{ runner.temp }}/out/${{ matrix.variant }}.oci.tar
@@ -488,7 +488,7 @@ jobs:
 
       # overwrite: this run's trusted result replaces anything a build leg uploaded first.
       - id: upload
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: preview-result
           path: ${{ runner.temp }}/preview-result.json

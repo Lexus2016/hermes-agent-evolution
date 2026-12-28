@@ -845,7 +845,7 @@ jobs:
         # build code can never tamper with controller scripts or spoof sidecar metadata.
         id: commit_artifact
         if: inputs.release-phase == 'candidate' && startsWith(inputs.tag, 'commit.')
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: commit-claim-${{ matrix.target.label }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -1558,7 +1558,7 @@ jobs:
         id: stage_artifact
         if: steps.stage_direct.outcome == 'failure' && inputs.release-phase == 'candidate' && inputs.build_commit == '' && inputs.channel == '' && !startsWith(inputs.tag, 'commit.') && !startsWith(inputs.tag, 'channel.')
         continue-on-error: true
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: &mac-stage-artifact
           name: mac-stage-${{ matrix.target.label }}-${{ github.run_id }}
           path: |
@@ -1575,13 +1575,13 @@ jobs:
       - name: Retry the macOS package artifact upload
         id: stage_artifact_retry
         if: steps.stage_artifact.outcome == 'failure'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: *mac-stage-artifact
 
       - name: Upload commit claim artifacts for staging
         id: commit_artifact
         if: inputs.release-phase == 'candidate' && startsWith(inputs.tag, 'commit.')
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: commit-claim-${{ matrix.target.label }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -2379,7 +2379,7 @@ jobs:
       - name: Upload commit claim artifacts for staging
         id: commit_artifact
         if: inputs.release-phase == 'candidate' && startsWith(inputs.tag, 'commit.')
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: commit-claim-termux-${{ github.run_id }}-${{ github.run_attempt }}
           path: termux-build/deb/*.deb
