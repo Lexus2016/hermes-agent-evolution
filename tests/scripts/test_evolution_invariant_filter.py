@@ -180,7 +180,10 @@ def test_cron_pass_gates_clean_proposal():
     )
     assert report["invariant_rejected"] == 0
     assert report["gated"] == 1
-    assert report["validated"] == 1
+    # The invariant screen let it through; no held-out batch was supplied, so the
+    # proposal is reported as unscreened rather than validated (#3652).
+    assert report["validated"] == 0 and report["validator_skipped"] == 1
+    assert report["verdicts"][0]["status"] == "validated"
 
 
 # -- Slice 3: stakes classification + staged rollout -------------------------
