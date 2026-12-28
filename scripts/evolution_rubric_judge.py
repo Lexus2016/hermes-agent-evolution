@@ -50,6 +50,7 @@ import os
 import re
 import sys
 from datetime import datetime
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -1464,7 +1465,7 @@ def summarize_scorecards(
     vals = [float(r["overall_percentage"]) for r in trend_cards if r.get("overall_percentage") is not None]
 
     # Noise floor over the same-version window: what the score does on its own.
-    steps = [abs(b - a) for a, b in zip(vals, vals[1:])]
+    steps = [abs(later - earlier) for earlier, later in pairwise(vals)]
     noise_pct = sum(steps) / len(steps) if steps else 0.0
     spread_pct = (max(vals) - min(vals)) if vals else 0.0
     band = max(noise_pct, spread_pct / 2.0)
