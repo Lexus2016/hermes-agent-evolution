@@ -129,10 +129,40 @@ def test_cli_apply_requires_out(tmp_path, capsys, fake_gate):
 
 
 def test_cron_pass_gates_and_reports():
+    """No held-out batch: the sandbox gate runs, but step 2 did not — say so (#3652)."""
     report = run_cron_pass(WEAKNESSES, gate_runner=_green, surface=SURFACE)
     assert report["mode"] == "cron-report-only" and report["auto_apply"] is False
-    assert report["gated"] == 1 and report["validated"] == 1
-    assert report["verdicts"][0]["applied"]["after"]["retry_count"] == 3
+    assert report["gated"] == 1 and report["validated"] == 0
+    assert report["validator_skipped"] == 1 and report["validator_rejected"] == 0
+    assert report["holdout_batch"] == "none supplied"
+    verdict = report["verdicts"][0]
+    assert verdict["status"] == "validated"  # the sandbox gate still ran and passed
+    assert verdict["holdout"] == "none supplied" and verdict["requires_human_review"] is True
+    assert verdict["applied"]["after"]["retry_count"] == 3
+
+
+#: The same weakness cluster with enough evidence to clear the hold-out threshold.
+WEAKNESSES_STRONG = {
+    "weaknesses": [
+        {
+            "kind": "retry_spiral",
+            "tool": "terminal",
+            "max_consecutive": 9,
+            "occurrences": 10,
+            "sessions": 5,
+        }
+    ]
+}
+
+
+def test_cron_pass_with_batch_counts_the_screened_proposal():
+    """With a batch the screened proposal is counted as validated, and no skip is reported."""
+    batch = [{"kind": "retry_spiral", "tool": "terminal", "sessions": 4}]
+    report = run_cron_pass(
+        WEAKNESSES_STRONG, gate_runner=_green, surface=SURFACE, holdout_batch=batch
+    )
+    assert report["validated"] == 1 and report["validator_skipped"] == 0
+    assert report["holdout_batch"] == 1 and "holdout" not in report["verdicts"][0]
 
 
 def test_cron_pass_skips_no_code_diff():
@@ -154,6 +184,23 @@ def test_cron_mode_writes_sidecar(tmp_path, monkeypatch, capsys, fake_gate):
     assert main(["prog"]) == 0
     report = json.loads((prof / GATE_SIDECAR).read_text())
     assert report["auto_apply"] is False and report["gated"] == 1
+    assert report["holdout_batch"] == "none supplied" and report["validator_skipped"] == 1
+    assert report["validated"] == 0
+    assert "WITHOUT the held-out screen" in capsys.readouterr().out
+
+
+def test_cron_mode_uses_a_batch_the_miner_supplied(tmp_path, monkeypatch, capsys, fake_gate):
+    """A batch in the miner sidecar reaches the screen through the cron pass."""
+    prof = tmp_path / "profile"
+    prof.mkdir()
+    monkeypatch.setenv("EVOLUTION_PROFILE_DIR", str(prof))
+    payload = dict(WEAKNESSES_STRONG)
+    payload["holdout_batch"] = [{"kind": "retry_spiral", "tool": "terminal", "sessions": 4}]
+    (prof / "weaknesses-latest.json").write_text(json.dumps(payload))
+    assert main(["prog"]) == 0
+    report = json.loads((prof / GATE_SIDECAR).read_text())
+    assert report["holdout_batch"] == 1 and report["validator_skipped"] == 0
+    assert report["validated"] == 1
     assert "apply is manual" in capsys.readouterr().out
 
 

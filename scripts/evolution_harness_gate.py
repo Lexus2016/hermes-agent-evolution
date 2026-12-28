@@ -39,6 +39,9 @@ EXIT_APPLY_REFUSED = 3
 #: Sidecar the cron mode writes next to the miner's weaknesses-latest.json.
 GATE_SIDECAR = "harness-gate-latest.json"
 
+#: Marker for "the held-out screen could not run because no batch was supplied".
+HOLDOUT_NONE = "none supplied"
+
 
 def run_gate(
     proposal: dict[str, Any],
@@ -112,6 +115,7 @@ def run_cron_pass(
     skipped = 0
     invariant_rejected = 0
     validator_rejected = 0
+    validator_skipped = 0  # step 2 could not run: no held-out batch was supplied
     for p in proposals:
         # Slice 2 wiring (#68): screen the FULL proposal (title/delta/auto_apply)
         # against the immutable invariant rules before it reaches the gate.
@@ -161,6 +165,13 @@ def run_cron_pass(
             min_sessions=min_sessions,
         )
         verdict["proposal_title"] = p.get("title", "")
+        if holdout_batch is None:
+            # Step 2 of the three-step gate (held-out screen, #3228) did not run.
+            # Say so on the verdict and keep it out of ``validated``: "none
+            # screened" must not be readable as "none rejected" (#3652).
+            verdict["holdout"] = HOLDOUT_NONE
+            verdict["requires_human_review"] = True
+            validator_skipped += 1
         verdicts.append(verdict)
     return {
         "mode": "cron-report-only",
@@ -169,8 +180,14 @@ def run_cron_pass(
         "gated": len(verdicts) - invariant_rejected - validator_rejected,
         "invariant_rejected": invariant_rejected,
         "validator_rejected": validator_rejected,
+        "validator_skipped": validator_skipped,
         "skipped_no_code_diff": skipped,
-        "validated": sum(1 for v in verdicts if v.get("status") == VALIDATED),
+        "holdout_batch": HOLDOUT_NONE if holdout_batch is None else len(holdout_batch),
+        "validated": sum(
+            1
+            for v in verdicts
+            if v.get("status") == VALIDATED and v.get("holdout") != HOLDOUT_NONE
+        ),
         "verdicts": verdicts,
     }
 
@@ -190,7 +207,15 @@ def _cron_main() -> int:
         payload = json.loads(src.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return EXIT_INVALID  # unreadable sidecar — surface as a cron error
-    report = run_cron_pass(payload, surface={})  # {} = proposer default surface
+    # {} = proposer default surface. A batch rides in the miner's payload when the
+    # miner produces one; without it the held-out screen cannot run (reported as
+    # ``validator_skipped``/``holdout_batch: none`` rather than a silent pass).
+    batch = payload.get("holdout_batch") if isinstance(payload, dict) else None
+    report = run_cron_pass(
+        payload,
+        surface={},
+        holdout_batch=batch if isinstance(batch, list) and batch else None,
+    )
     try:
         (prof / GATE_SIDECAR).write_text(
             json.dumps(report, indent=2, sort_keys=True), encoding="utf-8"
@@ -202,6 +227,13 @@ def _cron_main() -> int:
         print(
             f"[harness-gate] {report['validated']}/{report['gated']} proposal(s) "
             f"passed the regression gate — see {GATE_SIDECAR} (apply is manual)"
+        )
+    elif report["validator_skipped"]:
+        # Never let an unscreened pass read as a screened one (#3652).
+        print(
+            f"[harness-gate] {report['validator_skipped']} proposal(s) reached the "
+            f"sandbox gate WITHOUT the held-out screen (no batch supplied) — not "
+            f"counted as validated; see {GATE_SIDECAR}"
         )
     return EXIT_VALIDATED
 
