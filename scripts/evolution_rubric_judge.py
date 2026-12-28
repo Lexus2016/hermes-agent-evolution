@@ -1406,6 +1406,21 @@ def rubric_version(active_rubric: Optional[dict[str, Any]]) -> str:
     return hashlib.sha256(json.dumps(material, sort_keys=True).encode("utf-8")).hexdigest()[:8]
 
 
+#: A card grades something only when its statistic check touched a quantitative claim.
+#: A cycle with nothing to grade still writes a percentage (100.0 when no PR was
+#: eligible), which is a placeholder rather than a measurement (#3653).
+MIN_GRADED_CARDS = 4
+
+
+def _graded_claims(record: dict[str, Any]) -> int:
+    """Number of quantitative claims the card actually checked (0 = graded nothing)."""
+    stat = record.get("stat_validity") or {}
+    try:
+        return int(stat.get("checked") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def summarize_scorecards(
     records: list[dict[str, Any]], last: int = 7
 ) -> dict[str, Any]:
@@ -1414,6 +1429,13 @@ def summarize_scorecards(
     The trend is computed only over cards that share one ``rubric_version``. A window that
     spans several versions reports ``new-measurement`` and the cycle where the version
     changed: a grader change can move the numbers on its own.
+
+    The verdict also carries a noise floor (#3653). ``noise_pct`` is the mean absolute
+    cycle-to-cycle move of the window and ``spread_pct`` its full range; the band is the
+    larger of that move and half the range, so a window that mixes idle placeholder cards
+    with graded ones cannot pass a half-split delta off as a trend. A delta inside the
+    band reads ``within-noise``. A window with fewer than ``MIN_GRADED_CARDS`` graded cards
+    reads ``n/a`` with its coverage, so "graded nothing" never reads as a low score.
     """
     strict_records = [r for r in records if r.get("grader") == "strict"]
     recent = strict_records[-last:] if last and last > 0 else list(strict_records)
@@ -1441,17 +1463,28 @@ def summarize_scorecards(
 
     vals = [float(r["overall_percentage"]) for r in trend_cards if r.get("overall_percentage") is not None]
 
+    # Noise floor over the same-version window: what the score does on its own.
+    steps = [abs(b - a) for a, b in zip(vals, vals[1:])]
+    noise_pct = sum(steps) / len(steps) if steps else 0.0
+    spread_pct = (max(vals) - min(vals)) if vals else 0.0
+    band = max(noise_pct, spread_pct / 2.0)
+    graded = sum(1 for r in trend_cards if _graded_claims(r) > 0)
+    graded_total = len(trend_cards)
+
     # Trend: improving / flat / declining; a window spanning several grader versions is a new
     # measurement, never an improvement or a decline.
     trend = "new-measurement" if version_changed_at is not None else "n/a"
-    if len(vals) >= 4 and version_changed_at is None:
+    if version_changed_at is None and graded >= MIN_GRADED_CARDS and len(vals) >= 4:
         midpoint = len(vals) // 2
         first_half = sum(vals[:midpoint]) / midpoint
         second_half = sum(vals[midpoint:]) / (len(vals) - midpoint)
-        if second_half > first_half * 1.10:
+        delta = second_half - first_half
+        if delta > 0 and second_half > first_half * 1.10 and delta > band:
             trend = "improving"
-        elif second_half < first_half * 0.90:
+        elif delta < 0 and second_half < first_half * 0.90 and -delta > band:
             trend = "declining"
+        elif band > 0 and abs(delta) <= band:
+            trend = "within-noise"
         else:
             trend = "flat"
 
@@ -1466,6 +1499,10 @@ def summarize_scorecards(
         "min_pct": round(min(pcts), 1) if pcts else 0.0,
         "max_pct": round(max(pcts), 1) if pcts else 0.0,
         "trend": trend,
+        "noise_pct": round(noise_pct, 1),
+        "spread_pct": round(spread_pct, 1),
+        "graded": graded,
+        "graded_total": graded_total,
         "persistent_flags": list(set(all_flags)),
         "rubric_versions": list(dict.fromkeys(versions)),
         "version_changed_at": version_changed_at,
@@ -1482,7 +1519,9 @@ def format_summary(summary: dict[str, Any]) -> str:
     return (
         f"[rubric-judge] last {summary['cycles']} cycles: "
         f"avg={summary['avg_overall_pct']}% min={summary['min_pct']}% "
-        f"max={summary['max_pct']}% trend={summary['trend']} | {tail}"
+        f"max={summary['max_pct']}% trend={summary['trend']} "
+        f"noise={summary['noise_pct']}% spread={summary['spread_pct']}% "
+        f"graded={summary['graded']}/{summary['graded_total']} | {tail}"
     )
 
 
